@@ -194,6 +194,11 @@ fn main() {
         None
     };
 
+    // Rune defaults to fast exit (`_exit(0)`), which skips everything after `App::run()` and
+    // skips destructors. Opt into orderly exit so Linux live restart can run `execve` after
+    // `tx.close_window()` and normal window closes run `AppState::drop` cleanup.
+    rune::orderly_exit();
+
     #[cfg(target_os = "linux")]
     sigusr1::install();
 
