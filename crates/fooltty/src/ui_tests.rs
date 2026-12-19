@@ -118,6 +118,74 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
         "divider center {div_center_y} should sit on seam {expected_seam_y}"
     );
 
+    // Pixel-level check: bottom pane rows with a full terminal screen at multiple scales.
+    for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32, 2.0_f32] {
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+        let (ww, wh) = (1000.0_f32, 760.0_f32);
+        let mut spec = AppSpec::new(
+            "split-px",
+            (ww, wh),
+            || AppState::new_headless(80, 24),
+            root_view,
+        );
+        spec.fonts = BUNDLED_FONTS;
+        spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+        let mut r = App::new(spec)
+            .on_key_capture(on_key_capture)
+            .headless_runtime((ww, wh), Env::new(true, scale));
+        r.update(|s, _| {
+            s.window_size = (ww, wh);
+            s.scale = scale;
+            s.observed_window.set((ww, wh, scale));
+            s.sync_pty_dimensions();
+            let tab = s.active_tab_mut().unwrap();
+            for i in 0..120 {
+                tab.engine.feed(format!("line-{i:03} ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n").as_bytes());
+            }
+            tab.engine.feed(b"PROMPT> _");
+        });
+        r.frame(0.0);
+
+        let px_w = (ww * scale).round() as u32;
+        let px_h = (wh * scale).round() as u32;
+        let render = |r: &Runtime<AppState>| {
+            let mut buf = vec![0u8; (px_w * px_h * 4) as usize];
+            let scene = Scene::new(&r.instances, &r.text.atlas, &r.images, (px_w, px_h), [0.0; 4]);
+            CpuPainter::new(1).paint(&scene, &mut Target::new(&mut buf, px_w, px_h)).unwrap();
+            buf
+        };
+
+        let before = render(&r);
+        r.key(KeyEvent { key: Key::PageUp, mods: Mods::NONE });
+        r.frame(1.0 / 60.0);
+        r.frame(0.5);
+        let after = render(&r);
+
+        let (_, total_rows, m) = r.state.compute_grid_dims();
+        let (top_rows, _) = r.state.compute_split_rows(total_rows, m.cell_h);
+        let seam_px = ((top_rows as f32 * m.cell_h) * scale).round() as u32;
+        let start_x =
+            ((r.state.sidebar_width + crate::state::SIDEBAR_DIVIDER_W) * scale).round() as u32 + 4;
+        let mut diffs = 0usize;
+        for y in (seam_px + 3)..px_h {
+            for x in start_x..(px_w - 20) {
+                let o = ((y * px_w + x) * 4) as usize;
+                let d = before[o]
+                    .abs_diff(after[o])
+                    .max(before[o + 1].abs_diff(after[o + 1]))
+                    .max(before[o + 2].abs_diff(after[o + 2]));
+                if d > 2 {
+                    diffs += 1;
+                }
+            }
+        }
+        assert_eq!(
+            diffs, 0,
+            "scale={scale} seam_px={seam_px} total_rows={total_rows} top_rows={top_rows} cell_h={}",
+            m.cell_h
+        );
+    }
+
     rt.key(KeyEvent { key: Key::End, mods: Mods::SHIFT });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab().unwrap().engine.display_offset(), 0);
