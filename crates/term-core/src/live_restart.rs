@@ -1,6 +1,7 @@
 //! Linux-only live restart retaining living PTY sessions via anonymous `memfd_create`
 //! (strictly in RAM, never touching disk) and in-place `execve("--restore-fd=<N>")`.
 
+#[cfg(target_os = "linux")]
 use std::io;
 use std::os::fd::RawFd;
 use std::path::PathBuf;

@@ -316,6 +316,7 @@ fn is_linux_euid_root(pid: i32) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 fn format_nul_cmdline(bytes: &[u8]) -> String {
     bytes
         .split(|&b| b == 0)

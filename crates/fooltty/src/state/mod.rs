@@ -289,6 +289,7 @@ impl AppState {
     }
 
     /// Wake the Rune event loop if a `Waker` has been registered.
+    #[cfg(target_os = "linux")]
     pub fn wake(&self) {
         if let Some(w) = &self.waker {
             w();

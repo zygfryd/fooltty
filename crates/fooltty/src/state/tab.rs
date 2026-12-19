@@ -31,7 +31,9 @@ pub struct TabState {
     pub pty_rx: Option<mpsc::Receiver<PtyMsg>>,
     pub pty_stop: Option<Arc<AtomicBool>>,
     pub pty_thread: Option<JoinHandle<()>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub ssh_proxy: Option<TabSshAgentProxy>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub askpass_token: String,
     pub fallback_title: String,
     pub bell_unread: bool,
