@@ -1,0 +1,11 @@
+[package]
+name = "fooltty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+term-core = { path = "../term-core" }
+rune.workspace = true
+libc.workspace = true
+zeroize.workspace = true
