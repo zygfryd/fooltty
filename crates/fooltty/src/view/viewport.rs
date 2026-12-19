@@ -108,7 +108,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 grid(cols, metrics.cell_w, metrics.cell_h, top_grid_rows)
                     .key("scrollback-grid")
                     .w_full()
-                    .h_full(),
+                    .h_full()
+                    .transition(Transition::none()),
                 top_start,
                 top_rows,
                 false,
@@ -282,6 +283,7 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(SCROLLBAR_HIT_W)
         .cursor(Cursor::Pointer)
+        .transition(Transition::none())
         .on_hover_change(|s: &mut AppState, hovering, tx: &mut Tx| {
             s.scrollbar_hovered = hovering;
             s.poke_scrollbar();

@@ -160,6 +160,25 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
         r.frame(1.0 / 60.0);
         let after = render(&r);
 
+        for e in r.elements() {
+            if matches!(
+                e.key.as_deref(),
+                Some(
+                    "scrollback-pane"
+                        | "scrollback-grid"
+                        | "live-tail-grid"
+                        | "split-scrollback-divider"
+                )
+            ) {
+                assert!(
+                    (e.opacity - 1.0).abs() < 1e-4,
+                    "scale={scale} element {:?} should appear at full opacity immediately, got {}",
+                    e.key,
+                    e.opacity
+                );
+            }
+        }
+
         let (_, total_rows, m) = r.state.compute_grid_dims();
         let (top_rows, _) = r.state.compute_split_rows(total_rows, m.cell_h);
         let seam_px = ((top_rows as f32 * m.cell_h) * scale).round() as u32;
