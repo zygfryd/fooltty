@@ -26,31 +26,41 @@ const DRAG_AUTOSCROLL_EDGE: f32 = 36.0;
 pub fn sidebar_view(state: &AppState) -> El {
     let c = chrome();
 
-    let header = row()
+    let mut header = row()
         .key("sidebar-header")
         .w_full()
         .h(SIDEBAR_HEADER_H)
         .px(10.0)
         .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.sidebar_border)
-        .child(text("fooltty").font(ui_font_bold(12.5)).color(c.text_secondary))
-        .child(
-            el().key("new-tab-btn")
-                .size(22.0, 22.0)
-                .radius(4.0)
-                .center()
-                .cursor(Cursor::Pointer)
-                .fill(c.tab_hover_bg)
-                .border(1.0, c.sidebar_border)
-                .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    if let Ok(new_id) = s.spawn_tab_below_active(None) {
-                        tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
-                        tx.focus(TERMINAL_FOCUS_KEY, false);
-                    }
-                })
-                .child(text("+").font(ui_font_bold(14.0)).color(c.text_primary)),
-        );
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.sidebar_border);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        header = header
+            .justify_between()
+            .child(text("fooltty").font(ui_font_bold(12.5)).color(c.text_secondary));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        header = header.justify_end();
+    }
+
+    let header = header.child(
+        el().key("new-tab-btn")
+            .size(22.0, 22.0)
+            .radius(4.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .fill(c.tab_hover_bg)
+            .border(1.0, c.sidebar_border)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if let Ok(new_id) = s.spawn_tab_below_active(None) {
+                    tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+                    tx.focus(TERMINAL_FOCUS_KEY, false);
+                }
+            })
+            .child(text("+").font(ui_font_bold(14.0)).color(c.text_primary)),
+    );
 
     let mut list = col()
         .key("sidebar-scroll")
