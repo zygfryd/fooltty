@@ -22,8 +22,9 @@ pub(crate) fn draw_cursor_shape(
     cursor_shape: TermCursorShape,
     color: Color,
 ) -> bool {
-    let x0 = f32::from(col) * m.cell_w;
-    let w = m.cell_w;
+    let x0 = snap(f32::from(col) * m.cell_w, scale);
+    let x1 = snap(f32::from(col.saturating_add(1)) * m.cell_w, scale);
+    let w = (x1 - x0).max(1.0 / scale);
     let h = m.cell_h;
     let stroke = (1.0_f32.max((1.0 * scale).round())) / scale;
     let beam_w = (2.0_f32 * scale).round().max(1.0) / scale;
@@ -61,10 +62,10 @@ pub(crate) fn draw_cell_vector_glyph(
     fg: Color,
     _bg: Color,
 ) -> bool {
-    let x0 = f32::from(col) * m.cell_w;
-    let cw = m.cell_w;
+    let x0 = snap(f32::from(col) * m.cell_w, scale);
+    let x1 = snap(f32::from(col.saturating_add(1)) * m.cell_w, scale);
+    let cw = (x1 - x0).max(1.0 / scale);
     let ch_h = m.cell_h;
-    let x1 = x0 + cw;
     let y0 = 0.0_f32;
     let y1 = ch_h;
 

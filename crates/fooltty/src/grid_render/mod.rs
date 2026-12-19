@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn seamless_solid_backgrounds_blocks_box_drawing_shades_and_powerline_across_scales() {
-        for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
+        for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32, 2.0_f32] {
             let mut engine = TerminalEngine::new(16, 6);
             engine.feed(
                 concat!(
@@ -364,8 +364,8 @@ mod tests {
             let h_pt = 6.0 * m.cell_h;
             let px_w = (w_pt * scale).round() as u32;
             let px_h = (h_pt * scale).round() as u32;
-            let cw_px = (m.cell_w * scale).round() as u32;
-            let ch_px = (m.cell_h * scale).round() as u32;
+            let col_x = |c: u32| ((c as f32 * m.cell_w) * scale).round() as u32;
+            let row_y = |r: u32| ((r as f32 * m.cell_h) * scale).round() as u32;
 
             let mut rt = Runtime::with_text(
                 RenderTestState { engine },
@@ -386,8 +386,8 @@ mod tests {
                 [buf[o + 2], buf[o + 1], buf[o], buf[o + 3]]
             };
 
-            for y in 0..(2 * ch_px) {
-                for x in 0..(8 * cw_px) {
+            for y in 0..row_y(2) {
+                for x in 0..col_x(8) {
                     let p = rgba(x, y);
                     assert!(
                         p[0] > 200 && p[1] < 60 && p[2] < 60,
@@ -396,9 +396,8 @@ mod tests {
                 }
             }
 
-            let row2_y = 2 * ch_px;
-            for y in row2_y..(row2_y + ch_px) {
-                for x in 0..(4 * cw_px) {
+            for y in row_y(2)..row_y(3) {
+                for x in 0..col_x(4) {
                     let p = rgba(x, y);
                     assert!(
                         p[1] > 200 && p[0] < 60,
@@ -407,12 +406,11 @@ mod tests {
                 }
             }
 
-            let row3_y = 3 * ch_px;
-            let row3_mid_y = row3_y + ch_px / 2;
+            let row3_mid_y = (row_y(3) + row_y(4)) / 2;
             let mut h_lit_across_boundary = false;
             for dy in 0..=2 {
                 let y = row3_mid_y.saturating_sub(1) + dy;
-                if rgba(cw_px, y)[2] > 180 && rgba(cw_px - 1, y)[2] > 180 {
+                if rgba(col_x(1), y)[2] > 180 && rgba(col_x(1) - 1, y)[2] > 180 {
                     h_lit_across_boundary = true;
                 }
             }
@@ -421,11 +419,11 @@ mod tests {
                 "box-drawing horizontal junction gap between col 0 and col 1 at scale={scale}"
             );
 
-            let col0_mid_x = cw_px / 2;
+            let col0_mid_x = col_x(1) / 2;
             let mut v_lit_across_boundary = false;
             for dx in 0..=2 {
                 let x = col0_mid_x.saturating_sub(1) + dx;
-                if rgba(x, 4 * ch_px - 1)[2] > 180 && rgba(x, 4 * ch_px)[2] > 180 {
+                if rgba(x, row_y(4) - 1)[2] > 180 && rgba(x, row_y(4))[2] > 180 {
                     v_lit_across_boundary = true;
                 }
             }
@@ -434,21 +432,87 @@ mod tests {
                 "box-drawing vertical junction gap between row 3 and row 4 at scale={scale}"
             );
 
-            let row5_mid_y = 5 * ch_px + ch_px / 2;
-            let s0 = rgba(cw_px / 2, row5_mid_y)[0];
-            let s1 = rgba(cw_px + cw_px / 2, row5_mid_y)[0];
-            let s2 = rgba(2 * cw_px + cw_px / 2, row5_mid_y)[0];
+            let row5_mid_y = (row_y(5) + row_y(6)) / 2;
+            let s0 = rgba(col_x(1) / 2, row5_mid_y)[0];
+            let s1 = rgba((col_x(1) + col_x(2)) / 2, row5_mid_y)[0];
+            let s2 = rgba((col_x(2) + col_x(3)) / 2, row5_mid_y)[0];
             assert!(
                 s0 > 20 && s0 < s1 && s1 < s2,
                 "shades must increase smoothly at scale={scale}: {s0} < {s1} < {s2}"
             );
 
-            let pl_left = rgba(3 * cw_px + 1, row5_mid_y);
-            let pl_tr = rgba(4 * cw_px - 1, 5 * ch_px + 1);
+            let pl_left = rgba(col_x(3) + 1, row5_mid_y);
+            let pl_tr = rgba(col_x(4) - 1, row_y(5) + 1);
             assert!(pl_left[0] > 180, "Powerline arrow body not lit at scale={scale}: {pl_left:?}");
             assert!(
                 pl_tr[0] < 30,
                 "Powerline arrow corner should be background at scale={scale}: {pl_tr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_line_text_cursor_and_powerline_stay_aligned_across_scales() {
+        for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.7_f32, 1.75_f32, 2.0_f32] {
+            let ts = TextSystem::new(BUNDLED_FONTS, (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY));
+            let m = CellMetrics::measure(scale);
+            let mut engine = TerminalEngine::new(120, 3);
+            let line = format!("\x1b[1m{}\x1b[0m{}\x1b[3m{}\x1b[0mM\u{E0B0}", "M".repeat(40), " ".repeat(14), "M".repeat(40));
+            engine.feed(line.as_bytes());
+            let mut rt = Runtime::with_text(
+                RenderTestState { engine },
+                |s: &RenderTestState, cx: &mut Cx<RenderTestState>| {
+                    let scale = cx.env().scale;
+                    let m = CellMetrics::measure(scale);
+                    let snap = s.engine.snapshot_rows(0, usize::from(s.engine.rows()));
+                    let overlay = GridOverlay {
+                        cursor: Some((0, 96, TermCursorShape::Beam, true)),
+                        focused: true,
+                        ..GridOverlay::default()
+                    };
+                    let rows = build_grid_rows(&snap, m, scale, &overlay);
+                    col().w_full().h_full().fill(BG_BLACK).child(
+                        grid(s.engine.cols(), m.cell_w, m.cell_h, rows)
+                            .key("grid")
+                            .grid_caret(96, 0)
+                            .grid_caret_color(cursor_color()),
+                    )
+                },
+                (120.0 * m.cell_w, 3.0 * m.cell_h),
+                Env::new(true, scale),
+                ts,
+            );
+            rt.frame(0.0);
+
+            let measured_adv =
+                rune::text::measure(&"M".repeat(100), &[], terminal_text_style(), None).0 / 100.0;
+            assert!(
+                (m.cell_w - measured_adv).abs() < 0.005,
+                "cell_w={} drifted from measured font advance {} at scale={scale}",
+                m.cell_w,
+                measured_adv
+            );
+
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == 2.0).collect();
+            let first_x = glyphs[0].rect[0];
+            let col94_x = glyphs.last().unwrap().rect[0] - first_x;
+            let expected_col94 = 94.0 * m.cell_w * scale;
+            assert!(
+                (col94_x - expected_col94).abs() < 1.5,
+                "col 94 glyph drifted at scale={scale}: actual={col94_x:.2}px expected={expected_col94:.2}px"
+            );
+
+            // Solid block caret at col 96 sits right at snapped col 96 * cell_w * scale.
+            let caret = rt
+                .instances
+                .iter()
+                .find(|i| i.params[1] == 0.0 && i.rect[2] > 4.0 && i.rect[2] < 30.0 && i.rect[0] > 500.0)
+                .expect("block caret instance at col 96");
+            let expected_caret_x = (96.0 * m.cell_w * scale).round();
+            assert!(
+                (caret.rect[0] - expected_caret_x).abs() <= 1.0,
+                "caret x drifted at scale={scale}: actual={:.2} expected={expected_caret_x:.2}",
+                caret.rect[0]
             );
         }
     }

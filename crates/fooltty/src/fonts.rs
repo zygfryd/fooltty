@@ -1,7 +1,6 @@
 //! Embedded Fantasque Sans Mono Nerd Font (Regular, Bold, Italic, Bold Italic)
 //! and monospace cell metrics.
 
-use rune::text::measure;
 use rune::{Family, TextStyle};
 
 pub const FANTASQUE_REGULAR: &[u8] =
@@ -25,6 +24,9 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
 pub const TERMINAL_FONT_FAMILY: &str = "FantasqueSansM Nerd Font Mono";
 pub const TERMINAL_FONT_SIZE: f32 = 15.0;
 pub const TERMINAL_LINE_HEIGHT: f32 = 19.0;
+/// Exact monospace advance width in em units shared across all 4 bundled faces
+/// (`hmtx` advance `1060` / `head.unitsPerEm` `2048`).
+pub const FANTASQUE_ADVANCE_EM: f32 = 1060.0 / 2048.0;
 
 /// Base terminal monospace text style.
 pub const fn terminal_text_style() -> TextStyle {
@@ -33,8 +35,12 @@ pub const fn terminal_text_style() -> TextStyle {
         .family(Family::Mono)
 }
 
-/// Measured cell dimensions snapped to integer device pixels at `scale`
-/// so adjacent cells and rows share exact pixel boundaries without hairline seams.
+/// Terminal cell dimensions in logical points.
+///
+/// `cell_w` stays at the font's exact unrounded glyph advance so Rune's `GridRow` text
+/// shaping, cell fills, vector glyphs, and cursor never drift apart on long lines across
+/// integer or fractional HiDPI scales. `cell_h` is snapped to integer device pixels because
+/// each row is placed independently by `GridRow`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellMetrics {
     pub cell_w: f32,
@@ -44,12 +50,8 @@ pub struct CellMetrics {
 impl CellMetrics {
     pub fn measure(scale: f32) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-        let style = terminal_text_style();
-        let (ten_w, _) = measure("MMMMMMMMMM", &[], style, None);
-        let raw_w = if ten_w.is_finite() && ten_w > 10.0 { ten_w / 10.0 } else { 8.0 };
-        let raw_h = TERMINAL_LINE_HEIGHT;
-        let cell_w = (raw_w * scale).round().max(1.0) / scale;
-        let cell_h = (raw_h * scale).round().max(1.0) / scale;
+        let cell_w = FANTASQUE_ADVANCE_EM * TERMINAL_FONT_SIZE;
+        let cell_h = (TERMINAL_LINE_HEIGHT * scale).round().max(1.0) / scale;
         Self { cell_w, cell_h }
     }
 }
