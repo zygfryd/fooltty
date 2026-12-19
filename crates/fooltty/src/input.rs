@@ -1,0 +1,622 @@
+//! Keyboard, Alt/AltGr disambiguation, clipboard/primary selection, scrollback wheel,
+//! mouse selection, link right-click context menus, and SGR mouse reporting handlers.
+
+use rune::{
+    Drag, Key, KeyEvent, KeyPlatform, Modifier, Phase, PointerPress, PopupItem, PopupMenu, Tx,
+    WheelEvent,
+};
+use term_core::key_encode::{
+    KeyMods, MouseAction, MouseButton, TermKey, encode_key, encode_mouse, encode_paste,
+};
+use term_core::pty::spawn_new_window_process;
+use term_core::ssh_agent::RememberDuration;
+
+use crate::state::{
+    AppState, ContextMenuState, click_count_to_selection_kind, local_xy_to_grid_pos,
+};
+
+pub const TERMINAL_FOCUS_KEY: &str = "terminal-viewport";
+pub const SEARCH_INPUT_KEY: &str = "search-input";
+pub const SECURE_INPUT_KEY: &str = "secure-input";
+
+/// Handles `Key::Modifier` transitions routed via `AppSpec::on_key` (Rune routes
+/// `Key::Modifier` through `route_modifier` before `App::on_key_capture`).
+pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if let Key::Modifier { modifier, pressed } = ev.key {
+        match modifier {
+            Modifier::AltLeft => state.left_alt_held = pressed,
+            Modifier::AltRight | Modifier::AltGraph => state.right_alt_held = pressed,
+            _ => {}
+        }
+        return true;
+    }
+    false
+}
+
+/// Global capture-phase key handler: runs before focused text fields and elements so
+/// terminal/window shortcuts, Left Alt vs Right Alt/AltGr search toggles, F3 navigation,
+/// and modal Escape/Enter bindings work reliably across Linux and macOS.
+pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // 1. Track Left Alt vs Right Alt / AltGraph state continuously.
+    if let Key::Modifier { modifier, pressed } = ev.key {
+        match modifier {
+            Modifier::AltLeft => state.left_alt_held = pressed,
+            Modifier::AltRight | Modifier::AltGraph => state.right_alt_held = pressed,
+            _ => {}
+        }
+        return false;
+    }
+
+    let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);
+    let is_alt_gr = tx.key_modifier_state().alt_graph() || state.right_alt_held;
+    let is_left_alt_only = ev.mods.alt && !is_alt_gr && !ev.mods.ctrl && !ev.mods.logo;
+
+    // Close open in-window context menu on Escape.
+    if ev.key == Key::Escape && state.context_menu.is_some() {
+        state.context_menu = None;
+        return true;
+    }
+
+    // 2. Global tab & window shortcuts (work regardless of focus, except Right Alt / AltGr).
+    if !is_alt_gr {
+        // Ctrl+Tab / Ctrl+Shift+Tab -> switch active tab down / up (wrapping)
+        if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            if let Some(new_id) = state.cycle_tab(delta) {
+                tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+            }
+            return true;
+        }
+
+        // New tab: Ctrl+Shift+T (all platforms) or Cmd+T (macOS)
+        if is_shortcut_char(ev, tx, 't', is_mac, true) {
+            if let Ok(new_id) = state.spawn_tab_below_active(None) {
+                tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+            }
+            return true;
+        }
+
+        // Close active tab immediately: Ctrl+Shift+W (all platforms) or Cmd+W (macOS)
+        if is_shortcut_char(ev, tx, 'w', is_mac, true) {
+            let id = state.active_tab_id;
+            state.close_tab(id);
+            if state.should_close_window {
+                tx.close_window();
+            }
+            return true;
+        }
+
+        // New independent window process: Ctrl+Shift+N or Cmd+N on macOS (Section 1)
+        if is_shortcut_char(ev, tx, 'n', is_mac, true) {
+            let _ = spawn_new_window_process();
+            return true;
+        }
+
+        // Open scrollback search bar: Ctrl+Shift+F (Linux) or Cmd+F (macOS) (Section 4)
+        if is_shortcut_char(ev, tx, 'f', is_mac, true) {
+            state.search.open = true;
+            state.refresh_search(false);
+            tx.focus(SEARCH_INPUT_KEY, false);
+            return true;
+        }
+
+        // Live restart (Linux only): Ctrl+Shift+R (Section 9)
+        #[cfg(target_os = "linux")]
+        if !is_mac && ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && key_ascii_char(ev, tx) == Some('r') {
+            state.pending_live_restart = true;
+            tx.close_window();
+            return true;
+        }
+    }
+
+    // 3. SSH Signature Request modal shortcuts (scoped strictly to active tab).
+    if state.active_tab().is_some_and(crate::state::TabState::has_ssh_sign_modal) {
+        match ev.key {
+            Key::Escape => {
+                state.resolve_ssh_sign_request(false, RememberDuration::Once);
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+                return true;
+            }
+            Key::Enter => {
+                let dur = state
+                    .active_tab()
+                    .map_or(RememberDuration::Once, |t| t.ssh_remember);
+                state.resolve_ssh_sign_request(true, dur);
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+                return true;
+            }
+            _ => return true, // Modal captures keys while open on this tab
+        }
+    }
+
+    // 4. Centered Secure Input overlay shortcuts (askpass or local PTY termios).
+    if state.active_tab().is_some_and(crate::state::TabState::has_secure_input_overlay) {
+        match &ev.key {
+            Key::Escape => {
+                state.cancel_secure_input();
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+                return true;
+            }
+            Key::Enter => {
+                state.submit_secure_input();
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+                return true;
+            }
+            _ if ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && key_ascii_char(ev, tx) == Some('c') => {
+                // Ctrl+C cancels askpass or forwards SIGINT to PTY on termios prompt.
+                let is_termios = state
+                    .active_tab()
+                    .is_some_and(|t| t.pending_askpass.is_none() && t.termios_password_active);
+                state.cancel_secure_input();
+                if is_termios {
+                    if let Some(tab) = state.active_tab() {
+                        tab.write_pty(&[0x03]);
+                    }
+                }
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+                return true;
+            }
+            _ => {
+                // Let the focused `.secure()` Rune text_input handle typing, backspace, and paste!
+                return false;
+            }
+        }
+    }
+
+    // 5. Scrollback Search bar shortcuts when search bar is open (Section 4).
+    if state.search.open {
+        // Esc closes search bar and returns focus to terminal.
+        if ev.key == Key::Escape {
+            state.search.open = false;
+            state.search.matches.clear();
+            state.search.active_match = None;
+            state.search.error = None;
+            tx.focus(TERMINAL_FOCUS_KEY, false);
+            return true;
+        }
+        // F3 / Shift+F3 jump to next / previous match while search bar is open.
+        if ev.key == Key::Function(3) && !ev.mods.ctrl && !ev.mods.alt {
+            state.refresh_search(false);
+            state.jump_search_match(!ev.mods.shift);
+            return true;
+        }
+        // Left Alt+X (regex/literal toggle) & Left Alt+C (match case toggle); NEVER Right Alt/AltGr!
+        if is_left_alt_only {
+            if let Some(c) = key_ascii_char(ev, tx) {
+                if c == 'x' {
+                    state.search.regex = !state.search.regex;
+                    state.refresh_search(true);
+                    return true;
+                }
+                if c == 'c' {
+                    state.search.match_case = !state.search.match_case;
+                    state.refresh_search(true);
+                    return true;
+                }
+            }
+        }
+        // macOS Cmd+G / Cmd+Shift+G navigation while search bar is open.
+        if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key_ascii_char(ev, tx) == Some('g') {
+            state.refresh_search(false);
+            state.jump_search_match(!ev.mods.shift);
+            return true;
+        }
+        // While search bar input is focused: Down/Up and Enter/Shift+Enter navigate matches.
+        if tx.focused() == Some(SEARCH_INPUT_KEY) {
+            match ev.key {
+                Key::Down | Key::Enter if !ev.mods.shift => {
+                    state.refresh_search(false);
+                    state.jump_search_match(true);
+                    return true;
+                }
+                Key::Up | Key::Enter if ev.mods.shift || ev.key == Key::Up => {
+                    state.refresh_search(false);
+                    state.jump_search_match(false);
+                    return true;
+                }
+                _ => return false, // Let search TextEdit handle typing & editing
+            }
+        }
+    }
+
+    // 6. Clipboard shortcuts for terminal viewport (Section 6).
+    if !tx.text_focused() && !is_alt_gr {
+        // Copy: Ctrl+Shift+C (Linux) or Cmd+C (macOS when selection exists)
+        let is_copy = if is_mac {
+            ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && key_ascii_char(ev, tx) == Some('c')
+        } else {
+            ev.mods.ctrl
+                && ev.mods.shift
+                && !ev.mods.alt
+                && key_ascii_char(ev, tx) == Some('c')
+        };
+        if is_copy {
+            if let Some(sel) = state.active_tab().and_then(|t| t.engine.selected_text()) {
+                tx.copy(sel);
+                return true;
+            }
+            // On macOS, if no selection, Cmd+C doesn't fall through as Ctrl+C; consume cleanly.
+            if is_mac {
+                return true;
+            }
+        }
+
+        // Paste: Ctrl+Shift+V (Linux) or Cmd+V (macOS)
+        let is_paste = if is_mac {
+            ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && key_ascii_char(ev, tx) == Some('v')
+        } else {
+            ev.mods.ctrl
+                && ev.mods.shift
+                && !ev.mods.alt
+                && key_ascii_char(ev, tx) == Some('v')
+        };
+        if is_paste {
+            tx.read_clipboard(|s: &mut AppState, content, _| {
+                if !content.text().is_empty() {
+                    paste_into_active_tab(s, content.text());
+                }
+            });
+            return true;
+        }
+    }
+
+    // 7. Route remaining keys to the active terminal PTY if no text field has focus.
+    if !tx.text_focused() {
+        return handle_terminal_key(state, ev, tx);
+    }
+
+    false
+}
+
+/// Fallback key handler for keys delivered directly to the terminal viewport.
+pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let is_alt_gr = tx.key_modifier_state().alt_graph() || state.right_alt_held;
+    let alt_for_term = ev.mods.alt && !is_alt_gr;
+
+    // Shift+End collapses split scrollback back to 100% live view (leaving plain End free for Readline).
+    if ev.key == Key::End && ev.mods.shift && !ev.mods.ctrl && !alt_for_term {
+        if let Some(tab) = state.active_tab_mut() {
+            if !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
+                tab.engine.scroll_to_bottom();
+                state.poke_scrollbar();
+                return true;
+            }
+        }
+    }
+
+    // PageUp / PageDown routing (Section 5):
+    // - Primary buffer: scroll scrollback & show overlay scrollbar
+    // - Alternate screen buffer: forward directly to foreground app
+    if matches!(ev.key, Key::PageUp | Key::PageDown) && !ev.mods.ctrl && !alt_for_term {
+        let is_alt = state.active_tab().is_some_and(|t| t.engine.is_alt_screen());
+        if !is_alt {
+            let (_, total_rows, metrics) = state.compute_grid_dims();
+            let (top_rows, _) = state.compute_split_rows(total_rows, metrics.cell_h);
+            let page = (top_rows.saturating_sub(1)).max(1) as i32;
+            let delta = if ev.key == Key::PageUp { page } else { -page };
+            if let Some(tab) = state.active_tab_mut() {
+                tab.engine.scroll_delta(delta);
+            }
+            state.poke_scrollbar();
+            return true;
+        }
+    }
+
+    let Some(tab) = state.active_tab_mut() else {
+        return false;
+    };
+
+    // Convert Rune KeyEvent -> TermKey + KeyMods.
+    let term_mods = KeyMods {
+        shift: ev.mods.shift,
+        alt: alt_for_term,
+        ctrl: ev.mods.ctrl,
+    };
+
+    // Note: when Right Alt / AltGr produces a composed character (e.g. Polish ą/ć/ź or German @),
+    // `ev.key` is `Key::Text(s)` and `alt_for_term` is false, so we write the UTF-8 string verbatim!
+    if let Key::Text(text) = &ev.key {
+        if !ev.mods.ctrl && !alt_for_term {
+            tab.write_pty(text.as_bytes());
+            tab.refresh_termios_state();
+            return true;
+        }
+        // Left Alt + character or Ctrl + character
+        let ch = if alt_for_term || ev.mods.ctrl {
+            tx.key_base().or_else(|| text.chars().next())
+        } else {
+            text.chars().next()
+        };
+        if let Some(c) = ch {
+            let seq = encode_key(TermKey::Char(c), term_mods, tab.engine.is_app_cursor());
+            tab.write_pty(&seq);
+            tab.refresh_termios_state();
+            return true;
+        }
+        return false;
+    }
+
+    let term_key = match ev.key {
+        Key::Enter => TermKey::Enter,
+        Key::Tab => TermKey::Tab,
+        Key::Backspace => TermKey::Backspace,
+        Key::Escape => TermKey::Escape,
+        Key::Delete => TermKey::Delete,
+        Key::Insert => TermKey::Insert,
+        Key::Home => TermKey::Home,
+        Key::End => TermKey::End,
+        Key::PageUp => TermKey::PageUp,
+        Key::PageDown => TermKey::PageDown,
+        Key::Up => TermKey::Up,
+        Key::Down => TermKey::Down,
+        Key::Left => TermKey::Left,
+        Key::Right => TermKey::Right,
+        Key::Function(n) => TermKey::Function(n),
+        Key::Command(c) => {
+            // On Linux, Ctrl+<char> arrives as Key::Command(c) with mods.ctrl == true.
+            if ev.mods.ctrl {
+                TermKey::Char(c)
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+
+    let seq = encode_key(term_key, term_mods, tab.engine.is_app_cursor());
+    if !seq.is_empty() {
+        tab.write_pty(&seq);
+        tab.refresh_termios_state();
+        return true;
+    }
+    false
+}
+
+/// Handle `App::on_ime` composition commits (dead keys, CJK, emoji picker) on the terminal.
+pub fn on_ime(state: &mut AppState, ev: &rune::Ime, _tx: &mut Tx) -> bool {
+    if let rune::Ime::Commit(text) = ev {
+        if !text.is_empty() {
+            if let Some(tab) = state.active_tab_mut() {
+                tab.write_pty(text.as_bytes());
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Paste plain text into the active tab, respecting bracketed paste mode (`DECSET 2004`).
+pub fn paste_into_active_tab(state: &mut AppState, text: &str) {
+    if let Some(tab) = state.active_tab_mut() {
+        let bytes = encode_paste(text, tab.engine.is_bracketed_paste());
+        tab.write_pty(&bytes);
+    }
+}
+
+/// Handle mouse wheel scrolling over a terminal grid pane.
+pub fn on_terminal_wheel(state: &mut AppState, ev: WheelEvent, is_bottom_live_pane: bool) -> bool {
+    let (_, _, metrics) = state.compute_grid_dims();
+    let Some(tab) = state.active_tab_mut() else {
+        return false;
+    };
+
+    // If foreground app requested mouse reporting (e.g. `micro`), forward SGR wheel events!
+    if tab.engine.is_mouse_reporting() && !ev.mods.shift {
+        let col = (ev.x / metrics.cell_w).floor().max(0.0) as u16;
+        let row = (ev.y / metrics.cell_h).floor().max(0.0) as u16;
+        let btn = if ev.dy > 0.0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+        let steps = (ev.dy.abs() / metrics.cell_h).ceil().clamp(1.0, 5.0) as usize;
+        let mods = KeyMods { shift: ev.mods.shift, alt: ev.mods.alt, ctrl: ev.mods.ctrl };
+        let sgr = tab.engine.is_sgr_mouse();
+        for _ in 0..steps {
+            let seq = encode_mouse(btn, MouseAction::Press, col, row, mods, sgr);
+            tab.write_pty(&seq);
+        }
+        return true;
+    }
+
+    // In alternate screen buffer without mouse reporting, forward Up/Down arrows (standard alternate scroll).
+    if tab.engine.is_alt_screen() {
+        let key = if ev.dy > 0.0 { TermKey::Up } else { TermKey::Down };
+        let steps = (ev.dy.abs() / metrics.cell_h).ceil().clamp(1.0, 5.0) as usize;
+        let seq = encode_key(key, KeyMods::NONE, tab.engine.is_app_cursor());
+        for _ in 0..steps {
+            tab.write_pty(&seq);
+        }
+        return true;
+    }
+
+    // Primary buffer: scroll scrollback smoothly (positive dy scrolls up into history).
+    // Even if wheeled over the bottom live pane while split is open, scrolling up smoothly
+    // moves the scrollback pane.
+    let _ = is_bottom_live_pane;
+    state.wheel_accum_px += ev.dy;
+    let lines = (state.wheel_accum_px / (metrics.cell_h * 0.7)).trunc() as i32;
+    if lines != 0 {
+        state.wheel_accum_px -= (lines as f32) * (metrics.cell_h * 0.7);
+        if let Some(tab) = state.active_tab_mut() {
+            tab.engine.scroll_delta(lines);
+        }
+        state.poke_scrollbar();
+    }
+    true
+}
+
+/// Handle left-button press/drag/release on a terminal grid pane (both SGR mouse reporting and text selection).
+pub fn on_terminal_drag(
+    state: &mut AppState,
+    drag: &mut Drag,
+    tx: &mut Tx,
+    start_grid_line: i32,
+    pane_rows: usize,
+    is_live_pane: bool,
+) {
+    state.context_menu = None;
+    tx.focus(TERMINAL_FOCUS_KEY, false);
+
+    let (cols, _, metrics) = state.compute_grid_dims();
+    let pos = local_xy_to_grid_pos(drag.x, drag.y, metrics, cols, pane_rows, start_grid_line);
+
+    let Some(tab) = state.active_tab_mut() else {
+        return;
+    };
+
+    // Forward SGR/X10 mouse events to TUI apps (`micro`, `htop`, `tmux`) when enabled and Shift is NOT held.
+    if is_live_pane && tab.engine.is_mouse_reporting() && !drag.press_mods.shift {
+        let col = pos.col as u16;
+        let row = pos.line.max(0) as u16;
+        let mods = KeyMods {
+            shift: drag.press_mods.shift,
+            alt: drag.press_mods.alt,
+            ctrl: drag.press_mods.ctrl,
+        };
+        let sgr = tab.engine.is_sgr_mouse();
+        match drag.phase {
+            Phase::Down => {
+                let seq = encode_mouse(MouseButton::Left, MouseAction::Press, col, row, mods, sgr);
+                tab.write_pty(&seq);
+            }
+            Phase::Move if tab.engine.is_mouse_drag_reporting() => {
+                let seq = encode_mouse(MouseButton::Left, MouseAction::Motion, col, row, mods, sgr);
+                tab.write_pty(&seq);
+            }
+            Phase::Up => {
+                let seq = encode_mouse(MouseButton::Left, MouseAction::Release, col, row, mods, sgr);
+                tab.write_pty(&seq);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Standard terminal text selection (supports drag, double-click word, triple-click line across scrollback).
+    match drag.phase {
+        Phase::Down => {
+            let kind = click_count_to_selection_kind(drag.clicks);
+            tab.engine.start_selection(pos, kind);
+        }
+        Phase::Move => {
+            tab.engine.update_selection(pos);
+        }
+        Phase::Up => {
+            let moved = (drag.dx * drag.dx + drag.dy * drag.dy).sqrt() > 3.0;
+            if drag.clicks <= 1 && !moved {
+                tab.engine.clear_selection();
+            } else {
+                tab.engine.update_selection(pos);
+                // Offer selection to Linux X11/Wayland PRIMARY selection for middle-click paste (Section 6).
+                tx.offer_primary_selection(|s: &AppState| {
+                    s.active_tab()
+                        .and_then(|t| t.engine.selected_text())
+                        .unwrap_or_default()
+                });
+            }
+        }
+    }
+}
+
+/// Handle right-click on a terminal grid pane (Copy selected text and/or Copy Link, Section 6).
+pub fn on_terminal_secondary_press(
+    state: &mut AppState,
+    press: PointerPress,
+    local_x: f32,
+    local_y: f32,
+    tx: &mut Tx,
+    start_grid_line: i32,
+    pane_rows: usize,
+) {
+    let (cols, _, metrics) = state.compute_grid_dims();
+    let pos = local_xy_to_grid_pos(local_x, local_y, metrics, cols, pane_rows, start_grid_line);
+
+    let (selected_text, link_url) = match state.active_tab() {
+        Some(tab) => (
+            tab.engine.selected_text(),
+            tab.engine.link_at(pos.line, pos.col),
+        ),
+        None => return,
+    };
+
+    if selected_text.is_none() && link_url.is_none() {
+        state.context_menu = None;
+        return;
+    }
+
+    // Use native popup menu on platforms that support it (macOS), or crisp dark in-window menu (Linux).
+    if rune::popup_menu_supported() {
+        let mut items = Vec::new();
+        if selected_text.is_some() {
+            items.push(PopupItem::new("copy", "Copy"));
+        }
+        if link_url.is_some() {
+            items.push(PopupItem::new("copy_link", "Copy Link"));
+        }
+        let menu = PopupMenu::new().items(items);
+        let sel_clone = selected_text.clone();
+        let link_clone = link_url.clone();
+        tx.popup_menu(menu, press, move |_s: &mut AppState, picked, tx| match picked {
+            Some("copy") => {
+                if let Some(txt) = sel_clone {
+                    tx.copy(txt);
+                }
+            }
+            Some("copy_link") => {
+                if let Some(url) = link_clone {
+                    tx.copy(url);
+                }
+            }
+            _ => {}
+        });
+    } else {
+        state.context_menu = Some(ContextMenuState {
+            x: press.x,
+            y: press.y,
+            selected_text,
+            link_url,
+        });
+    }
+}
+
+/// Handle middle-click paste from Linux primary selection (Section 6).
+pub fn on_terminal_middle_press(_state: &mut AppState, tx: &mut Tx) {
+    tx.read_primary_selection(|s: &mut AppState, text, _| {
+        if let Some(text) = text {
+            if !text.is_empty() {
+                paste_into_active_tab(s, &text);
+            }
+        }
+    });
+}
+
+fn key_ascii_char(ev: &KeyEvent, tx: &Tx) -> Option<char> {
+    if let Some(base) = tx.key_base() {
+        return Some(base.to_ascii_lowercase());
+    }
+    match &ev.key {
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        Key::Text(t) => t.chars().next().map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn is_shortcut_char(ev: &KeyEvent, tx: &Tx, target: char, is_mac: bool, linux_needs_shift: bool) -> bool {
+    let Some(c) = key_ascii_char(ev, tx) else {
+        return false;
+    };
+    if c != target {
+        return false;
+    }
+    if is_mac {
+        ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
+    } else {
+        ev.mods.ctrl && (ev.mods.shift == linux_needs_shift) && !ev.mods.alt && !ev.mods.logo
+    }
+}

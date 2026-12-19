@@ -828,6 +828,7 @@ mod tests {
                 .as_bytes(),
             );
 
+            let ts = TextSystem::new(BUNDLED_FONTS, (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY));
             let m = CellMetrics::measure(scale);
             let w_pt = 16.0 * m.cell_w;
             let h_pt = 6.0 * m.cell_h;
@@ -836,7 +837,6 @@ mod tests {
             let cw_px = (m.cell_w * scale).round() as u32;
             let ch_px = (m.cell_h * scale).round() as u32;
 
-            let ts = TextSystem::new(BUNDLED_FONTS, (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY));
             let mut rt = Runtime::with_text(
                 RenderTestState { engine },
                 test_view,

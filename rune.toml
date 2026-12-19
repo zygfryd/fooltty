@@ -1,0 +1,20 @@
+[dev]
+bin = "fooltty"
+
+[bundle]
+bin = "fooltty"
+name = "fooltty"
+identifier = "local.zygfryd.fooltty"
+category = "public.app-category.developer-tools"
+# Unsandboxed native macOS .app bundle with privacy usage descriptions so TCC
+# permissions (Full Disk Access, Files & Folders, Developer Tools, Local Network)
+# and Touch ID sudo inherit cleanly just like Terminal.app.
+# For persistent macOS TCC across rebuilds, sign with a persistent local certificate:
+#   APPLE_SIGN_IDENTITY="fooltty-local-dev" rune bundle
+usage = [
+  "NSAppleEventsUsageDescription=fooltty allows shells and tools run by the user to send Apple Events.",
+  "NSLocalNetworkUsageDescription=fooltty allows shells and tools run by the user (such as ssh) to access local network devices.",
+  "NSDesktopFolderUsageDescription=fooltty allows shells and tools run by the user to access files in the Desktop folder.",
+  "NSDocumentsFolderUsageDescription=fooltty allows shells and tools run by the user to access files in the Documents folder.",
+  "NSDownloadsFolderUsageDescription=fooltty allows shells and tools run by the user to access files in the Downloads folder.",
+]

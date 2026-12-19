@@ -1,0 +1,333 @@
+//! Terminal viewport (Sections 3, 5, 6, 11):
+//! - Pure `#000000` background
+//! - Single 100% live viewport when `display_offset == 0` or in alt screen
+//! - Automatic ~75% top scrollback / ~25% bottom live-tail split when scrolled into history
+//!   (with mouse-draggable horizontal divider & double-click collapse, ZERO `SIGWINCH`)
+//! - Translucent overlay scrollbar on the right edge (attached to top 75% pane when split;
+//!   hidden in alt screen; hover/scroll/keyboard visibility + thumb drag & track click)
+
+use rune::{
+    Color, Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Tx, WheelEvent,
+    col, el, grid,
+};
+use term_core::terminal::TermCursorShape;
+
+use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows, cursor_color};
+use crate::input::{
+    TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
+    on_terminal_wheel,
+};
+use crate::state::{AppState, SPLIT_DIVIDER_H};
+use crate::view::{chrome, modals, search};
+
+const SCROLLBAR_W: f32 = 10.0;
+const SCROLLBAR_HIT_W: f32 = 18.0;
+
+pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    let scale = cx.env().scale;
+    let (cols, total_rows, metrics) = state.compute_grid_dims();
+    let (_, vh) = state.viewport_rect_size();
+
+    let mut container = col()
+        .key(TERMINAL_FOCUS_KEY)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(BG_BLACK)
+        .focusable(true)
+        .clip_rounded(0.0);
+
+    if let Some(tab) = state.active_tab() {
+        let is_alt = tab.engine.is_alt_screen();
+        let display_offset = tab.engine.display_offset();
+        let split_active = !is_alt && display_offset > 0;
+
+        let search_matches = if state.search.open {
+            state.search.matches.as_slice()
+        } else {
+            &[]
+        };
+        let active_match = if state.search.open {
+            state.search.active_match
+        } else {
+            None
+        };
+        let selection = tab.engine.selection();
+        let (cur_col, cur_row, cur_shape, cur_vis) = tab.engine.cursor();
+
+        if !split_active {
+            // Single 100% live viewport
+            let snap = tab.engine.snapshot_rows(0, usize::from(total_rows));
+            let overlay = GridOverlay {
+                selection,
+                search_matches,
+                active_match,
+                cursor: Some((cur_row as i32, cur_col, cur_shape, cur_vis)),
+                focused: state.window_focused,
+            };
+            let rows = build_grid_rows(&snap, metrics, scale, &overlay);
+            let mut g = grid(cols, metrics.cell_w, metrics.cell_h, rows)
+                .key("live-grid")
+                .w_full()
+                .grow(1.0)
+                .ime_cursor()
+                .ime_option_as_alt_mode(OptionAsAlt::Left)
+                .ime_purpose(ImePurpose::Terminal);
+
+            if cur_vis && cur_shape == TermCursorShape::Block && state.window_focused {
+                g = g.grid_caret(cur_col, cur_row).grid_caret_color(cursor_color());
+            }
+
+            let pane_rows = usize::from(total_rows);
+            g = attach_pane_interactions(g, 0, pane_rows, true);
+            container = container.child(g);
+
+            if !is_alt {
+                container = container.child(overlay_scrollbar(state, vh));
+            }
+        } else {
+            // MUD-client style split scrollback (~75% top scrollback / ~25% bottom live tail)
+            let (top_rows, bottom_rows) = state.compute_split_rows(total_rows, metrics.cell_h);
+            let top_start = -(display_offset as i32);
+            let bottom_start = tab.engine.live_tail_start_line(bottom_rows);
+
+            let top_h = (top_rows as f32) * metrics.cell_h;
+
+            // Top ~75% anchored scrollback pane (with overlay scrollbar attached to this pane!)
+            let top_snap = tab.engine.snapshot_rows(top_start, top_rows);
+            let top_overlay = GridOverlay {
+                selection,
+                search_matches,
+                active_match,
+                cursor: None,
+                focused: false,
+            };
+            let top_grid_rows = build_grid_rows(&top_snap, metrics, scale, &top_overlay);
+            let top_grid = attach_pane_interactions(
+                grid(cols, metrics.cell_w, metrics.cell_h, top_grid_rows)
+                    .key("scrollback-grid")
+                    .w_full()
+                    .h_full(),
+                top_start,
+                top_rows,
+                false,
+            );
+
+            let top_pane = col()
+                .key("scrollback-pane")
+                .w_full()
+                .h(top_h)
+                .shrink()
+                .clip_rounded(0.0)
+                .child(top_grid)
+                .child(overlay_scrollbar(state, top_h));
+
+            // Crisp mouse-draggable horizontal divider (double-click collapses back to 100% live)
+            let divider = split_horizontal_divider(state, vh);
+
+            // Bottom ~25% live tail pane (keeps latest output & cursor/prompt visible; zero SIGWINCH)
+            let bot_snap = tab.engine.snapshot_rows(bottom_start, bottom_rows);
+            let cur_in_bottom = (cur_row as i32) >= bottom_start
+                && (cur_row as i32) < bottom_start + (bottom_rows as i32);
+            let bot_overlay = GridOverlay {
+                selection,
+                search_matches,
+                active_match,
+                cursor: cur_in_bottom.then_some((cur_row as i32, cur_col, cur_shape, cur_vis)),
+                focused: state.window_focused,
+            };
+            let bot_grid_rows = build_grid_rows(&bot_snap, metrics, scale, &bot_overlay);
+            let mut bot_grid = grid(cols, metrics.cell_w, metrics.cell_h, bot_grid_rows)
+                .key("live-tail-grid")
+                .w_full()
+                .grow(1.0)
+                .ime_cursor()
+                .ime_option_as_alt_mode(OptionAsAlt::Left)
+                .ime_purpose(ImePurpose::Terminal);
+
+            if cur_in_bottom && cur_vis && cur_shape == TermCursorShape::Block && state.window_focused
+            {
+                let rel_row = ((cur_row as i32) - bottom_start) as u16;
+                bot_grid = bot_grid
+                    .grid_caret(cur_col, rel_row)
+                    .grid_caret_color(cursor_color());
+            }
+            bot_grid = attach_pane_interactions(bot_grid, bottom_start, bottom_rows, true);
+
+            container = container
+                .child(top_pane)
+                .child(divider)
+                .child(bot_grid);
+        }
+    }
+
+    // Floating compact scrollback search bar (Section 4)
+    if state.search.open {
+        container = container.child(search::search_bar_overlay(state));
+    }
+
+    // Centered tab-scoped Secure Input overlay (Section 7)
+    if let Some(secure_modal) = modals::secure_input_overlay(state) {
+        container = container.child(secure_modal);
+    }
+
+    // Centered tab-scoped SSH Signature Request modal (Section 8)
+    if let Some(ssh_modal) = modals::ssh_sign_modal_overlay(state) {
+        container = container.child(ssh_modal);
+    }
+
+    container
+}
+
+fn attach_pane_interactions(
+    el: El,
+    start_grid_line: i32,
+    pane_rows: usize,
+    is_live_pane: bool,
+) -> El {
+    el.cursor(Cursor::Text)
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            on_terminal_drag(s, drag, tx, start_grid_line, pane_rows, is_live_pane);
+        })
+        .on_wheel(move |s: &mut AppState, ev: WheelEvent, _tx: &mut Tx| {
+            on_terminal_wheel(s, ev, is_live_pane)
+        })
+        .on_secondary_press(move |s: &mut AppState, press: PointerPress, tx: &mut Tx| {
+            // Estimate local pane coordinates from window press coordinates.
+            let local_x = (press.x - s.sidebar_width - crate::state::SIDEBAR_DIVIDER_W).max(0.0);
+            let local_y = if is_live_pane && s.active_tab().is_some_and(|t| t.engine.display_offset() > 0 && !t.engine.is_alt_screen()) {
+                let (_, total_rows, m) = s.compute_grid_dims();
+                let (top_rows, _) = s.compute_split_rows(total_rows, m.cell_h);
+                (press.y - (top_rows as f32) * m.cell_h - SPLIT_DIVIDER_H).max(0.0)
+            } else {
+                press.y.max(0.0)
+            };
+            on_terminal_secondary_press(s, press, local_x, local_y, tx, start_grid_line, pane_rows);
+        })
+        .on_middle_press(|s: &mut AppState, tx: &mut Tx| {
+            on_terminal_middle_press(s, tx);
+        })
+}
+
+fn split_horizontal_divider(state: &AppState, viewport_h: f32) -> El {
+    let c = chrome();
+    let start_ratio = state.split_ratio;
+    let vh = viewport_h.max(100.0);
+
+    el().key("split-scrollback-divider")
+        .w_full()
+        .h(SPLIT_DIVIDER_H)
+        .shrink()
+        .center()
+        .cursor(Cursor::ResizeRow)
+        .fill(Color::srgb_u8(14, 16, 20))
+        .on_double_press(|s: &mut AppState, _tx: &mut Tx| {
+            // Section 3: double-clicking horizontal divider collapses split back to 100% live view.
+            if let Some(tab) = s.active_tab_mut() {
+                tab.engine.scroll_to_bottom();
+            }
+        })
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _tx: &mut Tx| {
+            match drag.phase {
+                Phase::Down => {
+                    drag.data = s.split_ratio;
+                }
+                Phase::Move | Phase::Up => {
+                    let base = if drag.data > 0.0 { drag.data } else { start_ratio };
+                    let next = (base + drag.dy / vh).clamp(0.20, 0.88);
+                    s.split_ratio = next;
+                }
+            }
+        })
+        .child(el().w_full().h(1.0).fill(c.divider))
+}
+
+/// Translucent overlay scrollbar rendered on the right edge of the terminal viewport
+/// (or top 75% scrollback pane when split is active). Zero columns stolen when hidden.
+fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
+    let c = chrome();
+    let visible = state.is_scrollbar_visible();
+    let (history, offset, screen_rows) = state.active_tab().map_or((0, 0, 24), |t| {
+        (
+            t.engine.history_size(),
+            t.engine.display_offset(),
+            usize::from(t.engine.rows()),
+        )
+    });
+
+    let total_lines = history + screen_rows;
+    let track_inner = (track_h - 8.0).max(24.0);
+    let thumb_h = if total_lines > 0 {
+        ((screen_rows as f32 / total_lines as f32) * track_inner).clamp(24.0, track_inner)
+    } else {
+        track_inner
+    };
+    let travel = (track_inner - thumb_h).max(1.0);
+    // offset == history => top (y = 0); offset == 0 => bottom (y = travel)
+    let frac_from_top = if history > 0 {
+        1.0 - (offset as f32 / history as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let thumb_y = 4.0 + frac_from_top * travel;
+
+    let mut hit_zone = el()
+        .key("overlay-scrollbar")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .w(SCROLLBAR_HIT_W)
+        .cursor(Cursor::Pointer)
+        .on_hover_change(|s: &mut AppState, hovering, _tx| {
+            s.scrollbar_hovered = hovering;
+            if hovering {
+                s.poke_scrollbar();
+            }
+        })
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _tx: &mut Tx| {
+            match drag.phase {
+                Phase::Down => {
+                    s.scrollbar_dragging = true;
+                    s.poke_scrollbar();
+                    jump_scrollbar_to_y(s, drag.y, track_inner, thumb_h);
+                }
+                Phase::Move => {
+                    s.poke_scrollbar();
+                    jump_scrollbar_to_y(s, drag.y, track_inner, thumb_h);
+                }
+                Phase::Up => {
+                    s.scrollbar_dragging = false;
+                    s.poke_scrollbar();
+                }
+            }
+        });
+
+    if visible {
+        let track = el()
+            .key("overlay-scrollbar-track")
+            .pin(Some(2.0), Some(3.0), Some(2.0), None)
+            .w(SCROLLBAR_W)
+            .radius(SCROLLBAR_W * 0.5)
+            .fill(c.scrollbar_track);
+
+        let thumb = el()
+            .key("overlay-scrollbar-thumb")
+            .absolute(SCROLLBAR_HIT_W - SCROLLBAR_W - 3.0, thumb_y)
+            .size(SCROLLBAR_W - 2.0, thumb_h)
+            .radius((SCROLLBAR_W - 2.0) * 0.5)
+            .fill(c.scrollbar_thumb);
+
+        hit_zone = hit_zone.child(track).child(thumb);
+    }
+
+    hit_zone
+}
+
+fn jump_scrollbar_to_y(state: &mut AppState, local_y: f32, track_inner: f32, thumb_h: f32) {
+    let travel = (track_inner - thumb_h).max(1.0);
+    let clamped = (local_y - 4.0 - thumb_h * 0.5).clamp(0.0, travel);
+    let frac_from_top = clamped / travel;
+    if let Some(tab) = state.active_tab_mut() {
+        let history = tab.engine.history_size();
+        let target_offset = ((1.0 - frac_from_top) * history as f32).round() as usize;
+        tab.engine.scroll_to_offset(target_offset);
+    }
+}
