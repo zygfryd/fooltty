@@ -3,16 +3,43 @@
 
 use std::io;
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 /// Kernel-verified peer credentials on a connected Unix domain socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// On Linux (kernel 6.18+), holds the `SO_PEERPIDFD` handle so the peer's `struct pid`
+/// stays pinned across verification and `/proc` inspection, eliminating PID-reuse races.
+#[derive(Debug)]
 pub struct PeerCred {
     pub pid: i32,
     pub uid: u32,
+    #[cfg(target_os = "linux")]
+    pidfd: OwnedFd,
+}
+
+impl PeerCred {
+    /// Confirm the peer process pinned by `SO_PEERPIDFD` has not exited (and thus `pid`
+    /// cannot have been recycled) since the socket connected.
+    pub fn is_alive(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mut pfd = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            rc == 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
 }
 
 /// Verified caller process attribution displayed in Secure Input and SSH Signature modals.
@@ -35,29 +62,50 @@ impl CallerAttribution {
 }
 
 /// Read kernel-verified peer UID and PID from a connected `UnixStream`.
+/// On Linux (kernel 6.18+), obtains a race-free `pidfd` via `SO_PEERPIDFD` and queries
+/// `PIDFD_GET_INFO` for atomic `tgid` + `euid` verification.
 pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCred> {
     let fd = stream.as_raw_fd();
 
     #[cfg(target_os = "linux")]
     {
-        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let mut raw_pidfd: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
                 fd,
                 libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
+                libc::SO_PEERPIDFD,
+                (&mut raw_pidfd as *mut libc::c_int).cast(),
                 &mut len,
             )
         };
-        if rc != 0 {
+        if rc != 0 || raw_pidfd < 0 {
             return Err(io::Error::last_os_error());
         }
-        if cred.pid <= 0 {
+        // SAFETY: `SO_PEERPIDFD` returns a newly created pidfd owned by this process.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd) };
+        let _ = crate::pty::set_cloexec(pidfd.as_raw_fd(), true);
+
+        let mut info: libc::pidfd_info = unsafe { std::mem::zeroed() };
+        info.mask = u64::from(libc::PIDFD_INFO_PID | libc::PIDFD_INFO_CREDS);
+        let irc = unsafe { libc::ioctl(pidfd.as_raw_fd(), libc::PIDFD_GET_INFO, &mut info) };
+        if irc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let required = u64::from(libc::PIDFD_INFO_PID | libc::PIDFD_INFO_CREDS);
+        if (info.mask & required) != required || info.tgid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "incomplete PIDFD_GET_INFO peer credentials",
+            ));
+        }
+        let pid = i32::try_from(info.tgid)
+            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "invalid peer pid"))?;
+        if pid <= 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid peer pid"));
         }
-        Ok(PeerCred { pid: cred.pid, uid: cred.uid })
+        Ok(PeerCred { pid, uid: info.euid, pidfd })
     }
 
     #[cfg(target_os = "macos")]
@@ -144,9 +192,10 @@ pub fn is_descendant_of(mut pid: i32, ancestor_pid: i32) -> bool {
 }
 
 /// Check whether `pid`'s controlling TTY matches the PTY slave device path (e.g. `/dev/pts/3`).
+/// Fails closed if `slave_path` is unavailable.
 pub fn process_tty_matches(pid: i32, slave_path: Option<&str>) -> bool {
     let Some(slave_path) = slave_path else {
-        return true;
+        return false;
     };
     let Ok(meta) = std::fs::metadata(Path::new(slave_path)) else {
         return false;
@@ -386,7 +435,12 @@ mod tests {
         let cred = peer_credentials(&server).expect("peer cred");
         assert_eq!(cred.pid, std::process::id() as i32);
         assert_eq!(cred.uid, current_uid());
+        assert!(cred.is_alive());
         assert!(is_descendant_of(cred.pid, cred.pid));
+        assert!(
+            !process_tty_matches(cred.pid, None),
+            "missing PTY slave path must fail closed"
+        );
 
         let attr = inspect_caller(cred.pid);
         assert_eq!(attr.pid, cred.pid);

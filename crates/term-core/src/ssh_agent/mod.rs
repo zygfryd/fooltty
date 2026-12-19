@@ -392,6 +392,9 @@ fn handle_agent_client(
     if !skip_ancestry_check && (shell_pid <= 0 || !is_descendant_of(cred.pid, shell_pid)) {
         return;
     }
+    if !cred.is_alive() {
+        return;
+    }
 
     let Ok(mut upstream) = UnixStream::connect(backing_sock) else {
         return;
@@ -412,6 +415,9 @@ fn handle_agent_client(
                         let comment = resolve_key_comment(&key_blob, &comments, &mut upstream);
                         let key = parse_public_key_details(&key_blob, comment);
                         let caller = inspect_caller(cred.pid);
+                        if !cred.is_alive() {
+                            break;
+                        }
                         let disconnected = Arc::new(AtomicBool::new(false));
                         let (rtx, rrx) = mpsc::channel();
                         let req = PendingSignRequest {

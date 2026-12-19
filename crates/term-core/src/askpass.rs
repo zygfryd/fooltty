@@ -1,7 +1,7 @@
 //! Per-window `0600` Unix domain socket askpass daemon, defense-in-depth per-tab verification,
 //! non-secret prompt detection, and `--askpass` helper client with `/dev/tty` fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -112,6 +112,40 @@ pub struct PendingAskpass {
 }
 
 impl PendingAskpass {
+    /// Construct a synthetic pending askpass request for headless UI/queue tests.
+    /// The returned receiver yields `Some(secret)` on submit or `None` on cancel/drop.
+    pub fn new_for_test(
+        id: u64,
+        tab_id: u64,
+        prompt: String,
+        caller: CallerAttribution,
+    ) -> (Self, mpsc::Receiver<Option<String>>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let _ = thread::Builder::new().name("fooltty-askpass-test-rx".into()).spawn(move || {
+            let reply = match rx.recv() {
+                Ok(AskpassReply::Secret(s)) => Some((*s).clone()),
+                _ => None,
+            };
+            let _ = out_tx.send(reply);
+        });
+        let non_secret = is_non_secret_prompt(&prompt);
+        (
+            Self {
+                id,
+                tab_id,
+                prompt,
+                caller,
+                non_secret,
+                client_disconnected: Arc::clone(&disconnected),
+                responder: Some(tx),
+            },
+            out_rx,
+            disconnected,
+        )
+    }
+
     pub fn is_client_disconnected(&self) -> bool {
         self.client_disconnected.load(Ordering::SeqCst)
     }
@@ -133,6 +167,52 @@ impl Drop for PendingAskpass {
     fn drop(&mut self) {
         if let Some(tx) = self.responder.take() {
             let _ = tx.send(AskpassReply::Cancel);
+        }
+    }
+}
+
+/// Per-tab FIFO queue of verified pending askpass requests (mirroring `TabSignQueue`).
+#[derive(Default)]
+pub struct TabAskpassQueue {
+    queue: VecDeque<PendingAskpass>,
+}
+
+impl TabAskpassQueue {
+    pub fn push(&mut self, req: PendingAskpass) {
+        self.queue.push_back(req);
+    }
+
+    pub fn front(&self) -> Option<&PendingAskpass> {
+        self.queue.front()
+    }
+
+    pub fn pop_front(&mut self) -> Option<PendingAskpass> {
+        self.queue.pop_front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Prune any entries whose requesting askpass helper disconnected (`POLLHUP`/EOF).
+    /// Returns `(pruned_any, front_changed)`.
+    pub fn prune_disconnected(&mut self) -> (bool, bool) {
+        let prev_front_id = self.queue.front().map(|r| r.id);
+        let before = self.queue.len();
+        self.queue.retain(|r| !r.is_client_disconnected());
+        let pruned_any = self.queue.len() != before;
+        let front_changed = self.queue.front().map(|r| r.id) != prev_front_id;
+        (pruned_any, front_changed)
+    }
+
+    /// Cancel and drain all queued askpass requests cleanly (tab close / live restart).
+    pub fn cancel_all(&mut self) {
+        while let Some(req) = self.queue.pop_front() {
+            req.cancel();
         }
     }
 }
@@ -340,7 +420,7 @@ fn handle_askpass_conn(
         return;
     };
 
-    // 4. Process-tree, controlling TTY, and foreground process group checks
+    // 4. Process-tree, controlling TTY, and foreground process group checks (all fail-closed)
     if !is_descendant_of(cred.pid, binding.shell_pid) {
         let _ = send_askpass_resp(&mut stream, false, "");
         return;
@@ -350,13 +430,15 @@ fn handle_askpass_conn(
             let _ = send_askpass_resp(&mut stream, false, "");
             return;
         }
-        if let Some(fg_pgrp) = (binding.fg_pgrp_fn)() {
-            let peer_pgrp = process_pgrp(cred.pid);
-            let parent_pgrp = parent_pid(cred.pid).and_then(process_pgrp);
-            if peer_pgrp != Some(fg_pgrp) && parent_pgrp != Some(fg_pgrp) {
-                let _ = send_askpass_resp(&mut stream, false, "");
-                return;
-            }
+        let Some(fg_pgrp) = (binding.fg_pgrp_fn)() else {
+            let _ = send_askpass_resp(&mut stream, false, "");
+            return;
+        };
+        let peer_pgrp = process_pgrp(cred.pid);
+        let parent_pgrp = parent_pid(cred.pid).and_then(process_pgrp);
+        if peer_pgrp != Some(fg_pgrp) && parent_pgrp != Some(fg_pgrp) {
+            let _ = send_askpass_resp(&mut stream, false, "");
+            return;
         }
     }
 
@@ -366,6 +448,10 @@ fn handle_askpass_conn(
         .filter(|&ppid| ppid != binding.shell_pid && is_descendant_of(ppid, binding.shell_pid))
         .unwrap_or(cred.pid);
     let caller = inspect_caller(attr_pid);
+    if !cred.is_alive() {
+        let _ = send_askpass_resp(&mut stream, false, "");
+        return;
+    }
 
     let disconnected = Arc::new(AtomicBool::new(false));
     let (resp_tx, resp_rx) = mpsc::channel();
@@ -623,5 +709,75 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn askpass_server_fails_closed_when_tty_or_fg_pgrp_missing() {
+        let dir = std::env::temp_dir().join(format!("fooltty-askpass-fc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let server = AskpassServer::bind(&dir, Arc::new(|| {})).expect("bind askpass");
+        let token = generate_tab_token();
+
+        server.register_tab(AskpassTabBinding {
+            tab_id: 7,
+            token: token.clone(),
+            shell_pid: std::process::id() as i32,
+            slave_path: None,
+            fg_pgrp_fn: Arc::new(|| None),
+            skip_tty_pgrp_check: false,
+        });
+
+        let sock = server.socket_path().to_path_buf();
+        let client = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            let req = WireAskpassReq { token, prompt: "Password:".into() };
+            writeln!(s, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+            let mut resp = String::new();
+            BufReader::new(&s).read_line(&mut resp).unwrap();
+            serde_json::from_str::<WireAskpassResp>(resp.trim()).unwrap()
+        });
+        assert!(!client.join().unwrap().ok, "missing slave_path/fg_pgrp must fail closed");
+        assert!(server.try_recv().is_none());
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_askpass_queue_preserves_fifo_order_and_prunes_disconnected() {
+        let caller = CallerAttribution {
+            pid: 100,
+            exe_path: "/usr/bin/ssh".into(),
+            cmdline: "ssh host".into(),
+            is_setuid_fallback: false,
+        };
+        let (r1, rx1, _d1) = PendingAskpass::new_for_test(1, 1, "Pass 1:".into(), caller.clone());
+        let (r2, rx2, d2) = PendingAskpass::new_for_test(2, 1, "Pass 2:".into(), caller.clone());
+        let (r3, rx3, _d3) = PendingAskpass::new_for_test(3, 1, "Pass 3:".into(), caller);
+
+        let mut q = TabAskpassQueue::default();
+        q.push(r1);
+        q.push(r2);
+        q.push(r3);
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.front().unwrap().id, 1);
+
+        // Disconnect middle request -> pruned cleanly without disturbing front!
+        d2.store(true, Ordering::SeqCst);
+        let (pruned, front_changed) = q.prune_disconnected();
+        assert!(pruned);
+        assert!(!front_changed);
+        assert_eq!(q.len(), 2);
+        assert_eq!(rx2.recv().unwrap(), None);
+
+        // Submit front -> advances FIFO to request 3
+        q.pop_front().unwrap().submit(Zeroizing::new("pw1".into()));
+        assert_eq!(rx1.recv().unwrap().as_deref(), Some("pw1"));
+        assert_eq!(q.front().unwrap().id, 3);
+
+        // cancel_all drains remaining requests cleanly
+        q.cancel_all();
+        assert!(q.is_empty());
+        assert_eq!(rx3.recv().unwrap(), None);
     }
 }

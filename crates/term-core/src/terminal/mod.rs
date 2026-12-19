@@ -121,7 +121,6 @@ pub struct TermEvents {
     pub title_changed: Option<Option<String>>,
     pub cwd_changed: Option<PathBuf>,
     pub pty_writes: Vec<Vec<u8>>,
-    pub clipboard_store: Option<String>,
     pub entered_alt_screen: bool,
 }
 
@@ -144,7 +143,8 @@ impl EventListener for ProxyListener {
             Event::Title(t) => ev.title_changed = Some(Some(t)),
             Event::ResetTitle => ev.title_changed = Some(None),
             Event::PtyWrite(s) => ev.pty_writes.push(s.into_bytes()),
-            Event::ClipboardStore(_, text) => ev.clipboard_store = Some(text),
+            // OSC 52 clipboard writes are intentionally ignored.
+            Event::ClipboardStore(_, _) => {}
             Event::ColorRequest(idx, fmt) => {
                 let rgb = match idx {
                     0..=15 => self.0.palette.ansi[idx],
