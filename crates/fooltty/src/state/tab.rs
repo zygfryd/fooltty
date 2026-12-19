@@ -231,7 +231,7 @@ pub fn spawn_pty_reader(
                 return;
             };
             let fd = owned.as_raw_fd();
-            let mut buf = [0u8; 16 * 1024];
+            let mut buf = [0u8; 64 * 1024];
             let mut last_noecho = is_fd_termios_password_prompt(owned.as_fd());
 
             while !stop_c.load(Ordering::SeqCst) {
@@ -260,27 +260,50 @@ pub fn spawn_pty_reader(
                     continue;
                 }
                 if (pfd.revents & libc::POLLIN) != 0 {
-                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                    if n > 0 {
-                        last_noecho = is_fd_termios_password_prompt(owned.as_fd());
-                        if tx.send(PtyMsg::Output(buf[..n as usize].to_vec())).is_err() {
+                    let mut sent_any = false;
+                    // Drain immediately available bytes in one burst before waking the UI thread.
+                    for _ in 0..8 {
+                        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n > 0 {
+                            if tx.send(PtyMsg::Output(buf[..n as usize].to_vec())).is_err() {
+                                return;
+                            }
+                            sent_any = true;
+                            let mut check = libc::pollfd {
+                                fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            if unsafe { libc::poll(&mut check, 1, 0) } <= 0
+                                || (check.revents & libc::POLLIN) == 0
+                            {
+                                break;
+                            }
+                        } else if n == 0 {
+                            if sent_any {
+                                wake();
+                            }
+                            let _ = tx.send(PtyMsg::Exited);
+                            wake();
+                            return;
+                        } else {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            if err.kind() == io::ErrorKind::WouldBlock {
+                                break;
+                            }
+                            if sent_any {
+                                wake();
+                            }
+                            let _ = tx.send(PtyMsg::Exited);
+                            wake();
                             return;
                         }
+                    }
+                    if sent_any {
                         wake();
-                    } else if n == 0 {
-                        let _ = tx.send(PtyMsg::Exited);
-                        wake();
-                        return;
-                    } else {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted
-                            || err.kind() == io::ErrorKind::WouldBlock
-                        {
-                            continue;
-                        }
-                        let _ = tx.send(PtyMsg::Exited);
-                        wake();
-                        return;
                     }
                 } else if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     let _ = tx.send(PtyMsg::Exited);

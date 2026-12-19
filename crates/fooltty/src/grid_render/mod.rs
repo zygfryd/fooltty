@@ -96,8 +96,7 @@ fn build_single_row(
 ) -> GridRow {
     let cols = row.cells.len();
     let mut line_text = String::with_capacity(cols + 16);
-    let mut reading_text = String::with_capacity(cols + 16);
-    let mut needs_reading_override = false;
+    let mut reading_text: Option<String> = None;
     let mut spans: Vec<Span> = Vec::new();
     let mut decorations: Vec<TextDecoration> = Vec::new();
     let mut links: Vec<Link> = Vec::new();
@@ -111,12 +110,16 @@ fn build_single_row(
         .and_then(|idx| overlay.search_matches.get(idx))
         .copied();
 
-    let row_matches: Vec<SearchMatch> = overlay
-        .search_matches
-        .iter()
-        .copied()
-        .filter(|m| row.grid_line >= m.start.line && row.grid_line <= m.end.line)
-        .collect();
+    let row_matches: Vec<SearchMatch> = if overlay.search_matches.is_empty() {
+        Vec::new()
+    } else {
+        overlay
+            .search_matches
+            .iter()
+            .copied()
+            .filter(|m| row.grid_line >= m.start.line && row.grid_line <= m.end.line)
+            .collect()
+    };
 
     let mut cur_fill: Option<(u16, Color)> = None;
     let mut active_link: Option<(usize, String)> = None;
@@ -186,9 +189,10 @@ fn build_single_row(
             bg.unwrap_or(BG_BLACK),
         ) {
             has_shape = true;
-            needs_reading_override = true;
+            reading_text
+                .get_or_insert_with(|| line_text.clone())
+                .push(cell.ch);
             line_text.push(' ');
-            reading_text.push(cell.ch);
             continue;
         }
 
@@ -206,8 +210,9 @@ fn build_single_row(
             if cell.italic {
                 st = st.italic();
             }
-            reading_text.push_str(&content);
-            needs_reading_override = true;
+            reading_text
+                .get_or_insert_with(|| line_text.clone())
+                .push_str(&content);
             pinned.push((col_idx as u16, width, content, st, fg));
             line_text.push(' ');
             let byte_end = line_text.len();
@@ -217,7 +222,9 @@ fn build_single_row(
 
         let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
         line_text.push(ch);
-        reading_text.push(ch);
+        if let Some(rt) = &mut reading_text {
+            rt.push(ch);
+        }
         let byte_end = line_text.len();
 
         let non_default_style = !colors_eq(fg, default_fg) || cell.bold || cell.italic;
@@ -263,8 +270,8 @@ fn build_single_row(
     if row.has_wrap_spacer {
         grid_row = grid_row.wrap_spacer();
     }
-    if needs_reading_override {
-        grid_row = grid_row.reading_line(reading_text);
+    if let Some(rt) = reading_text {
+        grid_row = grid_row.reading_line(rt);
     }
     for (start, end, c) in fills {
         grid_row = grid_row.fill(start, end, c);

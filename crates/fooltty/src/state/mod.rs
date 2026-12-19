@@ -667,6 +667,8 @@ impl AppState {
         }
 
         // 1. Drain PTY output & termios updates across all tabs
+        const MAX_DRAIN_BYTES_PER_TAB: usize = 2 * 1024 * 1024;
+        const MAX_DRAIN_TIME_PER_TAB: std::time::Duration = std::time::Duration::from_millis(8);
         let active_id = self.active_tab_id;
         let mut exited_ids = Vec::new();
         let mut has_more_pty = false;
@@ -674,11 +676,16 @@ impl AppState {
             let mut got_output = false;
             let mut got_termios = false;
             let mut pty_writes = Vec::new();
+            let mut hit_budget = false;
             if let Some(rx) = &tab.pty_rx {
-                let mut budget = 64usize;
-                while budget > 0 {
+                let mut drained_bytes = 0usize;
+                let mut drained_chunks = 0usize;
+                let started = std::time::Instant::now();
+                loop {
                     match rx.try_recv() {
                         Ok(PtyMsg::Output(chunk)) => {
+                            drained_bytes += chunk.len();
+                            drained_chunks += 1;
                             let ev = tab.engine.feed(&chunk);
                             if ev.bell && tab.id != active_id {
                                 tab.bell_unread = true;
@@ -687,11 +694,16 @@ impl AppState {
                                 pty_writes.extend(ev.pty_writes);
                             }
                             got_output = true;
-                            budget -= 1;
+                            if drained_bytes >= MAX_DRAIN_BYTES_PER_TAB
+                                || (drained_chunks.is_multiple_of(16)
+                                    && started.elapsed() >= MAX_DRAIN_TIME_PER_TAB)
+                            {
+                                hit_budget = true;
+                                break;
+                            }
                         }
                         Ok(PtyMsg::TermiosChanged) => {
                             got_termios = true;
-                            budget -= 1;
                         }
                         Ok(PtyMsg::Exited) | Err(mpsc::TryRecvError::Disconnected) => {
                             tab.exited = true;
@@ -702,7 +714,7 @@ impl AppState {
                         Err(mpsc::TryRecvError::Empty) => break,
                     }
                 }
-                if budget == 0 && !tab.exited {
+                if hit_budget && !tab.exited {
                     has_more_pty = true;
                 }
             }
@@ -711,7 +723,9 @@ impl AppState {
             }
             if got_output {
                 tab.refresh_termios_state();
-                if let Some(pty) = &tab.pty {
+                if tab.engine.title().is_none_or(|t| t.trim().is_empty())
+                    && let Some(pty) = &tab.pty
+                {
                     tab.fallback_title = pty.fallback_title();
                 }
                 changed = true;
