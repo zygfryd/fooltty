@@ -152,7 +152,7 @@ impl ColorPalette {
 }
 
 #[inline]
-fn ansi_index(color: AnsiColor) -> Option<usize> {
+pub(crate) fn ansi_index(color: AnsiColor) -> Option<usize> {
     match color {
         AnsiColor::Indexed(idx @ 0..=15) => Some(idx as usize),
         AnsiColor::Named(named) => match named {

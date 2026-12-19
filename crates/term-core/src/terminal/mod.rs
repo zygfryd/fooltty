@@ -24,8 +24,8 @@ use crate::DEFAULT_SCROLLBACK_LINES;
 
 pub use palette::{ColorPalette, RenderCell, RenderRow, RgbColor, TermCursorShape, UnderlineStyle};
 use palette::{cell_to_render, empty_render_cell};
-pub use snapshot::{GridSnapshot, SnapshotLine, VtSnapshot};
-use snapshot::{encode_snapshot_as_vt_replay, export_grid_snapshot};
+pub use snapshot::VtSnapshot;
+use snapshot::{write_grid_as_vt_replay, write_vt_trailer};
 
 /// Signed grid position (`Line(i32)`, `Column(usize)`), inclusive on both ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,23 +725,31 @@ impl TerminalEngine {
     /// when a full-screen TUI (`micro`, `less`, etc.) is active during live restart.
     pub fn export_vt_snapshot(&mut self) -> VtSnapshot {
         let primary_active = !self.is_alt_screen();
-        let active_grid = export_grid_snapshot(self.term.grid(), &self.palette);
         let (cx, cy, cursor_shape, _) = self.cursor();
         let mode_bits = self.term.mode().bits();
         let display_offset = self.display_offset();
+        let cols = self.cols();
+        let rows = self.rows();
 
-        let primary_grid_backup = if primary_active {
-            None
+        let mut vt_replay = Vec::with_capacity(65_536);
+        if primary_active {
+            write_grid_as_vt_replay(&mut vt_replay, self.term.grid(), &self.palette);
         } else {
+            // Capture the small active alt-screen frame FIRST before calling `swap_alt()`
+            // (since `alacritty_terminal::Term::swap_alt` resets the alt screen buffer).
+            let mut alt_replay = Vec::with_capacity(8_192);
+            write_grid_as_vt_replay(&mut alt_replay, self.term.grid(), &self.palette);
             self.term.swap_alt();
-            let backup = export_grid_snapshot(self.term.grid(), &self.palette);
+            write_grid_as_vt_replay(&mut vt_replay, self.term.grid(), &self.palette);
             self.term.swap_alt();
-            Some(backup)
-        };
+            vt_replay.extend_from_slice(b"\x1b[0m\x1b[?1049h\x1b[H");
+            vt_replay.extend_from_slice(&alt_replay);
+        }
+        write_vt_trailer(&mut vt_replay, cols, rows, cx, cy, cursor_shape, mode_bits);
 
         VtSnapshot {
-            cols: self.cols(),
-            rows: self.rows(),
+            cols,
+            rows,
             primary_active,
             display_offset,
             mode_bits,
@@ -750,8 +758,7 @@ impl TerminalEngine {
             cursor_shape,
             title: self.title.clone(),
             osc7_cwd: self.osc7_cwd.clone(),
-            active_grid,
-            primary_grid_backup,
+            vt_replay,
         }
     }
 
@@ -761,8 +768,7 @@ impl TerminalEngine {
         self.title = snap.title.clone();
         self.osc7_cwd = snap.osc7_cwd.clone();
 
-        let replay = encode_snapshot_as_vt_replay(snap);
-        self.processor.advance(&mut self.term, &replay);
+        self.processor.advance(&mut self.term, &snap.vt_replay);
         if snap.primary_active && snap.display_offset > 0 {
             self.scroll_to_offset(snap.display_offset);
         }
@@ -1037,7 +1043,7 @@ mod tests {
         engine.feed(b"\x1b[?1049h\x1b[HALT_TUI_CONTENT");
         let alt_snap = engine.export_vt_snapshot();
         assert!(!alt_snap.primary_active);
-        assert!(alt_snap.primary_grid_backup.is_some());
+        assert!(alt_snap.vt_replay.windows(8).any(|w| w == b"\x1b[?1049h"));
 
         let mut restored_alt = TerminalEngine::new(40, 6);
         restored_alt.restore_vt_snapshot(&alt_snap);
