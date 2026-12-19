@@ -158,7 +158,7 @@ pub fn parent_pid(pid: i32) -> Option<i32> {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_kinfo_proc(pid).map(|k| k.kp_eproc.e_ppid)
+        macos_bsdinfo(pid).map(|k| k.pbi_ppid as i32).filter(|&p| p > 0)
     }
 }
 
@@ -230,7 +230,7 @@ pub fn process_tty_matches(pid: i32, slave_path: Option<&str>) -> bool {
 
     #[cfg(target_os = "macos")]
     {
-        macos_kinfo_proc(pid).is_some_and(|k| (k.kp_eproc.e_tdev as u64) == target_rdev)
+        macos_bsdinfo(pid).is_some_and(|k| (k.e_tdev as u64) == target_rdev)
     }
 }
 
@@ -283,7 +283,7 @@ pub fn inspect_caller(pid: i32) -> CallerAttribution {
         let cmdline = match macos_procargs2(pid) {
             Some(c) if !c.is_empty() => c,
             _ => {
-                if macos_kinfo_proc(pid).is_some_and(|k| k.kp_eproc.e_ucred.cr_uid == 0) {
+                if macos_bsdinfo(pid).is_some_and(|k| k.pbi_uid == 0) {
                     is_setuid_fallback = true;
                 }
                 exe_path.clone()
@@ -396,25 +396,19 @@ fn macos_procargs2(pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_kinfo_proc(pid: i32) -> Option<libc::kinfo_proc> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<libc::kinfo_proc>();
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&mut info as *mut libc::kinfo_proc).cast(),
-            &mut size,
-            std::ptr::null_mut(),
+fn macos_bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
             0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            expected,
         )
     };
-    if rc == 0 && size == std::mem::size_of::<libc::kinfo_proc>() {
-        Some(info)
-    } else {
-        None
-    }
+    if n == expected { Some(info) } else { None }
 }
 
 #[cfg(test)]
