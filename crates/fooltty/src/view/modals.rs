@@ -217,44 +217,35 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         .child(text(prompt_text).font(ui_font(12.5)).color(c.text_primary).wrap())
         .child(row().w_full().gap(6.0).items_center().child(input_el).child(toggle_vis_btn));
 
-    let action_row = if !is_askpass {
-        let interrupt_focused = !in_grace && focus == SecureModalFocus::InterruptButton;
-        let interrupt_btn = el()
-            .key("secure-interrupt")
-            .h(30.0)
-            .px(12.0)
-            .radius(5.0)
-            .center()
-            .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
-            .fill(c.input_bg)
-            .border(
-                if interrupt_focused { 2.0 } else { 1.0 },
-                if interrupt_focused { c.text_primary } else { c.danger },
-            )
-            .opacity(controls_opacity)
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if s.is_modal_in_grace() {
-                    return;
-                }
-                s.interrupt_secure_input();
-                sync_focus_for_active_tab(s, tx);
-            })
-            .child(text("Interrupt (^C)").font(ui_font_bold(12.0)).color(c.danger));
+    let interrupt_focused = !in_grace && focus == SecureModalFocus::InterruptButton;
+    let interrupt_btn = el()
+        .key("secure-interrupt")
+        .h(30.0)
+        .px(12.0)
+        .radius(5.0)
+        .center()
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
+        .fill(c.input_bg)
+        .border(
+            if interrupt_focused { 2.0 } else { 1.0 },
+            if interrupt_focused { c.text_primary } else { c.danger },
+        )
+        .opacity(controls_opacity)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
+            s.interrupt_secure_input();
+            sync_focus_for_active_tab(s, tx);
+        })
+        .child(text("Interrupt (^C)").font(ui_font_bold(12.0)).color(c.danger));
 
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(interrupt_btn)
-            .child(row().gap(8.0).child(cancel_btn).child(submit_btn))
-    } else {
-        row()
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .child(cancel_btn)
-            .child(submit_btn)
-    };
+    let action_row = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .child(interrupt_btn)
+        .child(row().gap(8.0).child(cancel_btn).child(submit_btn));
 
     card = card.child(action_row);
 

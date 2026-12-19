@@ -762,8 +762,8 @@ fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     assert!(rt.find("askpass-queue-badge").is_some());
     assert!(!rt.state.active_tab().unwrap().secure_show_plain);
     assert!(
-        rt.find("secure-interrupt").is_none(),
-        "Interrupt (^C) button must remain omitted on askpass prompts"
+        rt.find("secure-interrupt").is_some(),
+        "Interrupt (^C) button must be available on askpass prompts"
     );
 
     // Type secret for request 1 and submit via Enter
@@ -789,6 +789,34 @@ fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(rx2.recv().unwrap().as_deref(), Some("yes"));
+    assert!(rt.find("secure-input-card").is_none());
+
+    // Interrupt (^C) on askpass cancels all queued prompts in one action.
+    let c2 = CallerAttribution {
+        pid: 9002,
+        exe_path: "/usr/bin/ssh".into(),
+        cmdline: "ssh user@host".into(),
+        is_setuid_fallback: false,
+    };
+    let (r3, rx3, _d3) = PendingAskpass::new_for_test(12, tab1_id, "user@host's password:".into(), c2.clone());
+    let (r4, rx4, _d4) = PendingAskpass::new_for_test(13, tab1_id, "user@host's password:".into(), c2);
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.askpass_queue.push(r3);
+        tab.askpass_queue.push(r4);
+        tab.reset_secure_input_for_current_prompt();
+        s.sync_modal_transition();
+    });
+    rt.frame(1.0 / 60.0);
+    advance_past_modal_grace(&mut rt);
+    // Tab: Input -> ToggleVisibility -> InterruptButton
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rx3.recv().unwrap(), None);
+    assert_eq!(rx4.recv().unwrap(), None);
+    assert!(rt.state.active_tab().unwrap().askpass_queue.is_empty());
     assert!(rt.find("secure-input-card").is_none());
 }
 

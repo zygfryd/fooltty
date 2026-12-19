@@ -83,29 +83,18 @@ pub enum SecureModalFocus {
 }
 
 impl SecureModalFocus {
-    const ORDER_WITH_INTERRUPT: [Self; 5] = [
+    const ORDER: [Self; 5] = [
         Self::Input,
         Self::ToggleVisibility,
         Self::InterruptButton,
         Self::CancelButton,
         Self::SubmitButton,
     ];
-    const ORDER_ASKPASS: [Self; 4] = [
-        Self::Input,
-        Self::ToggleVisibility,
-        Self::CancelButton,
-        Self::SubmitButton,
-    ];
 
-    pub fn cycle(self, delta: isize, has_interrupt: bool) -> Self {
-        let order: &[Self] = if has_interrupt {
-            &Self::ORDER_WITH_INTERRUPT
-        } else {
-            &Self::ORDER_ASKPASS
-        };
-        let idx = order.iter().position(|&f| f == self).unwrap_or(0) as isize;
-        let next = (idx + delta).rem_euclid(order.len() as isize) as usize;
-        order[next]
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
+        Self::ORDER[next]
     }
 }
 
@@ -904,16 +893,25 @@ impl AppState {
         self.sync_modal_transition();
     }
 
-    /// Abort a local PTY `termios` password prompt by wiping the buffer, dismissing the overlay,
-    /// and writing `^C` (`0x03`) to the PTY master so `sudo`/`su`/`passwd` receives `SIGINT`.
+    /// Abort a password/askpass prompt by wiping the buffer, cancelling queued askpass requests,
+    /// dismissing any active termios overlay, and writing `^C` (`0x03`) to the PTY master so
+    /// `ssh`/`sudo`/`su`/`passwd` receives `SIGINT` instead of re-prompting.
     pub fn interrupt_secure_input(&mut self) {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        let had_askpass = !tab.askpass_queue.is_empty();
+        let had_termios = tab.termios_password_active;
         tab.wipe_secure_edit();
-        if tab.askpass_queue.is_empty() && tab.termios_password_active {
-            tab.write_pty(&[0x03]);
+        if had_askpass {
+            tab.askpass_queue.cancel_all();
+            tab.reset_secure_input_for_current_prompt();
+        }
+        if had_termios {
             tab.termios_dismissed = true;
+        }
+        if had_askpass || had_termios {
+            tab.write_pty(&[0x03]);
         }
         self.sync_modal_transition();
     }

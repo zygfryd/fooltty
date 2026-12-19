@@ -478,9 +478,6 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         state.secure_modal_focus = SecureModalFocus::Input;
     }
     let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
-    let has_interrupt = state
-        .active_tab()
-        .is_some_and(|t| t.askpass_queue.is_empty() && t.termios_password_active);
 
     match &ev.key {
         Key::Escape => {
@@ -491,7 +488,7 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         Key::Tab if plain => {
             state.secure_modal_focus = state
                 .secure_modal_focus
-                .cycle(if ev.mods.shift { -1 } else { 1 }, has_interrupt);
+                .cycle(if ev.mods.shift { -1 } else { 1 });
             sync_focus_for_active_tab(state, tx);
             return true;
         }
@@ -554,13 +551,7 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         Key::Left if plain => {
             state.secure_modal_focus = match state.secure_modal_focus {
                 SecureModalFocus::SubmitButton => SecureModalFocus::CancelButton,
-                SecureModalFocus::CancelButton => {
-                    if has_interrupt {
-                        SecureModalFocus::InterruptButton
-                    } else {
-                        SecureModalFocus::ToggleVisibility
-                    }
-                }
+                SecureModalFocus::CancelButton => SecureModalFocus::InterruptButton,
                 SecureModalFocus::InterruptButton => SecureModalFocus::ToggleVisibility,
                 SecureModalFocus::ToggleVisibility | SecureModalFocus::Input => {
                     SecureModalFocus::Input
@@ -571,13 +562,7 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         }
         Key::Right if plain => {
             state.secure_modal_focus = match state.secure_modal_focus {
-                SecureModalFocus::ToggleVisibility => {
-                    if has_interrupt {
-                        SecureModalFocus::InterruptButton
-                    } else {
-                        SecureModalFocus::CancelButton
-                    }
-                }
+                SecureModalFocus::ToggleVisibility => SecureModalFocus::InterruptButton,
                 SecureModalFocus::InterruptButton => SecureModalFocus::CancelButton,
                 SecureModalFocus::CancelButton => SecureModalFocus::SubmitButton,
                 other => other,
