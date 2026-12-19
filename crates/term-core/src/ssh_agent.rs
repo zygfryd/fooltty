@@ -107,6 +107,27 @@ pub struct PendingSignRequest {
 }
 
 impl PendingSignRequest {
+    /// Construct a synthetic pending signature request for headless UI tests.
+    pub fn new_for_test(
+        id: u64,
+        tab_id: u64,
+        caller: CallerAttribution,
+        key: SshKeyDetails,
+    ) -> (Self, mpsc::Receiver<bool>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                id,
+                tab_id,
+                caller,
+                key,
+                client_disconnected: Arc::new(AtomicBool::new(false)),
+                responder: Some(tx),
+            },
+            rx,
+        )
+    }
+
     pub fn is_client_disconnected(&self) -> bool {
         self.client_disconnected.load(Ordering::SeqCst)
     }

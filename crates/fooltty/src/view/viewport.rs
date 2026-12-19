@@ -273,7 +273,7 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
 
     let mut hit_zone = el()
         .key("overlay-scrollbar")
-        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(SCROLLBAR_HIT_W)
         .cursor(Cursor::Pointer)
         .on_hover_change(|s: &mut AppState, hovering, _tx| {
@@ -300,17 +300,17 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
             }
         });
 
-    if visible {
+    if visible && history > 0 {
         let track = el()
             .key("overlay-scrollbar-track")
-            .pin(Some(2.0), Some(3.0), Some(2.0), None)
+            .pin(None, Some(2.0), Some(3.0), Some(2.0))
             .w(SCROLLBAR_W)
             .radius(SCROLLBAR_W * 0.5)
             .fill(c.scrollbar_track);
 
         let thumb = el()
             .key("overlay-scrollbar-thumb")
-            .absolute(SCROLLBAR_HIT_W - SCROLLBAR_W - 3.0, thumb_y)
+            .pin(None, Some(thumb_y), Some(4.0), None)
             .size(SCROLLBAR_W - 2.0, thumb_h)
             .radius((SCROLLBAR_W - 2.0) * 0.5)
             .fill(c.scrollbar_thumb);

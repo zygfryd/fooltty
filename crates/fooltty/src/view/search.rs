@@ -15,6 +15,7 @@ pub fn search_bar_overlay(state: &AppState) -> El {
 
     let field = text_input(&state.search.edit, ui_font(12.5))
         .key(SEARCH_INPUT_KEY)
+        .label("Search scrollback")
         .w(210.0)
         .h(26.0)
         .px(7.0)
@@ -93,7 +94,7 @@ pub fn search_bar_overlay(state: &AppState) -> El {
 
     row()
         .key("search-bar")
-        .pin(Some(10.0), Some(14.0), None, None)
+        .pin(None, Some(10.0), Some(18.0), None)
         .px(8.0)
         .py(6.0)
         .gap(6.0)

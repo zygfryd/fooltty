@@ -290,6 +290,7 @@ impl AppState {
     }
 
     /// Construct a headless/test `AppState` with no OS PTYs or Unix sockets.
+    #[cfg(test)]
     pub fn new_headless(cols: u16, rows: u16) -> Self {
         let mut s = Self::new_empty(true);
         let tab = TabState {
