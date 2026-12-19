@@ -3,6 +3,7 @@
 
 pub mod askpass;
 pub mod key_encode;
+pub mod live_restart;
 pub mod process_info;
 pub mod pty;
 pub mod ssh_agent;
