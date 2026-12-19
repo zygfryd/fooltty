@@ -1,4 +1,5 @@
 mod fonts;
+mod grid_render;
 
 use std::rc::Rc;
 
