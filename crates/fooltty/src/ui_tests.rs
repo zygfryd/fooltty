@@ -93,6 +93,31 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
     assert!(rt.find("live-tail-grid").is_some());
     assert!(rt.find("overlay-scrollbar-thumb").is_some());
 
+    // Bottom live-tail rows must stay at the exact same Y coordinates as when unsplit.
+    let (_, total_rows, m) = rt.state.compute_grid_dims();
+    let (top_rows, bottom_rows) = rt.state.compute_split_rows(total_rows, m.cell_h);
+    assert_eq!(top_rows + bottom_rows, usize::from(total_rows));
+    let expected_seam_y = top_rows as f32 * m.cell_h;
+    let elements = rt.elements();
+    let bot_el = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("live-tail-grid"))
+        .expect("live-tail-grid element");
+    assert!(
+        (bot_el.rect[1] - expected_seam_y).abs() < 0.01,
+        "live-tail-grid shifted off unsplit grid: actual_y={} expected_y={expected_seam_y}",
+        bot_el.rect[1]
+    );
+    let div_el = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("split-scrollback-divider"))
+        .expect("split-scrollback-divider element");
+    let div_center_y = div_el.rect[1] + div_el.rect[3] * 0.5;
+    assert!(
+        (div_center_y - expected_seam_y).abs() < 0.01,
+        "divider center {div_center_y} should sit on seam {expected_seam_y}"
+    );
+
     rt.key(KeyEvent { key: Key::End, mods: Mods::SHIFT });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab().unwrap().engine.display_offset(), 0);

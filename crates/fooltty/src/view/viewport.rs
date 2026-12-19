@@ -7,8 +7,8 @@
 //!   hidden in alt screen; hover/scroll/keyboard visibility + thumb drag & track click)
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Tx, WheelEvent,
-    col, el, grid,
+    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Tx, WheelEvent, col, el,
+    grid,
 };
 use term_core::terminal::TermCursorShape;
 
@@ -122,8 +122,9 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .child(top_grid)
                 .child(overlay_scrollbar(state, top_h));
 
-            // Crisp mouse-draggable horizontal divider (double-click collapses back to 100% live)
-            let divider = split_horizontal_divider(state, vh);
+            // Overlay draggable horizontal divider centered on the seam so the bottom live-tail
+            // rows stay at the exact same pixel Y coordinates as when unsplit.
+            let divider = split_horizontal_divider(state, vh, top_h);
 
             // Bottom ~25% live tail pane (keeps latest output & cursor/prompt visible; zero SIGWINCH)
             let bot_snap = tab.engine.snapshot_rows(bottom_start, bottom_rows);
@@ -156,8 +157,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
             container = container
                 .child(top_pane)
-                .child(divider)
-                .child(bot_grid);
+                .child(bot_grid)
+                .child(divider);
         }
     }
 
@@ -200,7 +201,7 @@ fn attach_pane_interactions(
             let local_y = if is_live_pane && s.active_tab().is_some_and(|t| t.engine.display_offset() > 0 && !t.engine.is_alt_screen()) {
                 let (_, total_rows, m) = s.compute_grid_dims();
                 let (top_rows, _) = s.compute_split_rows(total_rows, m.cell_h);
-                (press.y - (top_rows as f32) * m.cell_h - SPLIT_DIVIDER_H).max(0.0)
+                (press.y - (top_rows as f32) * m.cell_h).max(0.0)
             } else {
                 press.y.max(0.0)
             };
@@ -211,18 +212,16 @@ fn attach_pane_interactions(
         })
 }
 
-fn split_horizontal_divider(state: &AppState, viewport_h: f32) -> El {
+fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El {
     let c = chrome();
     let start_ratio = state.split_ratio;
     let vh = viewport_h.max(100.0);
 
     el().key("split-scrollback-divider")
-        .w_full()
+        .pin(Some(0.0), Some(top_h - SPLIT_DIVIDER_H * 0.5), Some(0.0), None)
         .h(SPLIT_DIVIDER_H)
-        .shrink()
         .center()
         .cursor(Cursor::ResizeRow)
-        .fill(Color::srgb_u8(14, 16, 20))
         .on_double_press(|s: &mut AppState, _tx: &mut Tx| {
             // Section 3: double-clicking horizontal divider collapses split back to 100% live view.
             if let Some(tab) = s.active_tab_mut() {

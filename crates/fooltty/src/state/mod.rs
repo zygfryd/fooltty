@@ -389,17 +389,14 @@ impl AppState {
         (cols, rows, m)
     }
 
-    /// Compute row counts `(top_rows, bottom_rows)` for 75/25 split scrollback without resizing PTY.
-    pub fn compute_split_rows(&self, total_rows: u16, cell_h: f32) -> (usize, usize) {
+    /// Compute row counts `(top_rows, bottom_rows)` for 75/25 split scrollback without resizing PTY
+    /// or shifting the bottom live-tail pane off its unsplit row grid.
+    pub fn compute_split_rows(&self, total_rows: u16, _cell_h: f32) -> (usize, usize) {
         let total = usize::from(total_rows).max(4);
-        let (_, vh) = self.viewport_rect_size();
-        let usable_h = (vh - SPLIT_DIVIDER_H).max(cell_h * 4.0);
-        let usable_rows = (usable_h / cell_h).floor().max(4.0) as usize;
-        let capped = usable_rows.min(total);
-        let min_each = 2usize.min(capped / 2);
-        let top = ((capped as f32 * self.split_ratio).round() as usize)
-            .clamp(min_each, capped.saturating_sub(min_each));
-        let bottom = capped.saturating_sub(top).max(1);
+        let min_each = 2usize.min(total / 2);
+        let top = ((total as f32 * self.split_ratio).round() as usize)
+            .clamp(min_each, total.saturating_sub(min_each));
+        let bottom = total.saturating_sub(top).max(1);
         (top, bottom)
     }
 
