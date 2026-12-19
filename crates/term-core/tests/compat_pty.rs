@@ -18,12 +18,14 @@ struct LiveHarness {
 
 impl LiveHarness {
     fn spawn(program: &str, args: Vec<String>, cols: u16, rows: u16) -> Self {
-        let mut cfg = PtySpawnConfig::default();
-        cfg.program = Some(program.into());
-        cfg.args = args;
-        cfg.cols = cols;
-        cfg.rows = rows;
-        cfg.login_shell = false;
+        let cfg = PtySpawnConfig {
+            program: Some(program.into()),
+            args,
+            cols,
+            rows,
+            login_shell: false,
+            ..PtySpawnConfig::default()
+        };
         let pty = PtySession::spawn(&cfg).expect("spawn PTY program");
         let engine = TerminalEngine::new(cols, rows);
         Self { pty, engine, saw_bell: false }

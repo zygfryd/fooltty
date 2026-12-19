@@ -545,13 +545,12 @@ impl AppState {
                 if tab.refresh_termios_state() {
                     changed = true;
                 }
-            } else if let Some(pty) = &mut tab.pty {
-                if pty.try_wait_exited().is_some() {
+            } else if let Some(pty) = &mut tab.pty
+                && pty.try_wait_exited().is_some() {
                     tab.exited = true;
                     exited_ids.push(tab.id);
                     changed = true;
                 }
-            }
             if tab.prune_disconnected_askpass() {
                 changed = true;
             }
@@ -594,8 +593,8 @@ impl AppState {
         }
 
         // 4. Refresh search results if active tab content changed while search bar is open
-        if self.search.open {
-            if let Some(tab) = self.active_tab() {
+        if self.search.open
+            && let Some(tab) = self.active_tab() {
                 let term_gen = tab.engine.generation();
                 let q = self.search.edit.text.clone();
                 if term_gen != self.search.last_term_gen
@@ -608,7 +607,6 @@ impl AppState {
                     changed = true;
                 }
             }
-        }
 
         changed
     }
@@ -750,11 +748,10 @@ impl Drop for AppState {
         self.tabs.clear();
         self.askpass_server = None;
         self.ssh_hub = None;
-        if let Some(dir) = self.runtime_dir.take() {
-            if !self.pending_live_restart {
+        if let Some(dir) = self.runtime_dir.take()
+            && !self.pending_live_restart {
                 let _ = std::fs::remove_dir_all(dir);
             }
-        }
     }
 }
 

@@ -468,11 +468,10 @@ fn forward_frame(
     }
     match read_agent_frame(upstream) {
         Ok((rt, rp)) => {
-            if rt == SSH_AGENT_IDENTITIES_ANSWER {
-                if let Some(cache) = snoop_comments {
+            if rt == SSH_AGENT_IDENTITIES_ANSWER
+                && let Some(cache) = snoop_comments {
                     snoop_identities_answer(&rp, cache);
                 }
-            }
             write_agent_frame(client, rt, &rp).is_ok()
         }
         Err(_) => {

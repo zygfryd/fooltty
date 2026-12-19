@@ -45,13 +45,11 @@ pub const LIVE_RESTART_FORMAT_VERSION: u32 = 1;
 /// Parse `--restore-fd=<N>` from CLI arguments if present.
 pub fn parse_restore_fd_arg(args: &[String]) -> Option<RawFd> {
     for arg in args {
-        if let Some(val) = arg.strip_prefix("--restore-fd=") {
-            if let Ok(fd) = val.parse::<RawFd>() {
-                if fd >= 0 {
+        if let Some(val) = arg.strip_prefix("--restore-fd=")
+            && let Ok(fd) = val.parse::<RawFd>()
+                && fd >= 0 {
                     return Some(fd);
                 }
-            }
-        }
     }
     None
 }

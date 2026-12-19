@@ -295,23 +295,20 @@ impl PtySession {
 
     /// Inspect current working directory of the foreground process (or shell fallback).
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        if let Some(fg) = self.foreground_pgrp() {
-            if let Some(p) = process_cwd(fg) {
+        if let Some(fg) = self.foreground_pgrp()
+            && let Some(p) = process_cwd(fg) {
                 return Some(p);
             }
-        }
         process_cwd(self.child_pid)
     }
 
     /// Fallback process title (foreground process name or shell process name).
     pub fn fallback_title(&self) -> String {
-        if let Some(fg) = self.foreground_pgrp() {
-            if let Some(name) = process_name(fg) {
-                if !name.is_empty() {
+        if let Some(fg) = self.foreground_pgrp()
+            && let Some(name) = process_name(fg)
+                && !name.is_empty() {
                     return name;
                 }
-            }
-        }
         process_name(self.child_pid).unwrap_or_else(|| "shell".to_string())
     }
 }
@@ -327,11 +324,10 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
 
 /// Resolve the user's preferred shell.
 pub fn default_shell() -> String {
-    if let Ok(sh) = std::env::var("SHELL") {
-        if !sh.is_empty() && Path::new(&sh).exists() {
+    if let Ok(sh) = std::env::var("SHELL")
+        && !sh.is_empty() && Path::new(&sh).exists() {
             return sh;
         }
-    }
     if Path::new("/bin/bash").exists() {
         "/bin/bash".to_string()
     } else {
@@ -490,12 +486,14 @@ mod tests {
 
     #[test]
     fn pty_spawns_and_detects_termios_noecho_password_prompt() {
-        let mut cfg = PtySpawnConfig::default();
-        cfg.program = Some("/bin/sh".into());
-        cfg.args = vec![
-            "-c".into(),
-            "stty -echo; printf 'READY_NOECHO\\n'; read pw; stty echo; printf 'GOT:%s\\n' \"$pw\"".into(),
-        ];
+        let cfg = PtySpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "stty -echo; printf 'READY_NOECHO\\n'; read pw; stty echo; printf 'GOT:%s\\n' \"$pw\"".into(),
+            ],
+            ..PtySpawnConfig::default()
+        };
         let pty = PtySession::spawn(&cfg).expect("spawn sh");
         let out = read_until(pty.master_raw_fd(), "READY_NOECHO", Duration::from_secs(3));
         assert!(out.contains("READY_NOECHO"), "got: {out:?}");
@@ -513,11 +511,13 @@ mod tests {
 
     #[test]
     fn pty_resize_updates_child_dimensions() {
-        let mut cfg = PtySpawnConfig::default();
-        cfg.program = Some("/bin/sh".into());
-        cfg.args = vec!["-c".into(), "stty size; sleep 0.2; stty size".into()];
-        cfg.cols = 95;
-        cfg.rows = 31;
+        let cfg = PtySpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "stty size; sleep 0.2; stty size".into()],
+            cols: 95,
+            rows: 31,
+            ..PtySpawnConfig::default()
+        };
         let pty = PtySession::spawn(&cfg).expect("spawn sh");
         let out1 = read_until(pty.master_raw_fd(), "31 95", Duration::from_secs(3));
         assert!(out1.contains("31 95"), "initial size mismatch: {out1:?}");

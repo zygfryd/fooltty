@@ -30,9 +30,9 @@ pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
         if tx.focused() != Some(SECURE_INPUT_KEY) {
             tx.focus(SECURE_INPUT_KEY, false);
         }
-    } else if tx.focused() == Some(SECURE_INPUT_KEY) {
-        tx.focus(TERMINAL_FOCUS_KEY, false);
-    } else if !state.search.open && tx.focused() != Some(TERMINAL_FOCUS_KEY) {
+    } else if tx.focused() == Some(SECURE_INPUT_KEY)
+        || (!state.search.open && tx.focused() != Some(TERMINAL_FOCUS_KEY))
+    {
         tx.focus(TERMINAL_FOCUS_KEY, false);
     }
 }
@@ -184,11 +184,10 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                     .active_tab()
                     .is_some_and(|t| t.pending_askpass.is_none() && t.termios_password_active);
                 state.cancel_secure_input();
-                if is_termios {
-                    if let Some(tab) = state.active_tab() {
+                if is_termios
+                    && let Some(tab) = state.active_tab() {
                         tab.write_pty(&[0x03]);
                     }
-                }
                 tx.focus(TERMINAL_FOCUS_KEY, false);
                 return true;
             }
@@ -217,8 +216,8 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
         // Left Alt+X (regex/literal toggle) & Left Alt+C (match case toggle); NEVER Right Alt/AltGr!
-        if is_left_alt_only {
-            if let Some(c) = key_ascii_char(ev, tx) {
+        if is_left_alt_only
+            && let Some(c) = key_ascii_char(ev, tx) {
                 if c == 'x' {
                     state.search.regex = !state.search.regex;
                     state.refresh_search(true);
@@ -230,7 +229,6 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                     return true;
                 }
             }
-        }
         // macOS Cmd+G / Cmd+Shift+G navigation while search bar is open.
         if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key_ascii_char(ev, tx) == Some('g') {
             state.refresh_search(false);
@@ -318,15 +316,13 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     let alt_for_term = ev.mods.alt && !is_alt_gr;
 
     // Shift+End collapses split scrollback back to 100% live view (leaving plain End free for Readline).
-    if ev.key == Key::End && ev.mods.shift && !ev.mods.ctrl && !alt_for_term {
-        if let Some(tab) = state.active_tab_mut() {
-            if !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
+    if ev.key == Key::End && ev.mods.shift && !ev.mods.ctrl && !alt_for_term
+        && let Some(tab) = state.active_tab_mut()
+            && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
                 tab.engine.scroll_to_bottom();
                 state.poke_scrollbar();
                 return true;
             }
-        }
-    }
 
     // PageUp / PageDown routing (Section 5):
     // - Primary buffer: scroll scrollback & show overlay scrollbar
@@ -418,14 +414,12 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
 
 /// Handle `App::on_ime` composition commits (dead keys, CJK, emoji picker) on the terminal.
 pub fn on_ime(state: &mut AppState, ev: &rune::Ime, _tx: &mut Tx) -> bool {
-    if let rune::Ime::Commit(text) = ev {
-        if !text.is_empty() {
-            if let Some(tab) = state.active_tab_mut() {
+    if let rune::Ime::Commit(text) = ev
+        && !text.is_empty()
+            && let Some(tab) = state.active_tab_mut() {
                 tab.write_pty(text.as_bytes());
                 return true;
             }
-        }
-    }
     false
 }
 
@@ -623,11 +617,10 @@ pub fn on_terminal_secondary_press(
 /// Handle middle-click paste from Linux primary selection (Section 6).
 pub fn on_terminal_middle_press(_state: &mut AppState, tx: &mut Tx) {
     tx.read_primary_selection(|s: &mut AppState, text, _| {
-        if let Some(text) = text {
-            if !text.is_empty() {
+        if let Some(text) = text
+            && !text.is_empty() {
                 paste_into_active_tab(s, &text);
             }
-        }
     });
 }
 

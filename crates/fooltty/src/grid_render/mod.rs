@@ -162,11 +162,10 @@ fn build_single_row(
 
         let byte_start = line_text.len();
         if cell.hyperlink.as_deref() != active_link.as_ref().map(|(_, u)| u.as_str()) {
-            if let Some((lstart, uri)) = active_link.take() {
-                if byte_start > lstart {
+            if let Some((lstart, uri)) = active_link.take()
+                && byte_start > lstart {
                     links.push(Link::new(lstart..byte_start, uri));
                 }
-            }
             if let Some(uri) = &cell.hyperlink {
                 active_link = Some((byte_start, uri.clone()));
             }
@@ -246,8 +245,8 @@ fn build_single_row(
         }
     }
 
-    if let Some((cline, ccol, cshape, visible)) = overlay.cursor {
-        if visible && cline == row.grid_line && usize::from(ccol) < cols {
+    if let Some((cline, ccol, cshape, visible)) = overlay.cursor
+        && visible && cline == row.grid_line && usize::from(ccol) < cols {
             let effective_shape =
                 if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
             if draw_cursor_shape(&mut shape, ccol, metrics, scale, effective_shape, cursor_color())
@@ -255,7 +254,6 @@ fn build_single_row(
                 has_shape = true;
             }
         }
-    }
 
     let mut grid_row = GridRow::new(line_text, spans, base_style)
         .color(default_fg)

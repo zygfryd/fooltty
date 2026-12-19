@@ -145,11 +145,10 @@ impl Drop for BackingSshAgent {
 
 fn candidate_upstream_sockets() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-        if !sock.is_empty() {
+    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK")
+        && !sock.is_empty() {
             out.push(PathBuf::from(sock));
         }
-    }
     #[cfg(target_os = "linux")]
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let base = PathBuf::from(xdg);

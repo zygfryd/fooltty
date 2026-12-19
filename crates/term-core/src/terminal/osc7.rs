@@ -70,11 +70,10 @@ impl Osc7Scanner {
                     }
                 }
                 Osc7State::Osc7Esc => {
-                    if b == b'\\' {
-                        if let Some(p) = parse_osc7_uri(&self.buf) {
+                    if b == b'\\'
+                        && let Some(p) = parse_osc7_uri(&self.buf) {
                             latest = Some(p);
                         }
-                    }
                     self.buf.clear();
                     self.state = Osc7State::Ground;
                 }

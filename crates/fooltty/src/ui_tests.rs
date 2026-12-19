@@ -330,7 +330,7 @@ fn write_bgra_as_png(path: &str, bgra: &[u8], width: u32, height: u32) {
     for y in 0..height as usize {
         raw.push(0);
         let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             raw.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
     }
@@ -444,7 +444,7 @@ fn full_ui_cpu_render_snapshot_and_optional_png_dump() {
     CpuPainter::new(1).paint(&scene, &mut Target::new(&mut buf, px_w, px_h)).unwrap();
 
     let non_black_pixels = buf
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
         .count();
     assert!(non_black_pixels > 10_000, "expected rich rendered UI content");

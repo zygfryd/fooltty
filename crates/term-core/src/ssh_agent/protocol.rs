@@ -131,11 +131,10 @@ pub(crate) fn resolve_key_comment(
     if let Some(c) = comments.lock().unwrap().get(key_blob) {
         return c.clone();
     }
-    if write_agent_frame(upstream, SSH_AGENTC_REQUEST_IDENTITIES, &[]).is_ok() {
-        if let Ok((SSH_AGENT_IDENTITIES_ANSWER, rp)) = read_agent_frame(upstream) {
+    if write_agent_frame(upstream, SSH_AGENTC_REQUEST_IDENTITIES, &[]).is_ok()
+        && let Ok((SSH_AGENT_IDENTITIES_ANSWER, rp)) = read_agent_frame(upstream) {
             snoop_identities_answer(&rp, comments);
         }
-    }
     comments.lock().unwrap().get(key_blob).cloned().unwrap_or_default()
 }
 

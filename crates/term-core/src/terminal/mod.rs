@@ -387,7 +387,7 @@ impl TerminalEngine {
             }
         }
         let end_row = last_content_row.max(cursor_row);
-        let start = if end_row + 1 >= pane_rows { end_row + 1 - pane_rows } else { 0 };
+        let start = (end_row + 1).saturating_sub(pane_rows);
         let start = if cursor_row < start {
             cursor_row
         } else if cursor_row >= start + pane_rows {
@@ -410,11 +410,10 @@ impl TerminalEngine {
             format!("(?i:{core_pat})")
         };
 
-        if opts.regex {
-            if let Err(e) = regex::Regex::new(&pattern) {
+        if opts.regex
+            && let Err(e) = regex::Regex::new(&pattern) {
                 return SearchResult { matches: Vec::new(), error: Some(e.to_string()) };
             }
-        }
 
         let mut dfa = match RegexSearch::new(&pattern) {
             Ok(d) => d,

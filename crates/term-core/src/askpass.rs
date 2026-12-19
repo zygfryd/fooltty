@@ -455,17 +455,16 @@ pub fn run_askpass_helper(args: &[String]) -> i32 {
 
     if let (Ok(sock), Ok(token)) =
         (std::env::var(ENV_ASKPASS_SOCK), std::env::var(ENV_ASKPASS_TOKEN))
-    {
-        if !sock.is_empty() && !token.is_empty() {
-            if let Ok(mut stream) = UnixStream::connect(&sock) {
+        && !sock.is_empty() && !token.is_empty()
+            && let Ok(mut stream) = UnixStream::connect(&sock) {
                 let req = WireAskpassReq { token, prompt: prompt.clone() };
                 if let Ok(mut line) = serde_json::to_string(&req) {
                     line.push('\n');
                     if stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok() {
                         let mut resp_line = Zeroizing::new(String::new());
                         let mut reader = BufReader::new(&stream);
-                        if reader.read_line(&mut resp_line).is_ok() {
-                            if let Ok(resp) =
+                        if reader.read_line(&mut resp_line).is_ok()
+                            && let Ok(resp) =
                                 serde_json::from_str::<WireAskpassResp>(resp_line.trim())
                             {
                                 if resp.ok {
@@ -478,12 +477,9 @@ pub fn run_askpass_helper(args: &[String]) -> i32 {
                                     return 1;
                                 }
                             }
-                        }
                     }
                 }
             }
-        }
-    }
 
     // Fallback: prompt directly on `/dev/tty` so `ssh` / `git` never break when detached.
     prompt_dev_tty(&prompt)

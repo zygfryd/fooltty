@@ -189,7 +189,7 @@ pub(crate) fn draw_cell_vector_glyph(
 
     // 3. Box-drawing characters (U+2500..=U+257F)
     if let Some(arms) = box_drawing_arms(ch) {
-        draw_box_arms(shape, x0, y0, cw, ch_h, scale, arms, fg);
+        draw_box_arms(shape, [x0, y0, cw, ch_h], scale, arms, fg);
         return true;
     }
 
@@ -220,10 +220,7 @@ impl BoxArms {
 
 fn draw_box_arms(
     shape: &mut Shape,
-    x0: f32,
-    y0: f32,
-    cw: f32,
-    ch: f32,
+    [x0, y0, cw, ch]: [f32; 4],
     scale: f32,
     arms: BoxArms,
     color: Color,

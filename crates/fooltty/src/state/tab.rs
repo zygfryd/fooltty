@@ -148,18 +148,15 @@ impl TabState {
 
     /// Current working directory for inheriting into new tabs (OSC 7 -> OS proc CWD -> $HOME).
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        if let Some(p) = self.engine.osc7_cwd() {
-            if p.is_dir() {
+        if let Some(p) = self.engine.osc7_cwd()
+            && p.is_dir() {
                 return Some(p.clone());
             }
-        }
-        if let Some(pty) = &self.pty {
-            if let Some(p) = pty.current_cwd() {
-                if p.is_dir() {
+        if let Some(pty) = &self.pty
+            && let Some(p) = pty.current_cwd()
+                && p.is_dir() {
                     return Some(p);
                 }
-            }
-        }
         std::env::var_os("HOME").map(PathBuf::from)
     }
 
