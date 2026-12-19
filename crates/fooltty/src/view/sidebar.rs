@@ -165,7 +165,7 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
             match drag.phase {
                 Phase::Down => {
                     s.focus_tab(tab_id);
-                    tx.focus(TERMINAL_FOCUS_KEY, false);
+                    crate::input::sync_focus_for_active_tab(s, tx);
                 }
                 Phase::Move => {
                     if drag.dy.abs() > 4.0 || s.dragging_tab_id == Some(tab_id) {

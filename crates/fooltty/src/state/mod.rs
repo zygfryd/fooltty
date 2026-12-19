@@ -1,23 +1,22 @@
-//! Window and per-tab application state for `fooltty`.
+//! Window-level application state, tab management, search, and background service polling.
+
+mod restart;
+pub mod tab;
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
 
 use rune::{TextEdit, Waker};
 use term_core::askpass::{
-    AskpassServer, AskpassTabBinding, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN, PendingAskpass,
-    ensure_askpass_helper_script, generate_tab_token, window_runtime_dir,
+    AskpassServer, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN, ensure_askpass_helper_script,
+    generate_tab_token, window_runtime_dir,
 };
-use term_core::live_restart::{LIVE_RESTART_FORMAT_VERSION, LiveRestartState, SavedTabState};
-use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
+use term_core::live_restart::LiveRestartState;
 use term_core::pty::{PtySession, PtySpawnConfig};
 use term_core::ssh_agent::{
-    BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue, TabSshAgentProxy,
+    BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue,
 };
 use term_core::terminal::{
     GridPos, SearchMatch, SearchOptions, SelectionKind, TerminalEngine,
@@ -25,6 +24,8 @@ use term_core::terminal::{
 use zeroize::Zeroizing;
 
 use crate::fonts::CellMetrics;
+pub use tab::{PtyMsg, TabState};
+use tab::{make_askpass_binding, spawn_pty_reader};
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 216.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 120.0;
@@ -33,12 +34,6 @@ pub const SIDEBAR_DIVIDER_W: f32 = 4.0;
 pub const SPLIT_DIVIDER_H: f32 = 6.0;
 pub const DEFAULT_SPLIT_RATIO: f32 = 0.75;
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
-
-/// Events delivered from a tab's background PTY reader thread to the UI poll loop.
-pub enum PtyMsg {
-    Output(Vec<u8>),
-    Exited,
-}
 
 /// Active context menu item list (in-window menu on Linux/headless; native `Tx::popup_menu` on macOS).
 #[derive(Clone, Debug)]
@@ -81,156 +76,6 @@ impl Default for SearchUi {
             last_term_gen: 0,
             last_tab_id: 0,
         }
-    }
-}
-
-/// Complete state of one terminal tab.
-pub struct TabState {
-    pub id: u64,
-    pub engine: TerminalEngine,
-    pub pty: Option<PtySession>,
-    pub pty_rx: Option<mpsc::Receiver<PtyMsg>>,
-    pub pty_stop: Option<Arc<AtomicBool>>,
-    pub pty_thread: Option<JoinHandle<()>>,
-    pub ssh_proxy: Option<TabSshAgentProxy>,
-    pub askpass_token: String,
-    pub fallback_title: String,
-    pub bell_unread: bool,
-    pub termios_password_active: bool,
-    pub termios_dismissed: bool,
-    pub termios_caller: Option<CallerAttribution>,
-    pub pending_askpass: Option<PendingAskpass>,
-    pub secure_edit: TextEdit,
-    pub secure_show_plain: bool,
-    pub ssh_sign_queue: TabSignQueue,
-    pub ssh_remember: RememberDuration,
-    pub exited: bool,
-}
-
-impl TabState {
-    /// Display title: OSC 0/2 title, falling back to foreground/shell process name.
-    pub fn display_title(&self) -> String {
-        if let Some(t) = self.engine.title() {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        if !self.fallback_title.is_empty() {
-            return self.fallback_title.clone();
-        }
-        "shell".to_string()
-    }
-
-    /// Whether the tab currently displays the key status icon in the sidebar (Section 2, 7, 8).
-    pub fn has_key_icon(&self) -> bool {
-        self.has_secure_input_overlay() || !self.ssh_sign_queue.is_empty()
-    }
-
-    /// Whether the centered Secure Input overlay should be displayed for this tab.
-    pub fn has_secure_input_overlay(&self) -> bool {
-        self.pending_askpass.is_some()
-            || (self.termios_password_active && !self.termios_dismissed && !self.engine.is_alt_screen())
-    }
-
-    /// Whether the centered SSH Signature Request modal is active on this tab.
-    pub fn has_ssh_sign_modal(&self) -> bool {
-        !self.ssh_sign_queue.is_empty()
-    }
-
-    /// Write raw bytes to this tab's PTY master.
-    pub fn write_pty(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(pty) = &self.pty {
-            let _ = pty.write_all(bytes);
-        }
-    }
-
-    /// Reactively probe PTY `termios` state (`!ECHO && ICANON` in primary buffer) for local
-    /// password prompts, updating `termios_password_active` and `termios_caller`.
-    pub fn refresh_termios_state(&mut self) {
-        let Some(pty) = &self.pty else {
-            self.termios_password_active = false;
-            return;
-        };
-        if self.engine.is_alt_screen() {
-            if self.termios_password_active {
-                self.clear_termios_overlay();
-            }
-            return;
-        }
-        let active = pty.is_termios_password_prompt();
-        if active && !self.termios_password_active {
-            self.termios_password_active = true;
-            self.termios_dismissed = false;
-            let fg = pty.foreground_pgrp().unwrap_or(pty.child_pid());
-            self.termios_caller = Some(inspect_termios_foreground_caller(fg, pty.child_pid()));
-            self.secure_show_plain = false;
-            self.wipe_secure_edit();
-        } else if !active && self.termios_password_active {
-            self.clear_termios_overlay();
-        }
-    }
-
-    fn clear_termios_overlay(&mut self) {
-        self.termios_password_active = false;
-        self.termios_dismissed = false;
-        self.termios_caller = None;
-        if self.pending_askpass.is_none() {
-            self.wipe_secure_edit();
-        }
-    }
-
-    /// Zeroize the in-memory secure input field text cleanly.
-    pub fn wipe_secure_edit(&mut self) {
-        self.secure_edit.replace_text("");
-    }
-
-    /// Current working directory for inheriting into new tabs (OSC 7 -> OS proc CWD -> $HOME).
-    pub fn current_cwd(&self) -> Option<PathBuf> {
-        if let Some(p) = self.engine.osc7_cwd() {
-            if p.is_dir() {
-                return Some(p.clone());
-            }
-        }
-        if let Some(pty) = &self.pty {
-            if let Some(p) = pty.current_cwd() {
-                if p.is_dir() {
-                    return Some(p);
-                }
-            }
-        }
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-
-    /// Stop the PTY reader thread cleanly without closing the underlying PTY master FD
-    /// (used prior to Linux `execve` live restart).
-    pub fn stop_reader_thread(&mut self) {
-        if let Some(stop) = self.pty_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        if let Some(h) = self.pty_thread.take() {
-            let _ = h.join();
-        }
-        self.pty_rx = None;
-    }
-
-    /// Cancel any in-flight askpass / SSH signature modals cleanly (Section 9).
-    pub fn cancel_inflight_modals(&mut self) {
-        if let Some(req) = self.pending_askpass.take() {
-            req.cancel();
-        }
-        self.wipe_secure_edit();
-        self.ssh_sign_queue.cancel_all();
-    }
-}
-
-impl Drop for TabState {
-    fn drop(&mut self) {
-        self.cancel_inflight_modals();
-        self.stop_reader_thread();
     }
 }
 
@@ -355,6 +200,13 @@ impl AppState {
         }
     }
 
+    /// Wake the Rune event loop if a `Waker` has been registered.
+    pub fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
     /// Initialize runtime directory, askpass socket, SSH agent hub, and spawn first tab
     /// (or restore tabs from a Linux `memfd` live restart snapshot).
     pub fn setup_live(&mut self, waker: Waker, restored: Option<LiveRestartState>) {
@@ -381,101 +233,6 @@ impl AppState {
 
         if self.tabs.is_empty() && !self.headless_no_pty {
             let _ = self.spawn_tab_below_active(None);
-        }
-    }
-
-    fn restore_from_live_restart(
-        &mut self,
-        saved: LiveRestartState,
-        wake_fn: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.window_size = saved.window_size;
-        self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        self.split_ratio = saved.split_ratio.clamp(0.25, 0.88);
-        self.active_tab_id = saved.active_tab_id;
-        self.next_tab_id = saved.next_tab_id;
-        self.runtime_dir = Some(saved.runtime_dir.clone());
-        self.askpass_helper_path = ensure_askpass_helper_script(&saved.runtime_dir).ok();
-
-        if let Some(fd) = saved.askpass_listener_fd {
-            self.askpass_server = unsafe {
-                AskpassServer::from_inherited(fd, saved.askpass_socket_path.clone(), Arc::clone(&wake_fn))
-            }
-            .ok();
-        } else {
-            self.askpass_server = AskpassServer::bind(&saved.runtime_dir, Arc::clone(&wake_fn)).ok();
-        }
-
-        let backing = BackingSshAgent::from_inherited(saved.backing_agent_socket, saved.managed_agent_pid);
-        self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
-
-        for st in saved.tabs {
-            let mut engine = TerminalEngine::new(st.vt.cols, st.vt.rows);
-            engine.restore_vt_snapshot(&st.vt);
-            let pty = unsafe { PtySession::from_inherited(st.pty_master_fd, st.shell_pid) }.ok();
-            let ssh_proxy = match (self.ssh_hub.as_ref(), st.ssh_proxy_listener_fd) {
-                (Some(hub), Some(fd)) => unsafe {
-                    hub.reattach_tab_proxy(fd, st.ssh_proxy_socket_path, st.tab_id, st.shell_pid)
-                }
-                .ok(),
-                (Some(hub), None) => hub
-                    .spawn_tab_proxy(&saved.runtime_dir, st.tab_id, st.shell_pid, false)
-                    .ok(),
-                _ => None,
-            };
-
-            let (pty_rx, pty_stop, pty_thread, fallback_title) = if let Some(ref p) = pty {
-                let fb = p.fallback_title();
-                let (rx, stop, handle) = spawn_pty_reader(p, Arc::clone(&wake_fn));
-                // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
-                let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
-                (Some(rx), Some(stop), Some(handle), fb)
-            } else {
-                (None, None, None, "shell".into())
-            };
-
-            if let (Some(askpass), Some(p)) = (&self.askpass_server, &pty) {
-                let master_fd = p.master_raw_fd();
-                askpass.register_tab(AskpassTabBinding {
-                    tab_id: st.tab_id,
-                    token: st.askpass_token.clone(),
-                    shell_pid: p.child_pid(),
-                    slave_path: p.slave_path().map(str::to_owned),
-                    fg_pgrp_fn: Arc::new(move || {
-                        let pg = unsafe { libc::tcgetpgrp(master_fd) };
-                        if pg > 0 { Some(pg) } else { None }
-                    }),
-                    skip_tty_pgrp_check: false,
-                });
-            }
-
-            self.tabs.push(TabState {
-                id: st.tab_id,
-                engine,
-                pty,
-                pty_rx,
-                pty_stop,
-                pty_thread,
-                ssh_proxy,
-                askpass_token: st.askpass_token,
-                fallback_title,
-                bell_unread: st.bell_unread,
-                termios_password_active: false,
-                termios_dismissed: false,
-                termios_caller: None,
-                pending_askpass: None,
-                secure_edit: TextEdit::new(""),
-                secure_show_plain: false,
-                ssh_sign_queue: TabSignQueue::default(),
-                ssh_remember: RememberDuration::Once,
-                exited: false,
-            });
-        }
-
-        if self.tabs.is_empty() {
-            let _ = self.spawn_tab_below_active(None);
-        } else if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
-            self.active_tab_id = self.tabs[0].id;
         }
     }
 
@@ -558,11 +315,13 @@ impl AppState {
         self.next_tab_id += 1;
         let token = generate_tab_token();
 
-        let (pty, pty_rx, pty_stop, pty_thread, ssh_proxy, fallback_title) = if self.headless_no_pty {
+        let (pty, pty_rx, pty_stop, pty_thread, ssh_proxy, fallback_title) = if self.headless_no_pty
+        {
             (None, None, None, None, None, format!("tab-{tab_id}"))
         } else {
             let mut env = HashMap::new();
-            if let (Some(askpass), Some(helper)) = (&self.askpass_server, &self.askpass_helper_path) {
+            if let (Some(askpass), Some(helper)) = (&self.askpass_server, &self.askpass_helper_path)
+            {
                 let h = helper.to_string_lossy().into_owned();
                 env.insert("SSH_ASKPASS".into(), h.clone());
                 env.insert("GIT_ASKPASS".into(), h.clone());
@@ -595,24 +354,12 @@ impl AppState {
                 env,
                 ..PtySpawnConfig::default()
             };
-            let pty = PtySession::spawn(&cfg)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let pty = PtySession::spawn(&cfg).map_err(|e| io::Error::other(e.to_string()))?;
             if let Some(ref pr) = proxy {
                 pr.set_shell_pid(pty.child_pid());
             }
             if let Some(askpass) = &self.askpass_server {
-                let master_fd = pty.master_raw_fd();
-                askpass.register_tab(AskpassTabBinding {
-                    tab_id,
-                    token: token.clone(),
-                    shell_pid: pty.child_pid(),
-                    slave_path: pty.slave_path().map(str::to_owned),
-                    fg_pgrp_fn: Arc::new(move || {
-                        let pg = unsafe { libc::tcgetpgrp(master_fd) };
-                        if pg > 0 { Some(pg) } else { None }
-                    }),
-                    skip_tty_pgrp_check: false,
-                });
+                askpass.register_tab(make_askpass_binding(tab_id, token.clone(), &pty));
             }
             let fb = pty.fallback_title();
             let wake_fn: Arc<dyn Fn() + Send + Sync> = match &self.waker {
@@ -655,7 +402,7 @@ impl AppState {
         Ok(tab_id)
     }
 
-    /// Close a tab immediately with no confirmation prompt (Section 2 & 6).
+    /// Close a tab immediately with no confirmation prompt (Sections 2 & 6).
     /// Closing the last tab sets `should_close_window = true` (Section 1).
     pub fn close_tab(&mut self, tab_id: u64) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
@@ -729,8 +476,8 @@ impl AppState {
             || self.clock_secs < self.scrollbar_visible_until
     }
 
-    /// Drain incoming PTY bytes, askpass requests, SSH agent sign requests, and child exits.
-    /// Returns `true` if any visible state changed.
+    /// Drain incoming PTY bytes, termios transitions, askpass requests, SSH agent sign requests,
+    /// and child exits. Returns `true` if any visible state changed.
     pub fn poll_background(&mut self, now_secs: f64) -> bool {
         let mut changed = false;
         let (ow, oh, os) = self.observed_window.get();
@@ -749,11 +496,12 @@ impl AppState {
             changed = true;
         }
 
-        // 1. Drain PTY output across all tabs
+        // 1. Drain PTY output & termios updates across all tabs
         let active_id = self.active_tab_id;
         let mut exited_ids = Vec::new();
         for tab in &mut self.tabs {
             let mut got_output = false;
+            let mut got_termios = false;
             let mut pty_writes = Vec::new();
             if let Some(rx) = &tab.pty_rx {
                 let mut budget = 64usize;
@@ -770,19 +518,17 @@ impl AppState {
                             got_output = true;
                             budget -= 1;
                         }
-                        Ok(PtyMsg::Exited) => {
+                        Ok(PtyMsg::TermiosChanged) => {
+                            got_termios = true;
+                            budget -= 1;
+                        }
+                        Ok(PtyMsg::Exited) | Err(mpsc::TryRecvError::Disconnected) => {
                             tab.exited = true;
                             exited_ids.push(tab.id);
                             changed = true;
                             break;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            tab.exited = true;
-                            exited_ids.push(tab.id);
-                            changed = true;
-                            break;
-                        }
                     }
                 }
             }
@@ -795,12 +541,19 @@ impl AppState {
                     tab.fallback_title = pty.fallback_title();
                 }
                 changed = true;
+            } else if got_termios {
+                if tab.refresh_termios_state() {
+                    changed = true;
+                }
             } else if let Some(pty) = &mut tab.pty {
                 if pty.try_wait_exited().is_some() {
                     tab.exited = true;
                     exited_ids.push(tab.id);
                     changed = true;
                 }
+            }
+            if tab.prune_disconnected_askpass() {
+                changed = true;
             }
             if tab.ssh_sign_queue.prune_disconnected() {
                 changed = true;
@@ -886,7 +639,9 @@ impl AppState {
             let idx = self
                 .search
                 .active_match
-                .map_or(self.search.matches.len() - 1, |i| i.min(self.search.matches.len() - 1));
+                .map_or(self.search.matches.len() - 1, |i| {
+                    i.min(self.search.matches.len() - 1)
+                });
             self.search.active_match = Some(idx);
             if scroll_to_match {
                 self.scroll_to_active_match();
@@ -900,7 +655,13 @@ impl AppState {
         }
         let len = self.search.matches.len();
         let next = match self.search.active_match {
-            None => if forward { 0 } else { len - 1 },
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
             Some(cur) => {
                 if forward {
                     (cur + 1) % len
@@ -960,7 +721,8 @@ impl AppState {
         }
     }
 
-    /// Resolve front SSH signature request on active tab (Accept or Deny with selected RememberDuration).
+    /// Resolve front SSH signature request on active tab (Accept or Deny with selected RememberDuration)
+    /// and immediately auto-resolve any queued requests across tabs that now match the cached policy.
     pub fn resolve_ssh_sign_request(&mut self, allow: bool, remember: RememberDuration) {
         let (key_blob, req) = match self.active_tab_mut() {
             Some(tab) => {
@@ -974,81 +736,11 @@ impl AppState {
         };
         if let Some(hub) = &self.ssh_hub {
             hub.record_decision(key_blob, SignDecision { allow, remember });
+            for tab in &mut self.tabs {
+                tab.ssh_sign_queue.resolve_cached(hub);
+            }
         }
         req.respond(allow);
-    }
-
-    /// Serialize living sessions into a Linux `memfd_create` state snapshot and prepare FDs
-    /// for in-place `execve` (Section 9).
-    #[cfg(target_os = "linux")]
-    pub fn prepare_live_restart_state(&mut self) -> io::Result<LiveRestartState> {
-        let runtime_dir = self
-            .runtime_dir
-            .clone()
-            .ok_or_else(|| io::Error::other("runtime_dir unavailable"))?;
-
-        // 1. Cancel all in-flight askpass & SSH signature modals cleanly and stop reader threads.
-        for tab in &mut self.tabs {
-            tab.cancel_inflight_modals();
-            tab.stop_reader_thread();
-        }
-
-        // 2. Release askpass listener FD & backing SSH agent handoff
-        let (askpass_listener_fd, askpass_socket_path) = match self.askpass_server.take() {
-            Some(srv) => {
-                let (fd, p) = srv.release_for_exec()?;
-                (Some(fd), p)
-            }
-            None => (None, runtime_dir.join("a")),
-        };
-
-        let (backing_agent_socket, managed_agent_pid) = match self.ssh_hub.take() {
-            Some(hub) => hub.backing.release_for_exec(),
-            None => (runtime_dir.join("agent"), None),
-        };
-
-        // 3. Release per-tab PTY master FDs & SSH proxy listener FDs + export full VT snapshots
-        let mut saved_tabs = Vec::with_capacity(self.tabs.len());
-        let old_tabs = std::mem::take(&mut self.tabs);
-        for mut tab in old_tabs {
-            let Some(pty) = tab.pty.take() else {
-                continue;
-            };
-            let shell_pid = pty.child_pid();
-            let pty_master_fd = pty.release_for_exec()?;
-            let (ssh_proxy_listener_fd, ssh_proxy_socket_path) = match tab.ssh_proxy.take() {
-                Some(pr) => {
-                    let (fd, p) = pr.release_for_exec()?;
-                    (Some(fd), p)
-                }
-                None => (None, runtime_dir.join(format!("s{}", tab.id))),
-            };
-            saved_tabs.push(SavedTabState {
-                tab_id: tab.id,
-                shell_pid,
-                pty_master_fd,
-                askpass_token: tab.askpass_token.clone(),
-                ssh_proxy_listener_fd,
-                ssh_proxy_socket_path,
-                bell_unread: tab.bell_unread,
-                vt: tab.engine.export_vt_snapshot(),
-            });
-        }
-
-        Ok(LiveRestartState {
-            version: LIVE_RESTART_FORMAT_VERSION,
-            window_size: self.window_size,
-            sidebar_width: self.sidebar_width,
-            split_ratio: self.split_ratio,
-            active_tab_id: self.active_tab_id,
-            next_tab_id: self.next_tab_id,
-            runtime_dir,
-            backing_agent_socket,
-            managed_agent_pid,
-            askpass_listener_fd,
-            askpass_socket_path,
-            tabs: saved_tabs,
-        })
     }
 }
 
@@ -1064,77 +756,6 @@ impl Drop for AppState {
             }
         }
     }
-}
-
-fn spawn_pty_reader(
-    pty: &PtySession,
-    wake: Arc<dyn Fn() + Send + Sync>,
-) -> (mpsc::Receiver<PtyMsg>, Arc<AtomicBool>, JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let dup_fd = pty.try_clone_master().ok();
-
-    let handle = thread::Builder::new()
-        .name(format!("fooltty-pty-{}", pty.child_pid()))
-        .spawn(move || {
-            let Some(owned) = dup_fd else {
-                let _ = tx.send(PtyMsg::Exited);
-                wake();
-                return;
-            };
-            let fd = owned.as_raw_fd();
-            let mut buf = [0u8; 16 * 1024];
-            while !stop_c.load(Ordering::SeqCst) {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if rc == 0 {
-                    continue;
-                }
-                if (pfd.revents & libc::POLLIN) != 0 {
-                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                    if n > 0 {
-                        if tx.send(PtyMsg::Output(buf[..n as usize].to_vec())).is_err() {
-                            return;
-                        }
-                        wake();
-                    } else if n == 0 {
-                        let _ = tx.send(PtyMsg::Exited);
-                        wake();
-                        return;
-                    } else {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted
-                            || err.kind() == io::ErrorKind::WouldBlock
-                        {
-                            continue;
-                        }
-                        // EIO on Linux PTY master signals slave closed / child exited.
-                        let _ = tx.send(PtyMsg::Exited);
-                        wake();
-                        return;
-                    }
-                } else if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                    let _ = tx.send(PtyMsg::Exited);
-                    wake();
-                    return;
-                }
-            }
-        })
-        .expect("spawn PTY reader thread");
-
-    (rx, stop, handle)
 }
 
 /// Convert local `(x, y)` coordinates inside a grid pane starting at `start_grid_line` into `GridPos`.

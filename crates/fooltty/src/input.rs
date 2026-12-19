@@ -19,6 +19,24 @@ pub const TERMINAL_FOCUS_KEY: &str = "terminal-viewport";
 pub const SEARCH_INPUT_KEY: &str = "search-input";
 pub const SECURE_INPUT_KEY: &str = "secure-input";
 
+/// Keep keyboard focus synchronized with the active tab's overlay state so macOS
+/// `EnableSecureEventInput` activates ONLY while a Secure Input overlay is focused
+/// and releases immediately when switching tabs or dismissing.
+pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
+    let has_secure = state
+        .active_tab()
+        .is_some_and(crate::state::TabState::has_secure_input_overlay);
+    if has_secure {
+        if tx.focused() != Some(SECURE_INPUT_KEY) {
+            tx.focus(SECURE_INPUT_KEY, false);
+        }
+    } else if tx.focused() == Some(SECURE_INPUT_KEY) {
+        tx.focus(TERMINAL_FOCUS_KEY, false);
+    } else if !state.search.open && tx.focused() != Some(TERMINAL_FOCUS_KEY) {
+        tx.focus(TERMINAL_FOCUS_KEY, false);
+    }
+}
+
 /// Handles `Key::Modifier` transitions routed via `AppSpec::on_key` (Rune routes
 /// `Key::Modifier` through `route_modifier` before `App::on_key_capture`).
 pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -64,6 +82,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             let delta = if ev.mods.shift { -1 } else { 1 };
             if let Some(new_id) = state.cycle_tab(delta) {
                 tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+                sync_focus_for_active_tab(state, tx);
             }
             return true;
         }
@@ -83,6 +102,8 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             state.close_tab(id);
             if state.should_close_window {
                 tx.close_window();
+            } else {
+                sync_focus_for_active_tab(state, tx);
             }
             return true;
         }
@@ -102,10 +123,12 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
 
         // Live restart (Linux only): Ctrl+Shift+R (Section 9)
+        // Do NOT call `tx.close_window()` here: let `poll()` serialize state into
+        // `PENDING_RESTART_PAYLOAD` first, then close the window cleanly!
         #[cfg(target_os = "linux")]
         if !is_mac && ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && key_ascii_char(ev, tx) == Some('r') {
             state.pending_live_restart = true;
-            tx.close_window();
+            state.wake();
             return true;
         }
     }
@@ -115,7 +138,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         match ev.key {
             Key::Escape => {
                 state.resolve_ssh_sign_request(false, RememberDuration::Once);
-                tx.focus(TERMINAL_FOCUS_KEY, false);
+                sync_focus_for_active_tab(state, tx);
                 return true;
             }
             Key::Enter => {
@@ -123,10 +146,22 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                     .active_tab()
                     .map_or(RememberDuration::Once, |t| t.ssh_remember);
                 state.resolve_ssh_sign_request(true, dur);
-                tx.focus(TERMINAL_FOCUS_KEY, false);
+                sync_focus_for_active_tab(state, tx);
                 return true;
             }
-            _ => return true, // Modal captures keys while open on this tab
+            Key::Left => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.ssh_remember = tab.ssh_remember.step(-1);
+                }
+                return true;
+            }
+            Key::Right => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.ssh_remember = tab.ssh_remember.step(1);
+                }
+                return true;
+            }
+            _ => return true,
         }
     }
 
@@ -362,8 +397,8 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         Key::Right => TermKey::Right,
         Key::Function(n) => TermKey::Function(n),
         Key::Command(c) => {
-            // On Linux, Ctrl+<char> arrives as Key::Command(c) with mods.ctrl == true.
-            if ev.mods.ctrl {
+            // Ctrl+<char> and Left Alt+<char> chords may arrive as Key::Command(c).
+            if ev.mods.ctrl || alt_for_term {
                 TermKey::Char(c)
             } else {
                 return false;
