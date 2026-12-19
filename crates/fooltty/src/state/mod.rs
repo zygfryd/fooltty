@@ -36,7 +36,7 @@ pub const DEFAULT_SPLIT_RATIO: f32 = 0.75;
 pub const MIN_SPLIT_RATIO: f32 = 0.20;
 pub const MAX_SPLIT_RATIO: f32 = 0.88;
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
-pub const SCROLLBAR_FADE_SECS: f64 = 0.25;
+pub const SCROLLBAR_FADE_SECS: f64 = 0.125;
 pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;

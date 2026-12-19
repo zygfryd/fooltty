@@ -71,6 +71,8 @@ pub const fn ui_font_bold(size: f32) -> TextStyle {
 
 /// Top-level Rune view function for `fooltty`.
 pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    // Run all Rune UI animations (springs, transitions, hover/press fades, scroll glides) twice as fast.
+    cx.time_scale(2.0);
     let (ww, wh) = cx.window_size();
     state.observed_window.set((ww, wh, cx.env().scale));
 
