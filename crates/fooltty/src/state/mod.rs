@@ -73,22 +73,35 @@ pub enum SecureModalFocus {
     #[default]
     Input,
     ToggleVisibility,
+    InterruptButton,
     CancelButton,
     SubmitButton,
 }
 
 impl SecureModalFocus {
-    const ORDER: [Self; 4] = [
+    const ORDER_WITH_INTERRUPT: [Self; 5] = [
+        Self::Input,
+        Self::ToggleVisibility,
+        Self::InterruptButton,
+        Self::CancelButton,
+        Self::SubmitButton,
+    ];
+    const ORDER_ASKPASS: [Self; 4] = [
         Self::Input,
         Self::ToggleVisibility,
         Self::CancelButton,
         Self::SubmitButton,
     ];
 
-    pub fn cycle(self, delta: isize) -> Self {
-        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
-        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
-        Self::ORDER[next]
+    pub fn cycle(self, delta: isize, has_interrupt: bool) -> Self {
+        let order: &[Self] = if has_interrupt {
+            &Self::ORDER_WITH_INTERRUPT
+        } else {
+            &Self::ORDER_ASKPASS
+        };
+        let idx = order.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(order.len() as isize) as usize;
+        order[next]
     }
 }
 
@@ -838,6 +851,20 @@ impl AppState {
         if let Some(req) = tab.pending_askpass.take() {
             req.cancel();
         } else if tab.termios_password_active {
+            tab.termios_dismissed = true;
+        }
+        self.sync_modal_transition();
+    }
+
+    /// Abort a local PTY `termios` password prompt by wiping the buffer, dismissing the overlay,
+    /// and writing `^C` (`0x03`) to the PTY master so `sudo`/`su`/`passwd` receives `SIGINT`.
+    pub fn interrupt_secure_input(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.wipe_secure_edit();
+        if tab.pending_askpass.is_none() && tab.termios_password_active {
+            tab.write_pty(&[0x03]);
             tab.termios_dismissed = true;
         }
         self.sync_modal_transition();

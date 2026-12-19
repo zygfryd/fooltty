@@ -255,7 +255,9 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "secret");
 
-    // Tab cycles Input -> ToggleVisibility -> CancelButton -> SubmitButton -> Input
+    assert!(rt.find("secure-interrupt").is_some());
+
+    // Tab cycles Input -> ToggleVisibility -> InterruptButton -> CancelButton -> SubmitButton -> Input
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::ToggleVisibility);
@@ -265,10 +267,16 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
     assert!(rt.state.active_tab().unwrap().secure_show_plain);
     assert!(rt.find("secure-input-card").is_some());
 
-    // Tab -> CancelButton; Enter activates CancelButton (dismisses and wipes buffer!)
+    // Tab -> InterruptButton, then Right -> CancelButton, then Left -> InterruptButton; Enter interrupts!
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::InterruptButton);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::CancelButton);
+    rt.key(KeyEvent { key: Key::Left, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::InterruptButton);
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("secure-input-card").is_none());

@@ -469,6 +469,9 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         state.secure_modal_focus = SecureModalFocus::Input;
     }
     let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
+    let has_interrupt = state
+        .active_tab()
+        .is_some_and(|t| t.pending_askpass.is_none() && t.termios_password_active);
 
     match &ev.key {
         Key::Escape => {
@@ -477,8 +480,9 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             return true;
         }
         Key::Tab if plain => {
-            state.secure_modal_focus =
-                state.secure_modal_focus.cycle(if ev.mods.shift { -1 } else { 1 });
+            state.secure_modal_focus = state
+                .secure_modal_focus
+                .cycle(if ev.mods.shift { -1 } else { 1 }, has_interrupt);
             sync_focus_for_active_tab(state, tx);
             return true;
         }
@@ -488,6 +492,10 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
                     if let Some(tab) = state.active_tab_mut() {
                         tab.secure_show_plain = !tab.secure_show_plain;
                     }
+                }
+                SecureModalFocus::InterruptButton => {
+                    state.interrupt_secure_input();
+                    sync_focus_for_active_tab(state, tx);
                 }
                 SecureModalFocus::CancelButton => {
                     state.cancel_secure_input();
@@ -509,7 +517,7 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         return false;
     }
 
-    // Focused on a modal button (`ToggleVisibility`, `CancelButton`, or `SubmitButton`).
+    // Focused on a modal button (`ToggleVisibility`, `InterruptButton`, `CancelButton`, `SubmitButton`).
     match &ev.key {
         Key::Text(s) if plain && s == " " => {
             match state.secure_modal_focus {
@@ -517,6 +525,10 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
                     if let Some(tab) = state.active_tab_mut() {
                         tab.secure_show_plain = !tab.secure_show_plain;
                     }
+                }
+                SecureModalFocus::InterruptButton => {
+                    state.interrupt_secure_input();
+                    sync_focus_for_active_tab(state, tx);
                 }
                 SecureModalFocus::CancelButton => {
                     state.cancel_secure_input();
@@ -533,16 +545,31 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         Key::Left if plain => {
             state.secure_modal_focus = match state.secure_modal_focus {
                 SecureModalFocus::SubmitButton => SecureModalFocus::CancelButton,
-                SecureModalFocus::CancelButton => SecureModalFocus::ToggleVisibility,
-                SecureModalFocus::ToggleVisibility => SecureModalFocus::Input,
-                SecureModalFocus::Input => SecureModalFocus::Input,
+                SecureModalFocus::CancelButton => {
+                    if has_interrupt {
+                        SecureModalFocus::InterruptButton
+                    } else {
+                        SecureModalFocus::ToggleVisibility
+                    }
+                }
+                SecureModalFocus::InterruptButton => SecureModalFocus::ToggleVisibility,
+                SecureModalFocus::ToggleVisibility | SecureModalFocus::Input => {
+                    SecureModalFocus::Input
+                }
             };
             sync_focus_for_active_tab(state, tx);
             true
         }
         Key::Right if plain => {
             state.secure_modal_focus = match state.secure_modal_focus {
-                SecureModalFocus::ToggleVisibility => SecureModalFocus::CancelButton,
+                SecureModalFocus::ToggleVisibility => {
+                    if has_interrupt {
+                        SecureModalFocus::InterruptButton
+                    } else {
+                        SecureModalFocus::CancelButton
+                    }
+                }
+                SecureModalFocus::InterruptButton => SecureModalFocus::CancelButton,
                 SecureModalFocus::CancelButton => SecureModalFocus::SubmitButton,
                 other => other,
             };
