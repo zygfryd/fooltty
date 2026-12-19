@@ -21,40 +21,53 @@ impl RgbColor {
     }
 }
 
-/// Pure-black `#000000` background with crisp, high-contrast dark ANSI palette.
+/// Pure-black `#000000` Konsole-matched palette with explicit normal, bright, and faint/dim colors.
 #[derive(Clone, Debug)]
 pub struct ColorPalette {
     pub fg: RgbColor,
+    pub dim_fg: RgbColor,
     pub bg: RgbColor,
     pub cursor: RgbColor,
     pub ansi: [RgbColor; 16],
+    pub dim_ansi: [RgbColor; 8],
 }
 
 impl Default for ColorPalette {
     fn default() -> Self {
         Self {
-            fg: RgbColor::new(232, 234, 237),
-            bg: RgbColor::BLACK,
-            cursor: RgbColor::new(232, 234, 237),
+            fg: RgbColor::new(0xff, 0xff, 0xff),     // #ffffff
+            dim_fg: RgbColor::new(0xff, 0xff, 0xff), // #ffffff
+            bg: RgbColor::BLACK,                     // #000000
+            cursor: RgbColor::new(0xff, 0xff, 0xff), // #ffffff
             ansi: [
                 // Normal 0..7
-                RgbColor::new(24, 24, 28),    // Black
-                RgbColor::new(231, 76, 60),   // Red
-                RgbColor::new(82, 209, 124),  // Green
-                RgbColor::new(241, 196, 83),  // Yellow
-                RgbColor::new(92, 162, 255),  // Blue
-                RgbColor::new(199, 125, 255), // Magenta
-                RgbColor::new(72, 219, 226),  // Cyan
-                RgbColor::new(210, 214, 220), // White
+                RgbColor::new(0x00, 0x00, 0x00), // Black   #000000
+                RgbColor::new(0xb2, 0x18, 0x18), // Red     #b21818
+                RgbColor::new(0x18, 0xb2, 0x18), // Green   #18b218
+                RgbColor::new(0xb2, 0x68, 0x18), // Yellow  #b26818
+                RgbColor::new(0x3a, 0x3d, 0xff), // Blue    #3a3dff
+                RgbColor::new(0xb2, 0x18, 0xb2), // Magenta #b218b2
+                RgbColor::new(0x18, 0xb2, 0xb2), // Cyan    #18b2b2
+                RgbColor::new(0xb2, 0xb2, 0xb2), // White   #b2b2b2
                 // Bright 8..15
-                RgbColor::new(108, 114, 126), // Bright Black
-                RgbColor::new(255, 112, 102), // Bright Red
-                RgbColor::new(122, 237, 158), // Bright Green
-                RgbColor::new(255, 221, 122), // Bright Yellow
-                RgbColor::new(138, 190, 255), // Bright Blue
-                RgbColor::new(222, 162, 255), // Bright Magenta
-                RgbColor::new(122, 240, 246), // Bright Cyan
-                RgbColor::new(255, 255, 255), // Bright White
+                RgbColor::new(0x68, 0x68, 0x68), // Bright Black   #686868
+                RgbColor::new(0xff, 0x54, 0x54), // Bright Red     #ff5454
+                RgbColor::new(0x54, 0xff, 0x54), // Bright Green   #54ff54
+                RgbColor::new(0xff, 0xff, 0x54), // Bright Yellow  #ffff54
+                RgbColor::new(0x6c, 0x76, 0xff), // Bright Blue    #6c76ff
+                RgbColor::new(0xff, 0x54, 0xff), // Bright Magenta #ff54ff
+                RgbColor::new(0x54, 0xff, 0xff), // Bright Cyan    #54ffff
+                RgbColor::new(0xff, 0xff, 0xff), // Bright White   #ffffff
+            ],
+            dim_ansi: [
+                RgbColor::new(0x18, 0x18, 0x18), // Faint Black   #181818
+                RgbColor::new(0x65, 0x00, 0x00), // Faint Red     #650000
+                RgbColor::new(0x00, 0x65, 0x00), // Faint Green   #006500
+                RgbColor::new(0x65, 0x4a, 0x00), // Faint Yellow  #654a00
+                RgbColor::new(0x00, 0x00, 0x65), // Faint Blue    #000065
+                RgbColor::new(0x5f, 0x05, 0x5f), // Faint Magenta #5f055f
+                RgbColor::new(0x18, 0xb2, 0xb2), // Faint Cyan    #18b2b2
+                RgbColor::new(0x65, 0x65, 0x65), // Faint White   #656565
             ],
         }
     }
@@ -62,6 +75,38 @@ impl Default for ColorPalette {
 
 impl ColorPalette {
     pub fn resolve(&self, color: AnsiColor, is_fg: bool, dim: bool) -> RgbColor {
+        if is_fg && dim {
+            match color {
+                AnsiColor::Indexed(idx @ 0..=7) => return self.dim_ansi[idx as usize],
+                AnsiColor::Named(named) => match named {
+                    NamedColor::Black => return self.dim_ansi[0],
+                    NamedColor::Red => return self.dim_ansi[1],
+                    NamedColor::Green => return self.dim_ansi[2],
+                    NamedColor::Yellow => return self.dim_ansi[3],
+                    NamedColor::Blue => return self.dim_ansi[4],
+                    NamedColor::Magenta => return self.dim_ansi[5],
+                    NamedColor::Cyan => return self.dim_ansi[6],
+                    NamedColor::White => return self.dim_ansi[7],
+                    NamedColor::Foreground | NamedColor::BrightForeground => return self.dim_fg,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let already_dim = matches!(
+            color,
+            AnsiColor::Named(
+                NamedColor::DimForeground
+                    | NamedColor::DimBlack
+                    | NamedColor::DimRed
+                    | NamedColor::DimGreen
+                    | NamedColor::DimYellow
+                    | NamedColor::DimBlue
+                    | NamedColor::DimMagenta
+                    | NamedColor::DimCyan
+                    | NamedColor::DimWhite
+            )
+        );
         let base = match color {
             AnsiColor::Spec(Rgb { r, g, b }) => RgbColor::new(r, g, b),
             AnsiColor::Indexed(idx) => self.resolve_indexed(idx),
@@ -83,20 +128,20 @@ impl ColorPalette {
                 NamedColor::BrightCyan => self.ansi[14],
                 NamedColor::BrightWhite => self.ansi[15],
                 NamedColor::Foreground | NamedColor::BrightForeground => self.fg,
-                NamedColor::DimForeground => dim_rgb(self.fg),
+                NamedColor::DimForeground => self.dim_fg,
                 NamedColor::Background => self.bg,
                 NamedColor::Cursor => self.cursor,
-                NamedColor::DimBlack => dim_rgb(self.ansi[0]),
-                NamedColor::DimRed => dim_rgb(self.ansi[1]),
-                NamedColor::DimGreen => dim_rgb(self.ansi[2]),
-                NamedColor::DimYellow => dim_rgb(self.ansi[3]),
-                NamedColor::DimBlue => dim_rgb(self.ansi[4]),
-                NamedColor::DimMagenta => dim_rgb(self.ansi[5]),
-                NamedColor::DimCyan => dim_rgb(self.ansi[6]),
-                NamedColor::DimWhite => dim_rgb(self.ansi[7]),
+                NamedColor::DimBlack => self.dim_ansi[0],
+                NamedColor::DimRed => self.dim_ansi[1],
+                NamedColor::DimGreen => self.dim_ansi[2],
+                NamedColor::DimYellow => self.dim_ansi[3],
+                NamedColor::DimBlue => self.dim_ansi[4],
+                NamedColor::DimMagenta => self.dim_ansi[5],
+                NamedColor::DimCyan => self.dim_ansi[6],
+                NamedColor::DimWhite => self.dim_ansi[7],
             },
         };
-        if is_fg && dim { dim_rgb(base) } else { base }
+        if is_fg && dim && !already_dim { dim_rgb(base) } else { base }
     }
 
     fn resolve_indexed(&self, idx: u8) -> RgbColor {
@@ -249,3 +294,73 @@ pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell 
         hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_palette_matches_konsole_scheme() {
+        let p = ColorPalette::default();
+        assert_eq!(p.fg, RgbColor::new(0xff, 0xff, 0xff));
+        assert_eq!(p.dim_fg, RgbColor::new(0xff, 0xff, 0xff));
+        assert_eq!(p.bg, RgbColor::BLACK);
+        assert_eq!(p.cursor, RgbColor::new(0xff, 0xff, 0xff));
+
+        assert_eq!(p.ansi[0], RgbColor::new(0x00, 0x00, 0x00));
+        assert_eq!(p.ansi[1], RgbColor::new(0xb2, 0x18, 0x18));
+        assert_eq!(p.ansi[2], RgbColor::new(0x18, 0xb2, 0x18));
+        assert_eq!(p.ansi[3], RgbColor::new(0xb2, 0x68, 0x18));
+        assert_eq!(p.ansi[4], RgbColor::new(0x3a, 0x3d, 0xff));
+        assert_eq!(p.ansi[5], RgbColor::new(0xb2, 0x18, 0xb2));
+        assert_eq!(p.ansi[6], RgbColor::new(0x18, 0xb2, 0xb2));
+        assert_eq!(p.ansi[7], RgbColor::new(0xb2, 0xb2, 0xb2));
+
+        assert_eq!(p.ansi[8], RgbColor::new(0x68, 0x68, 0x68));
+        assert_eq!(p.ansi[9], RgbColor::new(0xff, 0x54, 0x54));
+        assert_eq!(p.ansi[10], RgbColor::new(0x54, 0xff, 0x54));
+        assert_eq!(p.ansi[11], RgbColor::new(0xff, 0xff, 0x54));
+        assert_eq!(p.ansi[12], RgbColor::new(0x6c, 0x76, 0xff));
+        assert_eq!(p.ansi[13], RgbColor::new(0xff, 0x54, 0xff));
+        assert_eq!(p.ansi[14], RgbColor::new(0x54, 0xff, 0xff));
+        assert_eq!(p.ansi[15], RgbColor::new(0xff, 0xff, 0xff));
+
+        assert_eq!(p.dim_ansi[0], RgbColor::new(0x18, 0x18, 0x18));
+        assert_eq!(p.dim_ansi[1], RgbColor::new(0x65, 0x00, 0x00));
+        assert_eq!(p.dim_ansi[2], RgbColor::new(0x00, 0x65, 0x00));
+        assert_eq!(p.dim_ansi[3], RgbColor::new(0x65, 0x4a, 0x00));
+        assert_eq!(p.dim_ansi[4], RgbColor::new(0x00, 0x00, 0x65));
+        assert_eq!(p.dim_ansi[5], RgbColor::new(0x5f, 0x05, 0x5f));
+        assert_eq!(p.dim_ansi[6], RgbColor::new(0x18, 0xb2, 0xb2));
+        assert_eq!(p.dim_ansi[7], RgbColor::new(0x65, 0x65, 0x65));
+    }
+
+    #[test]
+    fn resolve_uses_explicit_dim_without_double_dimming() {
+        let p = ColorPalette::default();
+
+        // Explicit faint colors for ANSI 0..7 and foreground/bright foreground.
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), true, true), p.dim_ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Indexed(4), true, true), p.dim_ansi[4]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Black), true, true), p.dim_ansi[0]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Cyan), true, true), p.dim_ansi[6]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Foreground), true, true), p.dim_fg);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::BrightForeground), true, true), p.dim_fg);
+
+        // Background is never dimmed.
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), false, true), p.ansi[1]);
+
+        // Named Dim* colors must not be dimmed a second time even if Flags::DIM is set.
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, false), p.dim_ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, true), p.dim_ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimForeground), true, true), p.dim_fg);
+
+        // Truecolor / extended indexed colors still fall back to dim_rgb().
+        let spec = Rgb { r: 150, g: 90, b: 30 };
+        assert_eq!(
+            p.resolve(AnsiColor::Spec(spec), true, true),
+            RgbColor::new(100, 60, 20)
+        );
+    }
+}
+

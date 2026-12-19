@@ -39,7 +39,7 @@ pub fn search_active_fg() -> Color {
 
 #[inline]
 pub fn cursor_color() -> Color {
-    Color::srgb_u8(232, 234, 237)
+    rgb_to_color(term_core::terminal::ColorPalette::default().cursor)
 }
 
 #[inline]
@@ -77,7 +77,7 @@ pub fn build_grid_rows(
     overlay: &GridOverlay<'_>,
 ) -> Vec<Rc<GridRow>> {
     let base_style = terminal_text_style();
-    let default_fg = Color::srgb_u8(232, 234, 237);
+    let default_fg = rgb_to_color(term_core::terminal::ColorPalette::default().fg);
     let mut out = Vec::with_capacity(rows.len());
 
     for row in rows {
