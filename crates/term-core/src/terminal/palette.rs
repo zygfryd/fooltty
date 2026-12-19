@@ -74,24 +74,23 @@ impl Default for ColorPalette {
 }
 
 impl ColorPalette {
-    pub fn resolve(&self, color: AnsiColor, is_fg: bool, dim: bool) -> RgbColor {
+    pub fn resolve(&self, color: AnsiColor, is_fg: bool, bold: bool, dim: bool) -> RgbColor {
         if is_fg && dim {
-            match color {
-                AnsiColor::Indexed(idx @ 0..=7) => return self.dim_ansi[idx as usize],
-                AnsiColor::Named(named) => match named {
-                    NamedColor::Black => return self.dim_ansi[0],
-                    NamedColor::Red => return self.dim_ansi[1],
-                    NamedColor::Green => return self.dim_ansi[2],
-                    NamedColor::Yellow => return self.dim_ansi[3],
-                    NamedColor::Blue => return self.dim_ansi[4],
-                    NamedColor::Magenta => return self.dim_ansi[5],
-                    NamedColor::Cyan => return self.dim_ansi[6],
-                    NamedColor::White => return self.dim_ansi[7],
-                    NamedColor::Foreground | NamedColor::BrightForeground => return self.dim_fg,
-                    _ => {}
-                },
+            match ansi_index(color) {
+                Some(idx @ 0..=7) => return self.dim_ansi[idx],
+                None if matches!(
+                    color,
+                    AnsiColor::Named(NamedColor::Foreground | NamedColor::BrightForeground)
+                ) =>
+                {
+                    return self.dim_fg;
+                }
                 _ => {}
             }
+        } else if is_fg && bold
+            && let Some(idx @ 0..=7) = ansi_index(color)
+        {
+            return self.ansi[idx + 8];
         }
         let already_dim = matches!(
             color,
@@ -107,39 +106,28 @@ impl ColorPalette {
                     | NamedColor::DimWhite
             )
         );
-        let base = match color {
-            AnsiColor::Spec(Rgb { r, g, b }) => RgbColor::new(r, g, b),
-            AnsiColor::Indexed(idx) => self.resolve_indexed(idx),
-            AnsiColor::Named(named) => match named {
-                NamedColor::Black => self.ansi[0],
-                NamedColor::Red => self.ansi[1],
-                NamedColor::Green => self.ansi[2],
-                NamedColor::Yellow => self.ansi[3],
-                NamedColor::Blue => self.ansi[4],
-                NamedColor::Magenta => self.ansi[5],
-                NamedColor::Cyan => self.ansi[6],
-                NamedColor::White => self.ansi[7],
-                NamedColor::BrightBlack => self.ansi[8],
-                NamedColor::BrightRed => self.ansi[9],
-                NamedColor::BrightGreen => self.ansi[10],
-                NamedColor::BrightYellow => self.ansi[11],
-                NamedColor::BrightBlue => self.ansi[12],
-                NamedColor::BrightMagenta => self.ansi[13],
-                NamedColor::BrightCyan => self.ansi[14],
-                NamedColor::BrightWhite => self.ansi[15],
-                NamedColor::Foreground | NamedColor::BrightForeground => self.fg,
-                NamedColor::DimForeground => self.dim_fg,
-                NamedColor::Background => self.bg,
-                NamedColor::Cursor => self.cursor,
-                NamedColor::DimBlack => self.dim_ansi[0],
-                NamedColor::DimRed => self.dim_ansi[1],
-                NamedColor::DimGreen => self.dim_ansi[2],
-                NamedColor::DimYellow => self.dim_ansi[3],
-                NamedColor::DimBlue => self.dim_ansi[4],
-                NamedColor::DimMagenta => self.dim_ansi[5],
-                NamedColor::DimCyan => self.dim_ansi[6],
-                NamedColor::DimWhite => self.dim_ansi[7],
-            },
+        let base = if let Some(idx) = ansi_index(color) {
+            self.ansi[idx]
+        } else {
+            match color {
+                AnsiColor::Spec(Rgb { r, g, b }) => RgbColor::new(r, g, b),
+                AnsiColor::Indexed(idx) => self.resolve_indexed(idx),
+                AnsiColor::Named(named) => match named {
+                    NamedColor::Foreground | NamedColor::BrightForeground => self.fg,
+                    NamedColor::DimForeground => self.dim_fg,
+                    NamedColor::Background => self.bg,
+                    NamedColor::Cursor => self.cursor,
+                    NamedColor::DimBlack => self.dim_ansi[0],
+                    NamedColor::DimRed => self.dim_ansi[1],
+                    NamedColor::DimGreen => self.dim_ansi[2],
+                    NamedColor::DimYellow => self.dim_ansi[3],
+                    NamedColor::DimBlue => self.dim_ansi[4],
+                    NamedColor::DimMagenta => self.dim_ansi[5],
+                    NamedColor::DimCyan => self.dim_ansi[6],
+                    NamedColor::DimWhite => self.dim_ansi[7],
+                    _ => unreachable!("handled by ansi_index"),
+                },
+            }
         };
         if is_fg && dim && !already_dim { dim_rgb(base) } else { base }
     }
@@ -160,6 +148,33 @@ impl ColorPalette {
                 RgbColor::new(gray, gray, gray)
             }
         }
+    }
+}
+
+#[inline]
+fn ansi_index(color: AnsiColor) -> Option<usize> {
+    match color {
+        AnsiColor::Indexed(idx @ 0..=15) => Some(idx as usize),
+        AnsiColor::Named(named) => match named {
+            NamedColor::Black => Some(0),
+            NamedColor::Red => Some(1),
+            NamedColor::Green => Some(2),
+            NamedColor::Yellow => Some(3),
+            NamedColor::Blue => Some(4),
+            NamedColor::Magenta => Some(5),
+            NamedColor::Cyan => Some(6),
+            NamedColor::White => Some(7),
+            NamedColor::BrightBlack => Some(8),
+            NamedColor::BrightRed => Some(9),
+            NamedColor::BrightGreen => Some(10),
+            NamedColor::BrightYellow => Some(11),
+            NamedColor::BrightBlue => Some(12),
+            NamedColor::BrightMagenta => Some(13),
+            NamedColor::BrightCyan => Some(14),
+            NamedColor::BrightWhite => Some(15),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -254,9 +269,12 @@ pub(crate) fn empty_render_cell(palette: &ColorPalette) -> RenderCell {
 
 pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell {
     let flags = cell.flags;
+    let bold = flags.contains(Flags::BOLD);
     let dim = flags.contains(Flags::DIM);
-    let mut fg = palette.resolve(cell.fg, true, dim);
-    let mut bg = palette.resolve(cell.bg, false, false);
+    // Bold promotes ANSI 0..7 to bright 8..15; bright ANSI colors render without bold weight.
+    let render_bold = bold && (dim || ansi_index(cell.fg).is_none());
+    let mut fg = palette.resolve(cell.fg, true, bold, dim);
+    let mut bg = palette.resolve(cell.bg, false, false, false);
     if flags.contains(Flags::INVERSE) {
         std::mem::swap(&mut fg, &mut bg);
     }
@@ -282,7 +300,7 @@ pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell 
         zerowidth: cell.zerowidth().map(|s| s.to_vec()).unwrap_or_default(),
         fg,
         bg,
-        bold: flags.contains(Flags::BOLD),
+        bold: render_bold,
         italic: flags.contains(Flags::ITALIC),
         dim,
         hidden: flags.contains(Flags::HIDDEN),
@@ -340,27 +358,78 @@ mod tests {
         let p = ColorPalette::default();
 
         // Explicit faint colors for ANSI 0..7 and foreground/bright foreground.
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), true, true), p.dim_ansi[1]);
-        assert_eq!(p.resolve(AnsiColor::Indexed(4), true, true), p.dim_ansi[4]);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Black), true, true), p.dim_ansi[0]);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Cyan), true, true), p.dim_ansi[6]);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Foreground), true, true), p.dim_fg);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::BrightForeground), true, true), p.dim_fg);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), true, false, true), p.dim_ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Indexed(4), true, false, true), p.dim_ansi[4]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Black), true, false, true), p.dim_ansi[0]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Cyan), true, false, true), p.dim_ansi[6]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Foreground), true, false, true), p.dim_fg);
+        assert_eq!(
+            p.resolve(AnsiColor::Named(NamedColor::BrightForeground), true, false, true),
+            p.dim_fg
+        );
 
-        // Background is never dimmed.
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), false, true), p.ansi[1]);
+        // Background is never dimmed or brightened.
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), false, false, true), p.ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::Red), false, true, false), p.ansi[1]);
 
         // Named Dim* colors must not be dimmed a second time even if Flags::DIM is set.
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, false), p.dim_ansi[1]);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, true), p.dim_ansi[1]);
-        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimForeground), true, true), p.dim_fg);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, false, false), p.dim_ansi[1]);
+        assert_eq!(p.resolve(AnsiColor::Named(NamedColor::DimRed), true, false, true), p.dim_ansi[1]);
+        assert_eq!(
+            p.resolve(AnsiColor::Named(NamedColor::DimForeground), true, false, true),
+            p.dim_fg
+        );
 
         // Truecolor / extended indexed colors still fall back to dim_rgb().
         let spec = Rgb { r: 150, g: 90, b: 30 };
         assert_eq!(
-            p.resolve(AnsiColor::Spec(spec), true, true),
+            p.resolve(AnsiColor::Spec(spec), true, false, true),
             RgbColor::new(100, 60, 20)
         );
+    }
+
+    #[test]
+    fn bold_promotes_ansi_to_bright_without_bold_weight() {
+        let p = ColorPalette::default();
+        let make_cell = |fg: AnsiColor, flags: Flags| Cell { c: 'x', fg, flags, ..Cell::default() };
+
+        // Normal ANSI 0..7 + BOLD -> bright 8..15, bold weight disabled.
+        let green_bold = cell_to_render(&make_cell(AnsiColor::Named(NamedColor::Green), Flags::BOLD), &p);
+        assert_eq!(green_bold.fg, p.ansi[10]);
+        assert!(!green_bold.bold);
+
+        let idx_blue_bold = cell_to_render(&make_cell(AnsiColor::Indexed(4), Flags::BOLD), &p);
+        assert_eq!(idx_blue_bold.fg, p.ansi[12]);
+        assert!(!idx_blue_bold.bold);
+
+        // Already-bright ANSI 8..15 + BOLD -> stays bright, bold weight disabled.
+        let bright_cyan_bold =
+            cell_to_render(&make_cell(AnsiColor::Named(NamedColor::BrightCyan), Flags::BOLD), &p);
+        assert_eq!(bright_cyan_bold.fg, p.ansi[14]);
+        assert!(!bright_cyan_bold.bold);
+
+        let idx_bright_red_bold = cell_to_render(&make_cell(AnsiColor::Indexed(9), Flags::BOLD), &p);
+        assert_eq!(idx_bright_red_bold.fg, p.ansi[9]);
+        assert!(!idx_bright_red_bold.bold);
+
+        // BOLD + DIM keeps dim color (not promoted to bright) and preserves bold flag.
+        let red_bold_dim =
+            cell_to_render(&make_cell(AnsiColor::Named(NamedColor::Red), Flags::BOLD | Flags::DIM), &p);
+        assert_eq!(red_bold_dim.fg, p.dim_ansi[1]);
+        assert!(red_bold_dim.bold);
+
+        // Non-ANSI foreground (default Foreground, truecolor, 256-color) keeps bold weight.
+        let fg_bold = cell_to_render(&make_cell(AnsiColor::Named(NamedColor::Foreground), Flags::BOLD), &p);
+        assert_eq!(fg_bold.fg, p.fg);
+        assert!(fg_bold.bold);
+
+        let spec = Rgb { r: 200, g: 120, b: 40 };
+        let spec_bold = cell_to_render(&make_cell(AnsiColor::Spec(spec), Flags::BOLD), &p);
+        assert_eq!(spec_bold.fg, RgbColor::new(200, 120, 40));
+        assert!(spec_bold.bold);
+
+        let idx200_bold = cell_to_render(&make_cell(AnsiColor::Indexed(200), Flags::BOLD), &p);
+        assert!(idx200_bold.bold);
     }
 }
 
