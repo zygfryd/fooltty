@@ -158,7 +158,6 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
         let before = render(&r);
         r.key(KeyEvent { key: Key::PageUp, mods: Mods::NONE });
         r.frame(1.0 / 60.0);
-        r.frame(0.5);
         let after = render(&r);
 
         let (_, total_rows, m) = r.state.compute_grid_dims();

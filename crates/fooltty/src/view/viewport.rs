@@ -7,8 +7,8 @@
 //!   hidden in alt screen; hover/scroll/keyboard visibility + thumb drag & track click)
 
 use rune::{
-    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Tx, WheelEvent, col, el,
-    grid,
+    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Transition, Tx,
+    WheelEvent, col, el, grid,
 };
 use term_core::terminal::TermCursorShape;
 
@@ -70,6 +70,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .key("live-grid")
                 .w_full()
                 .grow(1.0)
+                .transition(Transition::none())
                 .ime_cursor()
                 .ime_option_as_alt_mode(OptionAsAlt::Left)
                 .ime_purpose(ImePurpose::Terminal);
@@ -119,6 +120,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .h(top_h)
                 .shrink()
                 .clip_rounded(0.0)
+                .transition(Transition::none())
                 .child(top_grid)
                 .child(overlay_scrollbar(state, top_h));
 
@@ -142,6 +144,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .key("live-tail-grid")
                 .w_full()
                 .grow(1.0)
+                .transition(Transition::none())
                 .ime_cursor()
                 .ime_option_as_alt_mode(OptionAsAlt::Left)
                 .ime_purpose(ImePurpose::Terminal);
@@ -222,6 +225,7 @@ fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El
         .h(SPLIT_DIVIDER_H)
         .center()
         .cursor(Cursor::ResizeRow)
+        .transition(Transition::none())
         .on_double_press(|s: &mut AppState, _tx: &mut Tx| {
             // Section 3: double-clicking horizontal divider collapses split back to 100% live view.
             if let Some(tab) = s.active_tab_mut() {
