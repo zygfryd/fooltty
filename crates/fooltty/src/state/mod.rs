@@ -1,7 +1,7 @@
 //! Window-level application state, tab management, search, and background service polling.
 
 mod restart;
-pub mod tab;
+mod tab;
 
 use std::collections::HashMap;
 use std::io;

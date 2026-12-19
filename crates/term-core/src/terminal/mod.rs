@@ -6,10 +6,8 @@
 //! - Mouse text selection (char, word, logical wrapped line)
 //! - OSC 0/2 title, OSC 7 CWD, OSC 8 hyperlinks, plain URL detection, and BEL notifications.
 
-mod osc7;
-pub mod palette;
-pub mod selection;
-pub mod snapshot;
+mod palette;
+mod snapshot;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,13 +22,97 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, R
 
 use crate::DEFAULT_SCROLLBACK_LINES;
 
-use osc7::Osc7Scanner;
 pub use palette::{ColorPalette, RenderCell, RenderRow, RgbColor, TermCursorShape, UnderlineStyle};
 use palette::{cell_to_render, empty_render_cell};
-pub use selection::{GridPos, SearchMatch, SearchOptions, SearchResult, SelectionKind, TextSelection};
-use selection::find_url_at_byte;
 pub use snapshot::{GridSnapshot, SnapshotLine, VtSnapshot};
 use snapshot::{encode_snapshot_as_vt_replay, export_grid_snapshot};
+
+/// Signed grid position (`Line(i32)`, `Column(usize)`), inclusive on both ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridPos {
+    pub line: i32,
+    pub col: usize,
+}
+
+impl GridPos {
+    pub const fn new(line: i32, col: usize) -> Self {
+        Self { line, col }
+    }
+}
+
+impl PartialOrd for GridPos {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GridPos {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.line.cmp(&other.line).then(self.col.cmp(&other.col))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub start: GridPos,
+    pub end: GridPos,
+}
+
+impl SearchMatch {
+    pub fn contains(&self, pos: GridPos) -> bool {
+        pos >= self.start && pos <= self.end
+    }
+}
+
+/// Search query parameters (Section 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub query: String,
+    pub regex: bool,
+    pub match_case: bool,
+}
+
+/// Results of a full scrollback search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchResult {
+    pub matches: Vec<SearchMatch>,
+    pub error: Option<String>,
+}
+
+/// Selection kind (drag, double-click word, triple-click logical line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    Simple,
+    Word,
+    Line,
+}
+
+/// Active mouse text selection across viewport + scrollback.
+/// Stores `anchor_start..=anchor_end` separately from `focus_start..=focus_end` so
+/// dragging backward from a double- or triple-click preserves the initial word or line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor_start: GridPos,
+    pub anchor_end: GridPos,
+    pub focus_start: GridPos,
+    pub focus_end: GridPos,
+    pub kind: SelectionKind,
+}
+
+impl TextSelection {
+    pub fn from_span(start: GridPos, end: GridPos, kind: SelectionKind) -> Self {
+        Self { anchor_start: start, anchor_end: end, focus_start: start, focus_end: end, kind }
+    }
+
+    pub fn ordered(self) -> (GridPos, GridPos) {
+        (self.anchor_start.min(self.focus_start), self.anchor_end.max(self.focus_end))
+    }
+
+    pub fn contains(self, pos: GridPos) -> bool {
+        let (a, b) = self.ordered();
+        pos >= a && pos <= b
+    }
+}
 
 /// Side-effect events collected while feeding PTY bytes into the VT engine.
 #[derive(Clone, Debug, Default)]
@@ -687,6 +769,141 @@ impl TerminalEngine {
         self.was_alt_screen = !snap.primary_active;
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+#[derive(Default)]
+struct Osc7Scanner {
+    state: Osc7State,
+    buf: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Osc7State {
+    #[default]
+    Ground,
+    Esc,
+    OscStart,
+    Osc7Semi,
+    Osc7Payload,
+    Osc7Esc,
+}
+
+impl Osc7Scanner {
+    fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
+        let mut latest = None;
+        for &b in bytes {
+            match self.state {
+                Osc7State::Ground => {
+                    if b == 0x1b {
+                        self.state = Osc7State::Esc;
+                    }
+                }
+                Osc7State::Esc => {
+                    if b == b']' {
+                        self.state = Osc7State::OscStart;
+                    } else if b == 0x1b {
+                        self.state = Osc7State::Esc;
+                    } else {
+                        self.state = Osc7State::Ground;
+                    }
+                }
+                Osc7State::OscStart => {
+                    if b == b'7' {
+                        self.state = Osc7State::Osc7Semi;
+                    } else {
+                        self.state = Osc7State::Ground;
+                    }
+                }
+                Osc7State::Osc7Semi => {
+                    if b == b';' {
+                        self.buf.clear();
+                        self.state = Osc7State::Osc7Payload;
+                    } else {
+                        self.state = Osc7State::Ground;
+                    }
+                }
+                Osc7State::Osc7Payload => {
+                    if b == 0x07 {
+                        if let Some(p) = parse_osc7_uri(&self.buf) {
+                            latest = Some(p);
+                        }
+                        self.buf.clear();
+                        self.state = Osc7State::Ground;
+                    } else if b == 0x1b {
+                        self.state = Osc7State::Osc7Esc;
+                    } else if self.buf.len() < 4096 {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = Osc7State::Ground;
+                    }
+                }
+                Osc7State::Osc7Esc => {
+                    if b == b'\\'
+                        && let Some(p) = parse_osc7_uri(&self.buf)
+                    {
+                        latest = Some(p);
+                    }
+                    self.buf.clear();
+                    self.state = Osc7State::Ground;
+                }
+            }
+        }
+        latest
+    }
+}
+
+fn parse_osc7_uri(raw: &[u8]) -> Option<PathBuf> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    let rest = s.strip_prefix("file://")?;
+    let slash_idx = rest.find('/')?;
+    let decoded = percent_decode(&rest[slash_idx..])?;
+    if decoded.is_empty() { None } else { Some(PathBuf::from(decoded)) }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn find_url_at_byte(text: &str, target_byte: usize) -> Option<String> {
+    static URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = URL_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|ftp|file|mailto)://[^\s<>"'`{}\[\]|\\^]+"#).unwrap()
+    });
+    for m in re.find_iter(text) {
+        let mut raw = m.as_str();
+        while let Some(last) = raw.chars().last() {
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => raw.matches(')').count() > raw.matches('(').count(),
+                _ => false,
+            };
+            if trim {
+                raw = &raw[..raw.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        let end = m.start() + raw.len();
+        if target_byte >= m.start() && target_byte < end {
+            return Some(raw.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
