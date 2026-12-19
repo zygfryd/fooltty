@@ -12,7 +12,8 @@ use term_core::pty::spawn_new_window_process;
 use term_core::ssh_agent::RememberDuration;
 
 use crate::state::{
-    AppState, ContextMenuState, click_count_to_selection_kind, local_xy_to_grid_pos,
+    ActiveModalId, AppState, ContextMenuState, SecureModalFocus, SshModalFocus,
+    click_count_to_selection_kind, local_xy_to_grid_pos,
 };
 
 pub const TERMINAL_FOCUS_KEY: &str = "terminal-viewport";
@@ -20,13 +21,15 @@ pub const SEARCH_INPUT_KEY: &str = "search-input";
 pub const SECURE_INPUT_KEY: &str = "secure-input";
 
 /// Keep keyboard focus synchronized with the active tab's overlay state so macOS
-/// `EnableSecureEventInput` activates ONLY while a Secure Input overlay is focused
-/// and releases immediately when switching tabs or dismissing.
+/// `EnableSecureEventInput` activates ONLY while the Secure Input field itself is focused
+/// (after its 0.5s grace period) and releases immediately on tab switch, button focus, or dismiss.
 pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
-    let has_secure = state
-        .active_tab()
-        .is_some_and(crate::state::TabState::has_secure_input_overlay);
-    if has_secure {
+    let want_secure_field = !state.is_modal_in_grace()
+        && state.secure_modal_focus == SecureModalFocus::Input
+        && state
+            .active_tab()
+            .is_some_and(|t| t.has_secure_input_overlay() && !t.has_ssh_sign_modal());
+    if want_secure_field {
         if tx.focused() != Some(SECURE_INPUT_KEY) {
             tx.focus(SECURE_INPUT_KEY, false);
         }
@@ -52,8 +55,9 @@ pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> boo
 }
 
 /// Global capture-phase key handler: runs before focused text fields and elements so
-/// terminal/window shortcuts, Left Alt vs Right Alt/AltGr search toggles, F3 navigation,
-/// and modal Escape/Enter bindings work reliably across Linux and macOS.
+/// modal grace guards, modal widget navigation, window/tab shortcuts, Left Alt vs Right Alt/AltGr
+/// search toggles, and terminal key routing work cleanly while preserving standard OS
+/// text-input selection & clipboard shortcuts inside focused text fields.
 pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // 1. Track Left Alt vs Right Alt / AltGraph state continuously.
     if let Key::Modifier { modifier, pressed } = ev.key {
@@ -63,6 +67,13 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             _ => {}
         }
         return false;
+    }
+
+    // 2. Enforce 0.5-second input grace period whenever a modal overlay has just stolen focus.
+    state.sync_modal_transition();
+    if state.is_modal_in_grace() {
+        sync_focus_for_active_tab(state, tx);
+        return true;
     }
 
     let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);
@@ -75,7 +86,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
 
-    // 2. Global tab & window shortcuts (work regardless of focus, except Right Alt / AltGr).
+    // 3. Global tab & window shortcuts (work regardless of focus, except Right Alt / AltGr).
     if !is_alt_gr {
         // Ctrl+Tab / Ctrl+Shift+Tab -> switch active tab down / up (wrapping)
         if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
@@ -133,74 +144,18 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
     }
 
-    // 3. SSH Signature Request modal shortcuts (scoped strictly to active tab).
+    // 4. SSH Signature Request modal navigation & actions (scoped strictly to active tab).
     if state.active_tab().is_some_and(crate::state::TabState::has_ssh_sign_modal) {
-        match ev.key {
-            Key::Escape => {
-                state.resolve_ssh_sign_request(false, RememberDuration::Once);
-                sync_focus_for_active_tab(state, tx);
-                return true;
-            }
-            Key::Enter => {
-                let dur = state
-                    .active_tab()
-                    .map_or(RememberDuration::Once, |t| t.ssh_remember);
-                state.resolve_ssh_sign_request(true, dur);
-                sync_focus_for_active_tab(state, tx);
-                return true;
-            }
-            Key::Left => {
-                if let Some(tab) = state.active_tab_mut() {
-                    tab.ssh_remember = tab.ssh_remember.step(-1);
-                }
-                return true;
-            }
-            Key::Right => {
-                if let Some(tab) = state.active_tab_mut() {
-                    tab.ssh_remember = tab.ssh_remember.step(1);
-                }
-                return true;
-            }
-            _ => return true,
-        }
+        return handle_ssh_modal_key(state, ev, tx);
     }
 
-    // 4. Centered Secure Input overlay shortcuts (askpass or local PTY termios).
+    // 5. Centered Secure Input overlay navigation & actions (askpass or local PTY termios).
     if state.active_tab().is_some_and(crate::state::TabState::has_secure_input_overlay) {
-        match &ev.key {
-            Key::Escape => {
-                state.cancel_secure_input();
-                tx.focus(TERMINAL_FOCUS_KEY, false);
-                return true;
-            }
-            Key::Enter => {
-                state.submit_secure_input();
-                tx.focus(TERMINAL_FOCUS_KEY, false);
-                return true;
-            }
-            _ if ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && key_ascii_char(ev, tx) == Some('c') => {
-                // Ctrl+C cancels askpass or forwards SIGINT to PTY on termios prompt.
-                let is_termios = state
-                    .active_tab()
-                    .is_some_and(|t| t.pending_askpass.is_none() && t.termios_password_active);
-                state.cancel_secure_input();
-                if is_termios
-                    && let Some(tab) = state.active_tab() {
-                        tab.write_pty(&[0x03]);
-                    }
-                tx.focus(TERMINAL_FOCUS_KEY, false);
-                return true;
-            }
-            _ => {
-                // Let the focused `.secure()` Rune text_input handle typing, backspace, and paste!
-                return false;
-            }
-        }
+        return handle_secure_modal_key(state, ev, tx);
     }
 
-    // 5. Scrollback Search bar shortcuts when search bar is open (Section 4).
+    // 6. Scrollback Search bar shortcuts when search bar is open (Section 4).
     if state.search.open {
-        // Esc closes search bar and returns focus to terminal.
         if ev.key == Key::Escape {
             state.search.open = false;
             state.search.matches.clear();
@@ -209,46 +164,50 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             tx.focus(TERMINAL_FOCUS_KEY, false);
             return true;
         }
-        // F3 / Shift+F3 jump to next / previous match while search bar is open.
         if ev.key == Key::Function(3) && !ev.mods.ctrl && !ev.mods.alt {
             state.refresh_search(false);
             state.jump_search_match(!ev.mods.shift);
             return true;
         }
-        // Left Alt+X (regex/literal toggle) & Left Alt+C (match case toggle); NEVER Right Alt/AltGr!
         if is_left_alt_only
-            && let Some(c) = key_ascii_char(ev, tx) {
-                if c == 'x' {
-                    state.search.regex = !state.search.regex;
-                    state.refresh_search(true);
-                    return true;
-                }
-                if c == 'c' {
-                    state.search.match_case = !state.search.match_case;
-                    state.refresh_search(true);
-                    return true;
-                }
+            && let Some(c) = key_ascii_char(ev, tx)
+        {
+            if c == 'x' {
+                state.search.regex = !state.search.regex;
+                state.refresh_search(true);
+                return true;
             }
-        // macOS Cmd+G / Cmd+Shift+G navigation while search bar is open.
+            if c == 'c' {
+                state.search.match_case = !state.search.match_case;
+                state.refresh_search(true);
+                return true;
+            }
+        }
         if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key_ascii_char(ev, tx) == Some('g') {
             state.refresh_search(false);
             state.jump_search_match(!ev.mods.shift);
             return true;
         }
-        // While search bar input is focused: Down/Up and Enter/Shift+Enter navigate matches.
         if tx.focused() == Some(SEARCH_INPUT_KEY) {
+            let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
             match ev.key {
-                Key::Down | Key::Enter if !ev.mods.shift => {
+                Key::Enter if plain => {
+                    state.refresh_search(false);
+                    state.jump_search_match(!ev.mods.shift);
+                    return true;
+                }
+                Key::Down if plain && !ev.mods.shift => {
                     state.refresh_search(false);
                     state.jump_search_match(true);
                     return true;
                 }
-                Key::Up | Key::Enter if ev.mods.shift || ev.key == Key::Up => {
+                Key::Up if plain && !ev.mods.shift => {
                     state.refresh_search(false);
                     state.jump_search_match(false);
                     return true;
                 }
-                _ => return false, // Let search TextEdit handle typing & editing
+                // Let Rune's text_input handle all typing, selection, and OS clipboard shortcuts!
+                _ => return false,
             }
         }
     }
@@ -412,14 +371,218 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     false
 }
 
+/// Keyboard navigation & activation inside the SSH Signature Request modal:
+/// - `Tab` / `Shift+Tab`: cycles Remember-for selector -> Deny -> Accept
+/// - `Left` / `Right`: steps Remember-for chips when focused, or toggles Deny <-> Accept
+/// - `Up` / `Down`: moves between Remember-for selector and the action buttons
+/// - `Space`: activates focused button (`Deny` or `Accept`)
+/// - `Enter`: activates focused button, or default submit (`Accept`) when on Remember-for
+/// - `Esc`: denies once (never caches a permanent deny) and closes modal.
+fn handle_ssh_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
+    let selected_dur = state
+        .active_tab()
+        .map_or(RememberDuration::Once, |t| t.ssh_remember);
+
+    match &ev.key {
+        Key::Escape => {
+            state.resolve_ssh_sign_request(false, RememberDuration::Once);
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Tab if plain => {
+            state.ssh_modal_focus = state.ssh_modal_focus.cycle(if ev.mods.shift { -1 } else { 1 });
+            true
+        }
+        Key::Left if plain => {
+            match state.ssh_modal_focus {
+                SshModalFocus::RememberGroup => {
+                    if let Some(tab) = state.active_tab_mut() {
+                        tab.ssh_remember = tab.ssh_remember.step(-1);
+                    }
+                }
+                SshModalFocus::AcceptButton | SshModalFocus::DenyButton => {
+                    state.ssh_modal_focus = SshModalFocus::DenyButton;
+                }
+            }
+            true
+        }
+        Key::Right if plain => {
+            match state.ssh_modal_focus {
+                SshModalFocus::RememberGroup => {
+                    if let Some(tab) = state.active_tab_mut() {
+                        tab.ssh_remember = tab.ssh_remember.step(1);
+                    }
+                }
+                SshModalFocus::DenyButton | SshModalFocus::AcceptButton => {
+                    state.ssh_modal_focus = SshModalFocus::AcceptButton;
+                }
+            }
+            true
+        }
+        Key::Down if plain => {
+            if state.ssh_modal_focus == SshModalFocus::RememberGroup {
+                state.ssh_modal_focus = SshModalFocus::AcceptButton;
+            }
+            true
+        }
+        Key::Up if plain => {
+            if matches!(state.ssh_modal_focus, SshModalFocus::DenyButton | SshModalFocus::AcceptButton)
+            {
+                state.ssh_modal_focus = SshModalFocus::RememberGroup;
+            }
+            true
+        }
+        Key::Enter if plain => {
+            let allow = !matches!(state.ssh_modal_focus, SshModalFocus::DenyButton);
+            state.resolve_ssh_sign_request(allow, selected_dur);
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Text(s) if plain && s == " " => {
+            match state.ssh_modal_focus {
+                SshModalFocus::DenyButton => {
+                    state.resolve_ssh_sign_request(false, selected_dur);
+                    sync_focus_for_active_tab(state, tx);
+                }
+                SshModalFocus::AcceptButton => {
+                    state.resolve_ssh_sign_request(true, selected_dur);
+                    sync_focus_for_active_tab(state, tx);
+                }
+                SshModalFocus::RememberGroup => {}
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Keyboard navigation & activation inside the Secure Input overlay (`termios` / `askpass`):
+/// - `Tab` / `Shift+Tab`: cycles Input -> Show/Hide -> Cancel/Dismiss -> Submit
+/// - `Esc`: cancels askpass / dismisses termios overlay cleanly
+/// - `Enter`: activates focused button, or default submit when on Input
+/// - `Space` & `Left`/`Right`/`Up`/`Down`: operate on focused buttons
+/// - When `Input` is focused, all other keys return `false` so Rune's `text_input` handles
+///   all standard OS typing, selection, and clipboard shortcuts natively.
+fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.focused() == Some(SECURE_INPUT_KEY) {
+        state.secure_modal_focus = SecureModalFocus::Input;
+    }
+    let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
+
+    match &ev.key {
+        Key::Escape => {
+            state.cancel_secure_input();
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        Key::Tab if plain => {
+            state.secure_modal_focus =
+                state.secure_modal_focus.cycle(if ev.mods.shift { -1 } else { 1 });
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        Key::Enter if plain => {
+            match state.secure_modal_focus {
+                SecureModalFocus::ToggleVisibility => {
+                    if let Some(tab) = state.active_tab_mut() {
+                        tab.secure_show_plain = !tab.secure_show_plain;
+                    }
+                }
+                SecureModalFocus::CancelButton => {
+                    state.cancel_secure_input();
+                    sync_focus_for_active_tab(state, tx);
+                }
+                SecureModalFocus::SubmitButton | SecureModalFocus::Input => {
+                    state.submit_secure_input();
+                    sync_focus_for_active_tab(state, tx);
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+
+    // While the text input has modal focus, let Rune's `text_input` handle all standard OS
+    // editing, selection (Shift+Arrows, Ctrl/Cmd+A, word jumps), and clipboard actions.
+    if state.secure_modal_focus == SecureModalFocus::Input {
+        return false;
+    }
+
+    // Focused on a modal button (`ToggleVisibility`, `CancelButton`, or `SubmitButton`).
+    match &ev.key {
+        Key::Text(s) if plain && s == " " => {
+            match state.secure_modal_focus {
+                SecureModalFocus::ToggleVisibility => {
+                    if let Some(tab) = state.active_tab_mut() {
+                        tab.secure_show_plain = !tab.secure_show_plain;
+                    }
+                }
+                SecureModalFocus::CancelButton => {
+                    state.cancel_secure_input();
+                    sync_focus_for_active_tab(state, tx);
+                }
+                SecureModalFocus::SubmitButton => {
+                    state.submit_secure_input();
+                    sync_focus_for_active_tab(state, tx);
+                }
+                SecureModalFocus::Input => {}
+            }
+            true
+        }
+        Key::Left if plain => {
+            state.secure_modal_focus = match state.secure_modal_focus {
+                SecureModalFocus::SubmitButton => SecureModalFocus::CancelButton,
+                SecureModalFocus::CancelButton => SecureModalFocus::ToggleVisibility,
+                SecureModalFocus::ToggleVisibility => SecureModalFocus::Input,
+                SecureModalFocus::Input => SecureModalFocus::Input,
+            };
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Right if plain => {
+            state.secure_modal_focus = match state.secure_modal_focus {
+                SecureModalFocus::ToggleVisibility => SecureModalFocus::CancelButton,
+                SecureModalFocus::CancelButton => SecureModalFocus::SubmitButton,
+                other => other,
+            };
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Up if plain => {
+            state.secure_modal_focus = SecureModalFocus::Input;
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Down if plain => {
+            if state.secure_modal_focus == SecureModalFocus::ToggleVisibility {
+                state.secure_modal_focus = SecureModalFocus::SubmitButton;
+                sync_focus_for_active_tab(state, tx);
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 /// Handle `App::on_ime` composition commits (dead keys, CJK, emoji picker) on the terminal.
-pub fn on_ime(state: &mut AppState, ev: &rune::Ime, _tx: &mut Tx) -> bool {
+/// Blocks IME commits during modal grace periods and avoids writing to the PTY when a modal
+/// or text input holds focus.
+pub fn on_ime(state: &mut AppState, ev: &rune::Ime, tx: &mut Tx) -> bool {
+    state.sync_modal_transition();
+    if state.is_modal_in_grace() {
+        return true;
+    }
+    if state.active_modal_id() != ActiveModalId::None || tx.text_focused() {
+        return false;
+    }
     if let rune::Ime::Commit(text) = ev
         && !text.is_empty()
-            && let Some(tab) = state.active_tab_mut() {
-                tab.write_pty(text.as_bytes());
-                return true;
-            }
+        && let Some(tab) = state.active_tab_mut()
+    {
+        tab.write_pty(text.as_bytes());
+        return true;
+    }
     false
 }
 

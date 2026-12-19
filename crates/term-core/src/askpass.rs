@@ -102,6 +102,7 @@ pub struct AskpassTabBinding {
 
 /// An incoming verified askpass request waiting for user submission or cancellation.
 pub struct PendingAskpass {
+    pub id: u64,
     pub tab_id: u64,
     pub prompt: String,
     pub caller: CallerAttribution,
@@ -200,13 +201,14 @@ impl AskpassServer {
         let bindings = Arc::new(Mutex::new(HashMap::<u64, AskpassTabBinding>::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
         let b_clone = Arc::clone(&bindings);
         let stop_clone = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("fooltty-askpass".into())
             .spawn(move || {
-                accept_loop(listener, b_clone, tx, wake, stop_clone);
+                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id);
             })?;
 
         Ok(Self {
@@ -273,6 +275,7 @@ fn accept_loop(
     ui_tx: mpsc::Sender<PendingAskpass>,
     wake: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let fd = listener.as_raw_fd();
     while !stop.load(Ordering::SeqCst) {
@@ -286,9 +289,10 @@ fn accept_loop(
                 let b = Arc::clone(&bindings);
                 let tx = ui_tx.clone();
                 let w = Arc::clone(&wake);
+                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                 let _ = thread::Builder::new()
                     .name("fooltty-askpass-conn".into())
-                    .spawn(move || handle_askpass_conn(stream, b, tx, w));
+                    .spawn(move || handle_askpass_conn(stream, req_id, b, tx, w));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(_) => break,
@@ -298,6 +302,7 @@ fn accept_loop(
 
 fn handle_askpass_conn(
     mut stream: UnixStream,
+    req_id: u64,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
     ui_tx: mpsc::Sender<PendingAskpass>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -365,6 +370,7 @@ fn handle_askpass_conn(
     let disconnected = Arc::new(AtomicBool::new(false));
     let (resp_tx, resp_rx) = mpsc::channel();
     let pending = PendingAskpass {
+        id: req_id,
         tab_id: binding.tab_id,
         non_secret: is_non_secret_prompt(&req.prompt),
         prompt: req.prompt,

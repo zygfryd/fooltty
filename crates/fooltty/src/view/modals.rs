@@ -2,12 +2,15 @@
 //! - Secure Input overlay (Section 7): shared by local PTY `termios` prompts & askpass socket
 //! - SSH Signature Request confirmation modal (Section 8): verified caller, key details,
 //!   "Remember for" policy selector (`once`, `1m`, `1h`, `1d`, `1w`), Accept & Deny.
+//!
+//! Both overlays enforce a 0.5-second input grace period upon opening/focus-stealing and
+//! render clear keyboard focus rings for `Tab`/`Shift+Tab`/arrow navigation.
 
 use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
 use term_core::ssh_agent::RememberDuration;
 
-use crate::input::{SECURE_INPUT_KEY, TERMINAL_FOCUS_KEY};
-use crate::state::AppState;
+use crate::input::{SECURE_INPUT_KEY, sync_focus_for_active_tab};
+use crate::state::{AppState, SecureModalFocus, SshModalFocus};
 use crate::view::{chrome, ui_font, ui_font_bold};
 
 /// Centered Secure Input overlay drawn over the active tab's viewport (never stealing focus
@@ -18,6 +21,9 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         return None;
     }
     let c = chrome();
+    let in_grace = state.is_modal_in_grace();
+    let focus = state.secure_modal_focus;
+    let controls_opacity = if in_grace { 0.45 } else { 1.0 };
 
     let (title, caller_hdr, cmdline, prompt_text, is_askpass) = if let Some(req) = &tab.pending_askpass {
         (
@@ -42,6 +48,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     };
 
     let tab_id = tab.id;
+    let input_focused = !in_grace && focus == SecureModalFocus::Input;
     let mut input_el = text_input(&tab.secure_edit, ui_font(13.5))
         .key(SECURE_INPUT_KEY)
         .label("Secure input")
@@ -51,21 +58,31 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         .px(10.0)
         .radius(5.0)
         .fill(c.input_bg)
-        .border(1.0, c.key_cyan)
+        .border(
+            if input_focused { 2.0 } else { 1.0 },
+            if input_focused { c.key_cyan } else { c.panel_border },
+        )
         .color(c.text_primary)
+        .opacity(controls_opacity)
         .placeholder(
             if tab.secure_show_plain { "Type response…" } else { "Enter secret…" },
             c.text_muted,
         )
         .on_edit(move |s: &mut AppState| {
-            // Focus only edits active tab's secure field.
             let idx = s.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
             &mut s.tabs[idx].secure_edit
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
             s.submit_secure_input();
-            tx.focus(TERMINAL_FOCUS_KEY, false);
+            sync_focus_for_active_tab(s, tx);
         });
+
+    if in_grace {
+        input_el = input_el.focusable(false);
+    }
 
     // When masked, `.secure()` activates Rune's secure field masking AND macOS
     // `EnableSecureEventInput` ONLY while this field is focused, releasing on dismiss/blur!
@@ -73,16 +90,25 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         input_el = input_el.secure();
     }
 
+    let toggle_focused = !in_grace && focus == SecureModalFocus::ToggleVisibility;
     let toggle_vis_btn = el()
         .key("secure-toggle-vis")
         .h(32.0)
         .px(8.0)
         .radius(5.0)
         .center()
-        .cursor(Cursor::Pointer)
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
         .fill(c.input_bg)
-        .border(1.0, c.panel_border)
+        .border(
+            if toggle_focused { 2.0 } else { 1.0 },
+            if toggle_focused { c.accent } else { c.panel_border },
+        )
+        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, _tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
+            s.secure_modal_focus = SecureModalFocus::ToggleVisibility;
             if let Some(t) = s.active_tab_mut() {
                 t.secure_show_plain = !t.secure_show_plain;
             }
@@ -90,9 +116,10 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         .child(
             text(if tab.secure_show_plain { "Hide" } else { "Show" })
                 .font(ui_font(11.5))
-                .color(c.text_secondary),
+                .color(if toggle_focused { c.text_primary } else { c.text_secondary }),
         );
 
+    let cancel_focused = !in_grace && focus == SecureModalFocus::CancelButton;
     let cancel_label = if is_askpass { "Cancel (Esc)" } else { "Dismiss (Esc)" };
     let cancel_btn = el()
         .key("secure-cancel")
@@ -100,27 +127,42 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         .px(12.0)
         .radius(5.0)
         .center()
-        .cursor(Cursor::Pointer)
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
         .fill(c.danger_bg)
-        .border(1.0, c.danger)
+        .border(
+            if cancel_focused { 2.0 } else { 1.0 },
+            if cancel_focused { c.text_primary } else { c.danger },
+        )
+        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
             s.cancel_secure_input();
-            tx.focus(TERMINAL_FOCUS_KEY, false);
+            sync_focus_for_active_tab(s, tx);
         })
         .child(text(cancel_label).font(ui_font_bold(12.0)).color(c.danger));
 
+    let submit_focused = !in_grace && focus == SecureModalFocus::SubmitButton;
     let submit_btn = el()
         .key("secure-submit")
         .h(30.0)
         .px(14.0)
         .radius(5.0)
         .center()
-        .cursor(Cursor::Pointer)
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
         .fill(c.accent_bg)
-        .border(1.0, c.accent)
+        .border(
+            if submit_focused { 2.0 } else { 1.0 },
+            if submit_focused { c.text_primary } else { c.accent },
+        )
+        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
             s.submit_secure_input();
-            tx.focus(TERMINAL_FOCUS_KEY, false);
+            sync_focus_for_active_tab(s, tx);
         })
         .child(text("Submit (Enter)").font(ui_font_bold(12.0)).color(c.text_primary));
 
@@ -130,6 +172,15 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         "*".repeat(char_count.min(40))
     } else {
         String::new()
+    };
+
+    let header_status = if in_grace {
+        text("Input guard…")
+            .key("modal-grace-badge")
+            .font(ui_font(11.0))
+            .color(c.text_muted)
+    } else {
+        text("").font(ui_font(11.0)).color(c.text_muted)
     };
 
     let mut card = col()
@@ -142,9 +193,11 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         .border(1.0, c.key_cyan)
         .child(
             row()
+                .w_full()
                 .justify_between()
                 .items_center()
-                .child(text(title).font(ui_font_bold(14.0)).color(c.key_cyan)),
+                .child(text(title).font(ui_font_bold(14.0)).color(c.key_cyan))
+                .child(header_status),
         )
         .child(
             col()
@@ -191,22 +244,32 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
     let tab = state.active_tab()?;
     let req = tab.ssh_sign_queue.front()?;
     let c = chrome();
+    let in_grace = state.is_modal_in_grace();
+    let focus = state.ssh_modal_focus;
+    let controls_opacity = if in_grace { 0.45 } else { 1.0 };
 
     let queue_len = tab.ssh_sign_queue.len();
     let selected_dur = tab.ssh_remember;
+
+    let status_el = if in_grace {
+        text("Input guard…")
+            .key("modal-grace-badge")
+            .font(ui_font(11.0))
+            .color(c.text_muted)
+    } else if queue_len > 1 {
+        text(format!("1 of {queue_len} queued"))
+            .font(ui_font(11.5))
+            .color(c.bell_amber)
+    } else {
+        text("").font(ui_font(11.5)).color(c.text_muted)
+    };
 
     let title_row = row()
         .w_full()
         .justify_between()
         .items_center()
         .child(text("SSH Signature Request").font(ui_font_bold(14.5)).color(c.key_cyan))
-        .child(if queue_len > 1 {
-            text(format!("1 of {queue_len} queued"))
-                .font(ui_font(11.5))
-                .color(c.bell_amber)
-        } else {
-            text("").font(ui_font(11.5)).color(c.text_muted)
-        });
+        .child(status_el);
 
     let caller_box = col()
         .w_full()
@@ -259,23 +322,47 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
         );
 
     // "Remember for" segmented selector: once (default), 1m, 1h, 1d, 1w
-    let mut remember_row = row().w_full().items_center().gap(6.0).child(
-        text("Remember for:")
-            .font(ui_font(12.0))
-            .color(c.text_secondary),
-    );
+    let rem_group_focused = !in_grace && focus == SshModalFocus::RememberGroup;
+    let mut remember_row = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(6.0)
+        .border(
+            if rem_group_focused { 1.0 } else { 0.0 },
+            if rem_group_focused { c.panel_border } else { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } },
+        )
+        .opacity(controls_opacity)
+        .child(
+            text("Remember for:")
+                .font(ui_font(12.0))
+                .color(c.text_secondary),
+        );
     for dur in RememberDuration::ALL {
         let active = selected_dur == dur;
+        let chip_border = if active && rem_group_focused {
+            c.text_primary
+        } else if active {
+            c.accent
+        } else {
+            c.panel_border
+        };
         remember_row = remember_row.child(
             el().key(format!("ssh-rem-{}", dur.label()))
                 .h(26.0)
                 .px(9.0)
                 .radius(5.0)
                 .center()
-                .cursor(Cursor::Pointer)
+                .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
                 .fill(if active { c.accent_bg } else { c.input_bg })
-                .border(1.0, if active { c.accent } else { c.panel_border })
+                .border(if active && rem_group_focused { 2.0 } else { 1.0 }, chip_border)
                 .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    if s.is_modal_in_grace() {
+                        return;
+                    }
+                    s.ssh_modal_focus = SshModalFocus::RememberGroup;
                     if let Some(t) = s.active_tab_mut() {
                         t.ssh_remember = dur;
                     }
@@ -288,33 +375,49 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
         );
     }
 
+    let deny_focused = !in_grace && focus == SshModalFocus::DenyButton;
     let deny_btn = el()
         .key("ssh-sign-deny")
         .h(32.0)
         .px(16.0)
         .radius(6.0)
         .center()
-        .cursor(Cursor::Pointer)
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
         .fill(c.danger_bg)
-        .border(1.0, c.danger)
+        .border(
+            if deny_focused { 2.0 } else { 1.0 },
+            if deny_focused { c.text_primary } else { c.danger },
+        )
+        .opacity(controls_opacity)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
             s.resolve_ssh_sign_request(false, selected_dur);
-            tx.focus(TERMINAL_FOCUS_KEY, false);
+            sync_focus_for_active_tab(s, tx);
         })
         .child(text("Deny (Esc)").font(ui_font_bold(12.5)).color(c.danger));
 
+    let accept_focused = !in_grace && focus == SshModalFocus::AcceptButton;
     let accept_btn = el()
         .key("ssh-sign-accept")
         .h(32.0)
         .px(16.0)
         .radius(6.0)
         .center()
-        .cursor(Cursor::Pointer)
+        .cursor(if in_grace { Cursor::Default } else { Cursor::Pointer })
         .fill(c.success_bg)
-        .border(1.0, c.success)
+        .border(
+            if accept_focused { 2.0 } else { 1.0 },
+            if accept_focused { c.text_primary } else { c.success },
+        )
+        .opacity(controls_opacity)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if s.is_modal_in_grace() {
+                return;
+            }
             s.resolve_ssh_sign_request(true, selected_dur);
-            tx.focus(TERMINAL_FOCUS_KEY, false);
+            sync_focus_for_active_tab(s, tx);
         })
         .child(text("Accept (Enter)").font(ui_font_bold(12.5)).color(c.success));
 

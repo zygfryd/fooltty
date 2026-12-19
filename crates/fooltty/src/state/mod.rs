@@ -34,6 +34,63 @@ pub const SIDEBAR_DIVIDER_W: f32 = 4.0;
 pub const SPLIT_DIVIDER_H: f32 = 6.0;
 pub const DEFAULT_SPLIT_RATIO: f32 = 0.75;
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
+/// Half-second input guard whenever a modal overlay steals focus from the terminal.
+pub const MODAL_GRACE_SECS: f64 = 0.5;
+
+/// Identity of the currently displayed modal on the active tab, used to detect transitions
+/// and arm the 0.5s anti-focus-stealing input grace period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveModalId {
+    #[default]
+    None,
+    SshSign { tab_id: u64, req_id: u64 },
+    Askpass { tab_id: u64, req_id: u64 },
+    Termios { tab_id: u64 },
+}
+
+/// Focused interactive widget inside the SSH Signature Request modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SshModalFocus {
+    #[default]
+    RememberGroup,
+    DenyButton,
+    AcceptButton,
+}
+
+impl SshModalFocus {
+    const ORDER: [Self; 3] = [Self::RememberGroup, Self::DenyButton, Self::AcceptButton];
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
+        Self::ORDER[next]
+    }
+}
+
+/// Focused interactive widget inside the Secure Input overlay (`termios` / `askpass`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecureModalFocus {
+    #[default]
+    Input,
+    ToggleVisibility,
+    CancelButton,
+    SubmitButton,
+}
+
+impl SecureModalFocus {
+    const ORDER: [Self; 4] = [
+        Self::Input,
+        Self::ToggleVisibility,
+        Self::CancelButton,
+        Self::SubmitButton,
+    ];
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
+        Self::ORDER[next]
+    }
+}
 
 /// Active context menu item list (in-window menu on Linux/headless; native `Tx::popup_menu` on macOS).
 #[derive(Clone, Debug)]
@@ -107,6 +164,12 @@ pub struct AppState {
 
     // Scrollback search UI (Section 4)
     pub search: SearchUi,
+
+    // Modal focus navigation & 0.5s focus-steal input grace period
+    pub modal_last_id: ActiveModalId,
+    pub modal_grace_until: f64,
+    pub ssh_modal_focus: SshModalFocus,
+    pub secure_modal_focus: SecureModalFocus,
 
     // Alt-key disambiguation (Left Alt vs Right Alt / AltGr)
     pub left_alt_held: bool,
@@ -186,6 +249,10 @@ impl AppState {
             scrollbar_visible_until: 0.0,
             wheel_accum_px: 0.0,
             search: SearchUi::default(),
+            modal_last_id: ActiveModalId::None,
+            modal_grace_until: 0.0,
+            ssh_modal_focus: SshModalFocus::RememberGroup,
+            secure_modal_focus: SecureModalFocus::Input,
             left_alt_held: false,
             right_alt_held: false,
             context_menu: None,
@@ -205,6 +272,55 @@ impl AppState {
         if let Some(w) = &self.waker {
             w();
         }
+    }
+
+    /// Identity of the highest-priority modal overlay currently visible on the active tab.
+    pub fn active_modal_id(&self) -> ActiveModalId {
+        let Some(tab) = self.active_tab() else {
+            return ActiveModalId::None;
+        };
+        if let Some(req) = tab.ssh_sign_queue.front() {
+            ActiveModalId::SshSign { tab_id: tab.id, req_id: req.id }
+        } else if let Some(req) = &tab.pending_askpass {
+            ActiveModalId::Askpass { tab_id: tab.id, req_id: req.id }
+        } else if tab.has_secure_input_overlay() {
+            ActiveModalId::Termios { tab_id: tab.id }
+        } else {
+            ActiveModalId::None
+        }
+    }
+
+    /// True while a freshly opened modal is within its 0.5-second input grace period.
+    pub fn is_modal_in_grace(&self) -> bool {
+        self.active_modal_id() != ActiveModalId::None && self.clock_secs < self.modal_grace_until
+    }
+
+    /// Detect when a modal overlay opens, changes request, or closes on the active tab.
+    /// Arms a fresh 0.5s input grace period and resets widget focus whenever a new modal
+    /// steals focus from the terminal. Returns `true` if a transition occurred.
+    pub fn sync_modal_transition(&mut self) -> bool {
+        let current = self.active_modal_id();
+        if current == self.modal_last_id {
+            return false;
+        }
+        self.modal_last_id = current;
+        if current == ActiveModalId::None {
+            self.modal_grace_until = 0.0;
+        } else {
+            self.ssh_modal_focus = SshModalFocus::RememberGroup;
+            self.secure_modal_focus = SecureModalFocus::Input;
+            self.modal_grace_until = self.clock_secs + MODAL_GRACE_SECS;
+            // Wake the event loop right after the grace period ends even if the user is idle.
+            if let Some(w) = self.waker.clone() {
+                let _ = std::thread::Builder::new()
+                    .name("fooltty-modal-grace".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(510));
+                        w();
+                    });
+            }
+        }
+        true
     }
 
     /// Initialize runtime directory, askpass socket, SSH agent hub, and spawn first tab
@@ -291,6 +407,7 @@ impl AppState {
             if self.search.open {
                 self.refresh_search(false);
             }
+            self.sync_modal_transition();
         }
     }
 
@@ -491,8 +608,9 @@ impl AppState {
             changed = true;
         }
         let was_sb = self.is_scrollbar_visible();
+        let was_grace = self.is_modal_in_grace();
         self.clock_secs = now_secs;
-        if was_sb != self.is_scrollbar_visible() {
+        if was_sb != self.is_scrollbar_visible() || was_grace != self.is_modal_in_grace() {
             changed = true;
         }
 
@@ -608,6 +726,10 @@ impl AppState {
                 }
             }
 
+        if self.sync_modal_transition() {
+            changed = true;
+        }
+
         changed
     }
 
@@ -704,6 +826,7 @@ impl AppState {
             tab.write_pty(&payload);
             tab.termios_dismissed = true;
         }
+        self.sync_modal_transition();
     }
 
     /// Cancel or dismiss active tab's Secure Input overlay (`Esc` or Cancel button).
@@ -717,6 +840,7 @@ impl AppState {
         } else if tab.termios_password_active {
             tab.termios_dismissed = true;
         }
+        self.sync_modal_transition();
     }
 
     /// Resolve front SSH signature request on active tab (Accept or Deny with selected RememberDuration)
@@ -739,6 +863,7 @@ impl AppState {
             }
         }
         req.respond(allow);
+        self.sync_modal_transition();
     }
 }
 

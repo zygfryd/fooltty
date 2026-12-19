@@ -189,11 +189,22 @@ fn search_bar_left_alt_toggles_ignore_altgr_and_invalid_regex_indicator() {
     assert!(rt.find("search-bar").is_none());
 }
 
+fn advance_past_modal_grace(rt: &mut Runtime<AppState>) {
+    rt.update(|s, tx| {
+        s.sync_modal_transition();
+        s.clock_secs += crate::state::MODAL_GRACE_SECS + 0.05;
+        crate::input::sync_focus_for_active_tab(s, tx);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
 #[test]
-fn secure_input_overlay_shows_key_icon_masks_input_syncs_focus_and_dismisses_on_esc() {
+fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_editing() {
+    use crate::state::SecureModalFocus;
+
     let mut rt = make_headless_app();
     let tab1_id = rt.state.tabs[0].id;
-    // Open a second tab so we can verify tab-switch focus handoff too.
+    // Open a second tab so we can verify tab-switch focus handoff & grace arming too.
     rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CTRL | Mods::SHIFT });
     rt.frame(1.0 / 60.0);
 
@@ -207,16 +218,58 @@ fn secure_input_overlay_shows_key_icon_masks_input_syncs_focus_and_dismisses_on_
         });
         s.tabs[0].secure_edit = rune::TextEdit::new("hunter2");
     });
-    // Cycle to tab 1 (which has the pending Secure Input overlay) -> overlay appears & gets focus
+    // Cycle to tab 1 -> overlay appears & arms 0.5s input grace period
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab_id, tab1_id);
     assert!(rt.find("secure-input-card").is_some());
     assert!(rt.find("secure-asterisk-preview").is_some());
     assert!(rt.find(&format!("tab-key-{tab1_id}")).is_some());
+    assert!(rt.state.is_modal_in_grace());
+    assert!(rt.find("modal-grace-badge").is_some());
 
-    // Esc dismisses termios overlay cleanly and wipes buffer
+    // During the 0.5s grace period, Enter, Esc, Tab, and typing are ALL disabled!
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("secure-input-card").is_some(), "grace must block accidental submit/dismiss");
+    assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "hunter2");
+    assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::Input);
+
+    // Once 0.5s elapses, grace clears and input/navigation work cleanly.
+    advance_past_modal_grace(&mut rt);
+    assert!(!rt.state.is_modal_in_grace());
+    assert!(rt.find("modal-grace-badge").is_none());
+
+    // Standard OS Ctrl+C inside text input must NOT cancel the modal!
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods::CTRL });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("secure-input-card").is_some(), "Ctrl+C in text input must not cancel modal");
+
+    // Standard OS selection (Ctrl+A + Backspace) works natively inside the text input!
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CTRL });
+    rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Text("secret".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "secret");
+
+    // Tab cycles Input -> ToggleVisibility -> CancelButton -> SubmitButton -> Input
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::ToggleVisibility);
+    // Enter on ToggleVisibility activates that focused button (toggles Show/Hide, does NOT submit!)
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.active_tab().unwrap().secure_show_plain);
+    assert!(rt.find("secure-input-card").is_some());
+
+    // Tab -> CancelButton; Enter activates CancelButton (dismisses and wipes buffer!)
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.secure_modal_focus, SecureModalFocus::CancelButton);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("secure-input-card").is_none());
     assert!(rt.state.active_tab().unwrap().secure_edit.text.is_empty());
@@ -224,7 +277,9 @@ fn secure_input_overlay_shows_key_icon_masks_input_syncs_focus_and_dismisses_on_
 }
 
 #[test]
-fn ssh_sign_modal_shows_key_details_arrow_steps_remember_and_resolves_accept_and_deny() {
+fn ssh_sign_modal_enforces_grace_period_tab_arrows_and_focused_button_enter() {
+    use crate::state::SshModalFocus;
+
     let mut rt = make_headless_app();
     let tab1_id = rt.state.tabs[0].id;
 
@@ -249,11 +304,14 @@ fn ssh_sign_modal_shows_key_details_arrow_steps_remember_and_resolves_accept_and
 
     let (req1, rx1) = make_req(1, b"ed25519-key-blob-1");
     let (req2, rx2) = make_req(2, b"ed25519-key-blob-2");
+    let (req3, rx3) = make_req(3, b"ed25519-key-blob-3");
 
     rt.update(|s, _| {
         let tab = s.active_tab_mut().unwrap();
         tab.ssh_sign_queue.push(req1);
         tab.ssh_sign_queue.push(req2);
+        tab.ssh_sign_queue.push(req3);
+        s.sync_modal_transition();
     });
     rt.frame(1.0 / 60.0);
 
@@ -263,26 +321,84 @@ fn ssh_sign_modal_shows_key_details_arrow_steps_remember_and_resolves_accept_and
         assert!(rt.find(&format!("ssh-rem-{}", dur.label())).is_some());
     }
 
+    // 0.5s grace blocks immediate accidental Enter on fresh SSH signature modal!
+    assert!(rt.state.is_modal_in_grace());
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().ssh_sign_queue.len(), 3);
+
+    advance_past_modal_grace(&mut rt);
+
     // Step RememberDuration via Right arrow twice: once -> 1m -> 1h
+    assert_eq!(rt.state.ssh_modal_focus, SshModalFocus::RememberGroup);
     rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
     rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab().unwrap().ssh_remember, RememberDuration::OneHour);
 
-    // Enter -> Accepts req1, resets ssh_remember to Once, advances FIFO queue to req2
+    // Enter while focused on RememberGroup triggers default submit (Accept) & advances to req2
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(rx1.recv().unwrap());
     assert_eq!(rt.state.active_tab().unwrap().ssh_remember, RememberDuration::Once);
-    assert_eq!(rt.state.active_tab().unwrap().ssh_sign_queue.len(), 1);
-    assert!(rt.find("ssh-sign-card").is_some());
+    assert_eq!(rt.state.active_tab().unwrap().ssh_sign_queue.len(), 2);
 
-    // Escape -> Denies req2 and closes modal + removes key icon
-    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    // Advancing to req2 arms a FRESH 0.5s grace period so double-Enter never approves req2!
+    assert!(rt.state.is_modal_in_grace());
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().ssh_sign_queue.len(), 2);
+
+    advance_past_modal_grace(&mut rt);
+
+    // Tab -> DenyButton; Right -> AcceptButton; Left -> DenyButton; Enter activates Deny!
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ssh_modal_focus, SshModalFocus::DenyButton);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ssh_modal_focus, SshModalFocus::AcceptButton);
+    rt.key(KeyEvent { key: Key::Left, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ssh_modal_focus, SshModalFocus::DenyButton);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(!rx2.recv().unwrap());
+    assert_eq!(rt.state.active_tab().unwrap().ssh_sign_queue.len(), 1);
+
+    // Wait out grace on req3, then Esc denies cleanly and closes modal + removes key icon
+    advance_past_modal_grace(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!(!rx3.recv().unwrap());
     assert!(rt.find("ssh-sign-card").is_none());
     assert!(rt.find(&format!("tab-key-{tab1_id}")).is_none());
+}
+
+#[test]
+fn search_input_preserves_standard_os_selection_and_editing_shortcuts() {
+    let mut rt = make_headless_app();
+    rt.key(KeyEvent { key: Key::Command('f'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.search.open);
+
+    rt.key(KeyEvent { key: Key::Text("hello world".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.search.edit.text, "hello world");
+
+    // Shift+Left selects "world" (5 chars) and Backspace deletes only the selection
+    for _ in 0..5 {
+        rt.key(KeyEvent { key: Key::Left, mods: Mods::SHIFT });
+    }
+    rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.search.edit.text, "hello ");
+
+    // Ctrl+A selects all, typing replaces cleanly
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CTRL });
+    rt.key(KeyEvent { key: Key::Text("fooltty".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.search.edit.text, "fooltty");
 }
 
 #[cfg(target_os = "linux")]
