@@ -7,7 +7,9 @@
 //! - Overflow vertical scrolling
 //! - Mouse-resizable sidebar divider updating terminal PTY dimensions
 
-use rune::{Cursor, Drag, El, Phase, ScrollSpec, Shape, Tx, col, el, row, text};
+use std::time::Duration;
+
+use rune::{Cursor, Drag, El, Phase, ScrollPos, ScrollSpec, Shape, Tx, col, el, row, text};
 
 use crate::input::TERMINAL_FOCUS_KEY;
 use crate::state::{
@@ -16,7 +18,10 @@ use crate::state::{
 use crate::view::{chrome, ui_font, ui_font_bold};
 
 const TAB_ROW_H: f32 = 34.0;
+const TAB_ROW_GAP: f32 = 2.0;
+const TAB_LIST_PAD_Y: f32 = 4.0;
 const SIDEBAR_HEADER_H: f32 = 36.0;
+const DRAG_AUTOSCROLL_EDGE: f32 = 36.0;
 
 pub fn sidebar_view(state: &AppState) -> El {
     let c = chrome();
@@ -53,9 +58,17 @@ pub fn sidebar_view(state: &AppState) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .py(4.0)
+        .on_scroll_offset_state(|s: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
+            s.sidebar_scroll_y = pos.offset[1];
+            s.sidebar_scroll_max = pos.max[1];
+            s.sidebar_viewport_h = pos.viewport[1];
+            if s.hovered_tab_id.is_none() && s.dragging_tab_id.is_none() {
+                tx.live_only();
+            }
+        })
+        .py(TAB_LIST_PAD_Y)
         .px(4.0)
-        .gap(2.0);
+        .gap(TAB_ROW_GAP);
 
     let tab_count = state.tabs.len();
     for (idx, tab) in state.tabs.iter().enumerate() {
@@ -156,12 +169,12 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
         .on_hover_change(move |s: &mut AppState, hovering, _tx| {
             if hovering {
                 s.hovered_tab_id = Some(tab_id);
-                s.hovered_tab_y = SIDEBAR_HEADER_H + 6.0 + (idx as f32) * (TAB_ROW_H + 2.0);
             } else if s.hovered_tab_id == Some(tab_id) {
                 s.hovered_tab_id = None;
             }
         })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            let row_stride = TAB_ROW_H + TAB_ROW_GAP;
             match drag.phase {
                 Phase::Down => {
                     s.focus_tab(tab_id);
@@ -170,20 +183,60 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
                 Phase::Move => {
                     if drag.dy.abs() > 4.0 || s.dragging_tab_id == Some(tab_id) {
                         s.dragging_tab_id = Some(tab_id);
-                        let delta_rows = (drag.dy / (TAB_ROW_H + 2.0)).round() as isize;
-                        let target = (idx as isize + delta_rows).clamp(0, tab_count as isize) as usize;
+
+                        let wy = drag.window_point()[1];
+                        let list_top = SIDEBAR_HEADER_H;
+                        let list_h = if s.sidebar_viewport_h > 0.0 {
+                            s.sidebar_viewport_h
+                        } else {
+                            (s.window_size.1 - SIDEBAR_HEADER_H).max(TAB_ROW_H)
+                        };
+                        let list_bottom = list_top + list_h;
+
+                        // Smoothly auto-scroll overflowing tab list when dragging near top/bottom edge.
+                        if s.sidebar_scroll_max > 0.0 {
+                            if wy < list_top + DRAG_AUTOSCROLL_EDGE && s.sidebar_scroll_y > 0.0 {
+                                let frac = ((list_top + DRAG_AUTOSCROLL_EDGE - wy)
+                                    / DRAG_AUTOSCROLL_EDGE)
+                                    .clamp(0.15, 2.0);
+                                let next_y = (s.sidebar_scroll_y - 8.0 * frac).max(0.0);
+                                s.sidebar_scroll_y = next_y;
+                                tx.scroll_to_y("sidebar-scroll", next_y);
+                                tx.drag_repeat_after(Duration::from_millis(16));
+                            } else if wy > list_bottom - DRAG_AUTOSCROLL_EDGE
+                                && s.sidebar_scroll_y < s.sidebar_scroll_max
+                            {
+                                let frac = ((wy - (list_bottom - DRAG_AUTOSCROLL_EDGE))
+                                    / DRAG_AUTOSCROLL_EDGE)
+                                    .clamp(0.15, 2.0);
+                                let next_y =
+                                    (s.sidebar_scroll_y + 8.0 * frac).min(s.sidebar_scroll_max);
+                                s.sidebar_scroll_y = next_y;
+                                tx.scroll_to_y("sidebar-scroll", next_y);
+                                tx.drag_repeat_after(Duration::from_millis(16));
+                            }
+                        }
+
+                        // Map pointer window Y + current sidebar scroll offset to drop slot index.
+                        let content_y = wy - list_top - TAB_LIST_PAD_Y + s.sidebar_scroll_y;
+                        let slot = (content_y / row_stride).round() as isize;
+                        let target = slot.clamp(0, tab_count as isize) as usize;
                         s.drag_target_index = Some(target);
                     }
                 }
                 Phase::Up => {
                     if s.dragging_tab_id == Some(tab_id) {
-                        if let Some(target) = s.drag_target_index.take() {
+                        if !drag.cancelled()
+                            && let Some(target) = s.drag_target_index.take()
+                        {
                             let dest = if target > idx {
                                 target.saturating_sub(1)
                             } else {
                                 target
                             };
                             s.move_tab(tab_id, dest);
+                        } else {
+                            s.drag_target_index = None;
                         }
                         s.dragging_tab_id = None;
                     }
@@ -278,18 +331,29 @@ pub fn sidebar_resize_divider(state: &AppState) -> El {
         })
 }
 
-/// Floating hover tooltip showing the full, untruncated tab name (Section 2).
+/// Floating hover tooltip showing the full, untruncated tab name aligned with scroll offset (Section 2).
 pub fn tab_hover_tooltip(state: &AppState) -> Option<El> {
     if state.dragging_tab_id.is_some() {
         return None;
     }
     let tab_id = state.hovered_tab_id?;
-    let tab = state.tabs.iter().find(|t| t.id == tab_id)?;
-    let full_title = tab.display_title();
+    let idx = state.tabs.iter().position(|t| t.id == tab_id)?;
+    let full_title = state.tabs[idx].display_title();
     let c = chrome();
 
+    let row_top = SIDEBAR_HEADER_H
+        + TAB_LIST_PAD_Y
+        + (idx as f32) * (TAB_ROW_H + TAB_ROW_GAP)
+        - state.sidebar_scroll_y;
+    if row_top + TAB_ROW_H < SIDEBAR_HEADER_H || row_top > state.window_size.1 {
+        return None;
+    }
+
     let x = state.sidebar_width + SIDEBAR_DIVIDER_W + 6.0;
-    let y = state.hovered_tab_y.clamp(8.0, (state.window_size.1 - 36.0).max(8.0));
+    let y = (row_top + 2.0).clamp(
+        SIDEBAR_HEADER_H,
+        (state.window_size.1 - 36.0).max(SIDEBAR_HEADER_H),
+    );
 
     Some(
         el().key("tab-hover-tooltip")

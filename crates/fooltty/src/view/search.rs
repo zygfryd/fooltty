@@ -28,8 +28,9 @@ pub fn search_bar_overlay(state: &AppState) -> El {
         .color(c.text_primary)
         .placeholder("Search scrollback…", c.text_muted)
         .on_edit(|s: &mut AppState| &mut s.search.edit)
-        .on_input_change(|s: &mut AppState, _tx: &mut Tx| {
+        .on_input_change(|s: &mut AppState, tx: &mut Tx| {
             s.refresh_search(true);
+            s.schedule_scrollbar_wake(tx);
         });
 
     let status_el = if state.search.error.is_some() {
@@ -61,9 +62,10 @@ pub fn search_bar_overlay(state: &AppState) -> El {
         "search-toggle-case",
         "Aa",
         state.search.match_case,
-        |s: &mut AppState, _tx: &mut Tx| {
+        |s: &mut AppState, tx: &mut Tx| {
             s.search.match_case = !s.search.match_case;
             s.refresh_search(true);
+            s.schedule_scrollbar_wake(tx);
         },
     );
 
@@ -72,17 +74,20 @@ pub fn search_bar_overlay(state: &AppState) -> El {
         "search-toggle-regex",
         ".*",
         state.search.regex,
-        |s: &mut AppState, _tx: &mut Tx| {
+        |s: &mut AppState, tx: &mut Tx| {
             s.search.regex = !s.search.regex;
             s.refresh_search(true);
+            s.schedule_scrollbar_wake(tx);
         },
     );
 
-    let prev_btn = nav_btn("search-prev", "↑", |s: &mut AppState, _tx: &mut Tx| {
+    let prev_btn = nav_btn("search-prev", "↑", |s: &mut AppState, tx: &mut Tx| {
         s.jump_search_match(false);
+        s.schedule_scrollbar_wake(tx);
     });
-    let next_btn = nav_btn("search-next", "↓", |s: &mut AppState, _tx: &mut Tx| {
+    let next_btn = nav_btn("search-next", "↓", |s: &mut AppState, tx: &mut Tx| {
         s.jump_search_match(true);
+        s.schedule_scrollbar_wake(tx);
     });
     let close_btn = nav_btn("search-close", "×", |s: &mut AppState, tx: &mut Tx| {
         s.search.open = false;

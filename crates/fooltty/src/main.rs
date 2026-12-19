@@ -122,6 +122,7 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
     }
 
     let changed = state.poll_background(now_secs);
+    state.schedule_scrollbar_wake(tx);
 
     if state.should_close_window {
         tx.close_window();

@@ -189,8 +189,10 @@ fn attach_pane_interactions(
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             on_terminal_drag(s, drag, tx, start_grid_line, pane_rows, is_live_pane);
         })
-        .on_wheel(move |s: &mut AppState, ev: WheelEvent, _tx: &mut Tx| {
-            on_terminal_wheel(s, ev, is_live_pane)
+        .on_wheel(move |s: &mut AppState, ev: WheelEvent, tx: &mut Tx| {
+            let handled = on_terminal_wheel(s, ev, is_live_pane);
+            s.schedule_scrollbar_wake(tx);
+            handled
         })
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, tx: &mut Tx| {
             // Estimate local pane coordinates from window press coordinates.
@@ -234,7 +236,8 @@ fn split_horizontal_divider(state: &AppState, viewport_h: f32) -> El {
                 }
                 Phase::Move | Phase::Up => {
                     let base = if drag.data > 0.0 { drag.data } else { start_ratio };
-                    let next = (base + drag.dy / vh).clamp(0.20, 0.88);
+                    let next = (base + drag.dy / vh)
+                        .clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO);
                     s.split_ratio = next;
                 }
             }
@@ -246,7 +249,7 @@ fn split_horizontal_divider(state: &AppState, viewport_h: f32) -> El {
 /// (or top 75% scrollback pane when split is active). Zero columns stolen when hidden.
 fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
     let c = chrome();
-    let visible = state.is_scrollbar_visible();
+    let opacity = state.scrollbar_opacity();
     let (history, offset, screen_rows) = state.active_tab().map_or((0, 0, 24), |t| {
         (
             t.engine.history_size(),
@@ -276,44 +279,54 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(SCROLLBAR_HIT_W)
         .cursor(Cursor::Pointer)
-        .on_hover_change(|s: &mut AppState, hovering, _tx| {
+        .on_hover_change(|s: &mut AppState, hovering, tx: &mut Tx| {
             s.scrollbar_hovered = hovering;
-            if hovering {
-                s.poke_scrollbar();
-            }
+            s.poke_scrollbar();
+            s.schedule_scrollbar_wake(tx);
         })
-        .on_drag(move |s: &mut AppState, drag: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             match drag.phase {
                 Phase::Down => {
                     s.scrollbar_dragging = true;
                     s.poke_scrollbar();
-                    jump_scrollbar_to_y(s, drag.y, track_inner, thumb_h);
+                    if drag.y >= thumb_y && drag.y <= thumb_y + thumb_h {
+                        // Pressing inside the thumb preserves the exact grab offset without jumping.
+                        drag.data = drag.y - thumb_y;
+                    } else {
+                        // Clicking the track jumps the thumb center directly to the pointer.
+                        drag.data = thumb_h * 0.5;
+                        jump_scrollbar_to_y(s, drag.y, drag.data, track_inner, thumb_h);
+                    }
+                    s.schedule_scrollbar_wake(tx);
                 }
                 Phase::Move => {
                     s.poke_scrollbar();
-                    jump_scrollbar_to_y(s, drag.y, track_inner, thumb_h);
+                    jump_scrollbar_to_y(s, drag.y, drag.data, track_inner, thumb_h);
                 }
                 Phase::Up => {
                     s.scrollbar_dragging = false;
                     s.poke_scrollbar();
+                    s.schedule_scrollbar_wake(tx);
                 }
             }
         });
 
-    if visible && history > 0 {
+    if opacity > 0.0 && history > 0 {
         let track = el()
             .key("overlay-scrollbar-track")
             .pin(None, Some(2.0), Some(3.0), Some(2.0))
             .w(SCROLLBAR_W)
             .radius(SCROLLBAR_W * 0.5)
-            .fill(c.scrollbar_track);
+            .fill(c.scrollbar_track)
+            .opacity(opacity);
 
         let thumb = el()
             .key("overlay-scrollbar-thumb")
             .pin(None, Some(thumb_y), Some(4.0), None)
             .size(SCROLLBAR_W - 2.0, thumb_h)
             .radius((SCROLLBAR_W - 2.0) * 0.5)
-            .fill(c.scrollbar_thumb);
+            .fill(c.scrollbar_thumb)
+            .opacity(opacity);
 
         hit_zone = hit_zone.child(track).child(thumb);
     }
@@ -321,9 +334,15 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
     hit_zone
 }
 
-fn jump_scrollbar_to_y(state: &mut AppState, local_y: f32, track_inner: f32, thumb_h: f32) {
+fn jump_scrollbar_to_y(
+    state: &mut AppState,
+    local_y: f32,
+    grab_offset: f32,
+    track_inner: f32,
+    thumb_h: f32,
+) {
     let travel = (track_inner - thumb_h).max(1.0);
-    let clamped = (local_y - 4.0 - thumb_h * 0.5).clamp(0.0, travel);
+    let clamped = (local_y - 4.0 - grab_offset).clamp(0.0, travel);
     let frac_from_top = clamped / travel;
     if let Some(tab) = state.active_tab_mut() {
         let history = tab.engine.history_size();

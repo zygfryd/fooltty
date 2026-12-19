@@ -223,7 +223,10 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab_id, tab1_id);
     assert!(rt.find("secure-input-card").is_some());
-    assert!(rt.find("secure-asterisk-preview").is_some());
+    assert!(
+        rt.find("secure-asterisk-preview").is_none(),
+        "redundant asterisk preview row must be removed in favor of native .secure() masking"
+    );
     assert!(rt.find(&format!("tab-key-{tab1_id}")).is_some());
     assert!(rt.state.is_modal_in_grace());
     assert!(rt.find("modal-grace-badge").is_some());
@@ -417,6 +420,243 @@ fn ctrl_shift_r_sets_pending_live_restart_for_poll_without_premature_exit() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.pending_live_restart);
     assert!(!rt.state.should_close_window);
+}
+
+#[test]
+fn tab_shortcuts_use_ctrl_shift_and_ignore_cmd_t_and_cmd_w() {
+    let mut rt = make_headless_app();
+    assert_eq!(rt.state.tabs.len(), 1);
+
+    // Cmd+T must NOT create a new tab (even if Meta/Cmd is pressed)
+    rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CMD });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tabs.len(), 1, "Cmd+T must not open a tab");
+
+    // Ctrl+Shift+T creates a new tab
+    rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tabs.len(), 2);
+
+    // Cmd+W must NOT close the tab
+    rt.key(KeyEvent { key: Key::Command('w'), mods: Mods::CMD });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tabs.len(), 2, "Cmd+W must not close a tab");
+
+    // Ctrl+Shift+W closes the active tab
+    rt.key(KeyEvent { key: Key::Command('w'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tabs.len(), 1);
+}
+
+#[test]
+fn sidebar_tooltip_tracks_scroll_offset_and_drag_autoscrolls() {
+    let mut rt = make_headless_app();
+    // Spawn enough tabs to overflow a 640px tall window (~24 tabs * 36px > 604px viewport)
+    for i in 1..25 {
+        rt.update(|s, _| {
+            let id = s.spawn_tab_below_active(None).unwrap();
+            let tab = s.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.engine.feed(format!("\x1b]0;long-tab-name-{i:02}\x07").as_bytes());
+        });
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar_scroll_max > 100.0, "expected overflowing sidebar");
+
+    // Scroll sidebar down 200px, then hover tab index 12 via real pointer_move -> tooltip Y tracks scroll!
+    let target_tab_id = rt.state.tabs[12].id;
+    rt.update(|_s, tx| {
+        tx.scroll_to_y("sidebar-scroll", 200.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar_scroll_y > 150.0);
+
+    let row_pos = rt.find(&format!("tab-row-{target_tab_id}")).expect("hovered tab row");
+    rt.pointer_move(row_pos.0, row_pos.1);
+    rt.frame(1.0 / 60.0);
+    let tip_pos = rt.find("tab-hover-tooltip").unwrap_or_else(|| {
+        panic!(
+            "hover tooltip missing: hovered={:?} scroll_y={} row_pos={:?} window={:?}",
+            rt.state.hovered_tab_id, rt.state.sidebar_scroll_y, row_pos, rt.state.window_size
+        )
+    });
+    assert!(
+        (tip_pos.1 - row_pos.1).abs() < 24.0,
+        "tooltip y={} should align with scrolled tab row y={} (scroll_y={})",
+        tip_pos.1,
+        row_pos.1,
+        rt.state.sidebar_scroll_y
+    );
+
+    // Drag a visible tab toward the bottom edge of the overflowing sidebar -> auto-scrolls down!
+    rt.update(|s, tx| {
+        s.hovered_tab_id = None;
+        tx.scroll_to_y("sidebar-scroll", 0.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let first_id = rt.state.tabs[0].id;
+    let start_row = rt.find(&format!("tab-row-{first_id}")).expect("first tab row");
+    let start_scroll = rt.state.sidebar_scroll_y;
+    rt.pointer_down(start_row.0, start_row.1);
+    rt.frame(1.0 / 60.0);
+    // Drag down into the bottom auto-scroll edge zone (window height 640, edge 36 -> y = 625)
+    rt.pointer_move(start_row.0, 625.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.sidebar_scroll_y > start_scroll,
+        "dragging near bottom edge must auto-scroll sidebar: before={start_scroll}, after={}",
+        rt.state.sidebar_scroll_y
+    );
+    rt.pointer_up(start_row.0, 625.0);
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn overlay_scrollbar_fades_out_smoothly_and_preserves_thumb_grab_offset() {
+    use crate::state::{SCROLLBAR_FADE_SECS, SCROLLBAR_IDLE_SECS};
+
+    let mut rt = make_headless_app();
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        for i in 0..200 {
+            tab.engine.feed(format!("scroll-line-{i:03}\r\n").as_bytes());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+
+    // PageUp activates split scrollback and arms full-opacity overlay scrollbar
+    rt.key(KeyEvent { key: Key::PageUp, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!((rt.state.scrollbar_opacity() - 1.0).abs() < 1e-4);
+    assert!(rt.find("overlay-scrollbar-thumb").is_some());
+
+    // Pressing inside the thumb (offset from thumb center) must NOT jump display_offset!
+    let thumb_center = rt.find("overlay-scrollbar-thumb").expect("scrollbar thumb");
+    let offset_before = rt.state.active_tab().unwrap().engine.display_offset();
+    // Grab near the upper part of the thumb (8px above center)
+    rt.pointer_down(thumb_center.0, thumb_center.1 - 8.0);
+    rt.frame(1.0 / 60.0);
+    let offset_on_down = rt.state.active_tab().unwrap().engine.display_offset();
+    assert_eq!(
+        offset_on_down, offset_before,
+        "pressing inside scrollbar thumb must preserve grab offset without jumping"
+    );
+    // Dragging up by 30px moves further into scrollback history
+    rt.pointer_move(thumb_center.0, thumb_center.1 - 38.0);
+    rt.frame(1.0 / 60.0);
+    let offset_after_drag = rt.state.active_tab().unwrap().engine.display_offset();
+    assert!(
+        offset_after_drag > offset_before,
+        "dragging thumb up must increase scrollback offset: {offset_before} -> {offset_after_drag}"
+    );
+    rt.pointer_up(thumb_center.0, thumb_center.1 - 38.0);
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+
+    // Clicking on the track well above the thumb jumps directly to higher history
+    rt.pointer_down(thumb_center.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    let offset_after_track = rt.state.active_tab().unwrap().engine.display_offset();
+    assert!(
+        offset_after_track > offset_after_drag,
+        "track click near top must jump near top of history"
+    );
+    rt.pointer_up(thumb_center.0, 20.0);
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+
+    // Smooth fade-out after SCROLLBAR_IDLE_SECS: midpoint has 0 < opacity < 1, end hides completely
+    let mid_fade_t = rt.state.scrollbar_visible_until + SCROLLBAR_FADE_SECS * 0.5;
+    rt.update(|s, _| {
+        s.poll_background(mid_fade_t);
+    });
+    rt.frame(1.0 / 60.0);
+    let mid_op = rt.state.scrollbar_opacity();
+    assert!(
+        mid_op > 0.05 && mid_op < 0.95,
+        "expected intermediate fade opacity, got {mid_op}"
+    );
+    assert!(rt.find("overlay-scrollbar-thumb").is_some());
+
+    let done_t = rt.state.scrollbar_visible_until + SCROLLBAR_FADE_SECS + 0.05;
+    rt.update(|s, _| {
+        assert!(s.poll_background(done_t));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.scrollbar_opacity(), 0.0);
+    assert!(rt.find("overlay-scrollbar-thumb").is_none());
+    let _ = SCROLLBAR_IDLE_SECS;
+}
+
+#[test]
+fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
+    use term_core::askpass::PendingAskpass;
+
+    let mut rt = make_headless_app();
+    let tab1_id = rt.state.tabs[0].id;
+    let caller = CallerAttribution {
+        pid: 9001,
+        exe_path: "/usr/bin/ssh".into(),
+        cmdline: "ssh git@example.com".into(),
+        is_setuid_fallback: false,
+    };
+    let (r1, rx1, _d1) = PendingAskpass::new_for_test(
+        10,
+        tab1_id,
+        "Enter passphrase for key '/home/u/.ssh/id_ed25519':".into(),
+        caller.clone(),
+    );
+    let (r2, rx2, _d2) = PendingAskpass::new_for_test(
+        11,
+        tab1_id,
+        "Are you sure you want to continue connecting (yes/no)?".into(),
+        caller,
+    );
+
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.askpass_queue.push(r1);
+        tab.askpass_queue.push(r2);
+        tab.reset_secure_input_for_current_prompt();
+        s.sync_modal_transition();
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Wait out initial 0.5s grace -> queue badge "1 of 2 queued" appears, secret prompt is masked
+    advance_past_modal_grace(&mut rt);
+    assert!(rt.find("askpass-queue-badge").is_some());
+    assert!(!rt.state.active_tab().unwrap().secure_show_plain);
+    assert!(
+        rt.find("secure-interrupt").is_none(),
+        "Interrupt (^C) button must remain omitted on askpass prompts"
+    );
+
+    // Type secret for request 1 and submit via Enter
+    rt.key(KeyEvent { key: Key::Text("pass1".into()), mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rx1.recv().unwrap().as_deref(), Some("pass1"));
+    assert_eq!(rt.state.active_tab().unwrap().askpass_queue.len(), 1);
+
+    // Advancing to request 2 switches to non-secret plaintext mode AND arms a FRESH 0.5s grace period!
+    assert!(rt.state.active_tab().unwrap().secure_show_plain);
+    assert!(rt.state.is_modal_in_grace());
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_tab().unwrap().askpass_queue.len(),
+        1,
+        "fresh grace period must block accidental double-Enter on queued askpass"
+    );
+
+    advance_past_modal_grace(&mut rt);
+    rt.key(KeyEvent { key: Key::Text("yes".into()), mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rx2.recv().unwrap().as_deref(), Some("yes"));
+    assert!(rt.find("secure-input-card").is_none());
 }
 
 fn write_bgra_as_png(path: &str, bgra: &[u8], width: u32, height: u32) {

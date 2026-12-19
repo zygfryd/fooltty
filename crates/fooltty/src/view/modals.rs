@@ -25,27 +25,31 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     let focus = state.secure_modal_focus;
     let controls_opacity = if in_grace { 0.45 } else { 1.0 };
 
-    let (title, caller_hdr, cmdline, prompt_text, is_askpass) = if let Some(req) = &tab.pending_askpass {
-        (
-            if req.non_secret { "Confirm / Input" } else { "Secure Input (Askpass)" },
-            req.caller.display_header(),
-            req.caller.cmdline.clone(),
-            req.prompt.clone(),
-            true,
-        )
-    } else {
-        let (hdr, cmd) = match &tab.termios_caller {
-            Some(caller) => (caller.display_header(), caller.cmdline.clone()),
-            None => ("local password prompt".to_string(), String::new()),
+    let askpass_queue_len = tab.askpass_queue.len();
+    let (title, caller_hdr, cmdline, prompt_text, is_askpass, is_non_secret) =
+        if let Some(req) = tab.askpass_queue.front() {
+            (
+                if req.non_secret { "Confirm / Input" } else { "Secure Input (Askpass)" },
+                req.caller.display_header(),
+                req.caller.cmdline.clone(),
+                req.prompt.clone(),
+                true,
+                req.non_secret,
+            )
+        } else {
+            let (hdr, cmd) = match &tab.termios_caller {
+                Some(caller) => (caller.display_header(), caller.cmdline.clone()),
+                None => ("local password prompt".to_string(), String::new()),
+            };
+            (
+                "Secure Input",
+                hdr,
+                cmd,
+                "Terminal echo disabled — enter password:".to_string(),
+                false,
+                false,
+            )
         };
-        (
-            "Secure Input",
-            hdr,
-            cmd,
-            "Terminal echo disabled — enter password:".to_string(),
-            false,
-        )
-    };
 
     let tab_id = tab.id;
     let input_focused = !in_grace && focus == SecureModalFocus::Input;
@@ -84,9 +88,12 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         input_el = input_el.focusable(false);
     }
 
-    // When masked, `.secure()` activates Rune's secure field masking AND macOS
-    // `EnableSecureEventInput` ONLY while this field is focused, releasing on dismiss/blur!
-    if !tab.secure_show_plain {
+    // For secret prompts, keep `.secure()` active (single native masked indicator, zero layout/raster
+    // caching of plaintext, and macOS `EnableSecureEventInput` while focused) and control visibility
+    // via `.revealed(tab.secure_show_plain)` instead of rendering a redundant second mask row.
+    if !is_non_secret {
+        input_el = input_el.secure().revealed(tab.secure_show_plain);
+    } else if !tab.secure_show_plain {
         input_el = input_el.secure();
     }
 
@@ -166,19 +173,16 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         })
         .child(text("Submit (Enter)").font(ui_font_bold(12.0)).color(c.text_primary));
 
-    // Asterisk indicator showing exact masked character count without ever echoing plaintext
-    let char_count = tab.secure_edit.text.chars().count();
-    let mask_preview = if !tab.secure_show_plain && char_count > 0 {
-        "*".repeat(char_count.min(40))
-    } else {
-        String::new()
-    };
-
     let header_status = if in_grace {
         text("Input guard…")
             .key("modal-grace-badge")
             .font(ui_font(11.0))
             .color(c.text_muted)
+    } else if askpass_queue_len > 1 {
+        text(format!("1 of {askpass_queue_len} queued"))
+            .key("askpass-queue-badge")
+            .font(ui_font(11.5))
+            .color(c.bell_amber)
     } else {
         text("").font(ui_font(11.0)).color(c.text_muted)
     };
@@ -211,15 +215,6 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
         )
         .child(text(prompt_text).font(ui_font(12.5)).color(c.text_primary).wrap())
         .child(row().w_full().gap(6.0).items_center().child(input_el).child(toggle_vis_btn));
-
-    if !mask_preview.is_empty() {
-        card = card.child(
-            text(mask_preview)
-                .key("secure-asterisk-preview")
-                .font(ui_font(12.0))
-                .color(c.text_muted),
-        );
-    }
 
     let action_row = if !is_askpass {
         let interrupt_focused = !in_grace && focus == SecureModalFocus::InterruptButton;

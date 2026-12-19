@@ -8,10 +8,10 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-use rune::{TextEdit, Waker};
+use rune::{TextEdit, Tx, WakeKey, Waker};
 use term_core::askpass::{
-    AskpassServer, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN, ensure_askpass_helper_script,
-    generate_tab_token, window_runtime_dir,
+    AskpassServer, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN, TabAskpassQueue,
+    ensure_askpass_helper_script, generate_tab_token, window_runtime_dir,
 };
 use term_core::live_restart::LiveRestartState;
 use term_core::pty::{PtySession, PtySpawnConfig};
@@ -33,7 +33,11 @@ pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 pub const SIDEBAR_DIVIDER_W: f32 = 4.0;
 pub const SPLIT_DIVIDER_H: f32 = 6.0;
 pub const DEFAULT_SPLIT_RATIO: f32 = 0.75;
+pub const MIN_SPLIT_RATIO: f32 = 0.20;
+pub const MAX_SPLIT_RATIO: f32 = 0.88;
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
+pub const SCROLLBAR_FADE_SECS: f64 = 0.25;
+pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
@@ -163,8 +167,10 @@ pub struct AppState {
 
     // Sidebar state (Section 2)
     pub sidebar_width: f32,
+    pub sidebar_scroll_y: f32,
+    pub sidebar_scroll_max: f32,
+    pub sidebar_viewport_h: f32,
     pub hovered_tab_id: Option<u64>,
-    pub hovered_tab_y: f32,
     pub dragging_tab_id: Option<u64>,
     pub drag_target_index: Option<usize>,
 
@@ -228,7 +234,7 @@ impl AppState {
             termios_password_active: false,
             termios_dismissed: false,
             termios_caller: None,
-            pending_askpass: None,
+            askpass_queue: TabAskpassQueue::default(),
             secure_edit: TextEdit::new(""),
             secure_show_plain: false,
             ssh_sign_queue: TabSignQueue::default(),
@@ -252,8 +258,10 @@ impl AppState {
             window_focused: true,
             clock_secs: 0.0,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_scroll_y: 0.0,
+            sidebar_scroll_max: 0.0,
+            sidebar_viewport_h: 0.0,
             hovered_tab_id: None,
-            hovered_tab_y: 0.0,
             dragging_tab_id: None,
             drag_target_index: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
@@ -294,7 +302,7 @@ impl AppState {
         };
         if let Some(req) = tab.ssh_sign_queue.front() {
             ActiveModalId::SshSign { tab_id: tab.id, req_id: req.id }
-        } else if let Some(req) = &tab.pending_askpass {
+        } else if let Some(req) = tab.askpass_queue.front() {
             ActiveModalId::Askpass { tab_id: tab.id, req_id: req.id }
         } else if tab.has_secure_input_overlay() {
             ActiveModalId::Termios { tab_id: tab.id }
@@ -517,7 +525,7 @@ impl AppState {
             termios_password_active: false,
             termios_dismissed: false,
             termios_caller: None,
-            pending_askpass: None,
+            askpass_queue: TabAskpassQueue::default(),
             secure_edit: TextEdit::new(""),
             secure_show_plain: false,
             ssh_sign_queue: TabSignQueue::default(),
@@ -594,16 +602,55 @@ impl AppState {
         self.scrollbar_visible_until = self.clock_secs + SCROLLBAR_IDLE_SECS;
     }
 
-    pub fn is_scrollbar_visible(&self) -> bool {
+    /// Current overlay scrollbar opacity in `0.0..=1.0` with smooth fade-out after idle timeout.
+    pub fn scrollbar_opacity(&self) -> f32 {
         let Some(tab) = self.active_tab() else {
-            return false;
+            return 0.0;
         };
         if tab.engine.is_alt_screen() || tab.engine.history_size() == 0 {
-            return false;
+            return 0.0;
         }
-        self.scrollbar_hovered
+        if self.scrollbar_hovered || self.scrollbar_dragging {
+            return 1.0;
+        }
+        if self.scrollbar_visible_until <= 0.0 {
+            return 0.0;
+        }
+        if self.clock_secs < self.scrollbar_visible_until {
+            return 1.0;
+        }
+        let fade_end = self.scrollbar_visible_until + SCROLLBAR_FADE_SECS;
+        if self.clock_secs < fade_end {
+            let t = ((fade_end - self.clock_secs) / SCROLLBAR_FADE_SECS).clamp(0.0, 1.0) as f32;
+            // Smoothstep ease-out curve for crisp, smooth alpha fade-out
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            0.0
+        }
+    }
+
+    /// Schedule (or cancel) a Rune keyed timer wake so the overlay scrollbar begins fading
+    /// right at `scrollbar_visible_until` and animates smoothly to 0 even when totally idle.
+    pub fn schedule_scrollbar_wake(&self, tx: &mut Tx) {
+        let has_history = self
+            .active_tab()
+            .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.history_size() > 0);
+        if !has_history
+            || self.scrollbar_hovered
             || self.scrollbar_dragging
-            || self.clock_secs < self.scrollbar_visible_until
+            || self.scrollbar_visible_until <= 0.0
+        {
+            tx.cancel_wake(SCROLLBAR_WAKE_KEY);
+            return;
+        }
+        let fade_end = self.scrollbar_visible_until + SCROLLBAR_FADE_SECS;
+        if self.clock_secs < self.scrollbar_visible_until {
+            tx.wake_at_key(SCROLLBAR_WAKE_KEY, self.scrollbar_visible_until);
+        } else if self.clock_secs < fade_end {
+            tx.wake_after_key(SCROLLBAR_WAKE_KEY, std::time::Duration::from_millis(16));
+        } else {
+            tx.cancel_wake(SCROLLBAR_WAKE_KEY);
+        }
     }
 
     /// Drain incoming PTY bytes, termios transitions, askpass requests, SSH agent sign requests,
@@ -620,10 +667,12 @@ impl AppState {
             self.sync_pty_dimensions();
             changed = true;
         }
-        let was_sb = self.is_scrollbar_visible();
+        let was_sb_op = self.scrollbar_opacity();
         let was_grace = self.is_modal_in_grace();
         self.clock_secs = now_secs;
-        if was_sb != self.is_scrollbar_visible() || was_grace != self.is_modal_in_grace() {
+        if (was_sb_op - self.scrollbar_opacity()).abs() > 1e-4
+            || was_grace != self.is_modal_in_grace()
+        {
             changed = true;
         }
 
@@ -694,16 +743,15 @@ impl AppState {
             self.close_tab(id);
         }
 
-        // 2. Drain verified askpass requests
+        // 2. Drain verified askpass requests into per-tab FIFO queues
         if let Some(askpass) = &self.askpass_server {
             while let Some(req) = askpass.try_recv() {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == req.tab_id) {
-                    if let Some(prev) = tab.pending_askpass.take() {
-                        prev.cancel();
+                    let was_empty = tab.askpass_queue.is_empty();
+                    tab.askpass_queue.push(req);
+                    if was_empty {
+                        tab.reset_secure_input_for_current_prompt();
                     }
-                    tab.secure_show_plain = req.non_secret;
-                    tab.wipe_secure_edit();
-                    tab.pending_askpass = Some(req);
                     changed = true;
                 } else {
                     req.cancel();
@@ -823,7 +871,7 @@ impl AppState {
         self.poke_scrollbar();
     }
 
-    /// Submit active tab's Secure Input overlay (either askpass socket or local PTY termios).
+    /// Submit active tab's Secure Input overlay (either front queued askpass or local PTY termios).
     pub fn submit_secure_input(&mut self) {
         let Some(tab) = self.active_tab_mut() else {
             return;
@@ -831,8 +879,9 @@ impl AppState {
         let secret = Zeroizing::new(tab.secure_edit.text.clone());
         tab.wipe_secure_edit();
 
-        if let Some(req) = tab.pending_askpass.take() {
+        if let Some(req) = tab.askpass_queue.pop_front() {
             req.submit(secret);
+            tab.reset_secure_input_for_current_prompt();
         } else if tab.termios_password_active {
             let mut payload = Zeroizing::new(secret.as_bytes().to_vec());
             payload.push(b'\r');
@@ -848,8 +897,9 @@ impl AppState {
             return;
         };
         tab.wipe_secure_edit();
-        if let Some(req) = tab.pending_askpass.take() {
+        if let Some(req) = tab.askpass_queue.pop_front() {
             req.cancel();
+            tab.reset_secure_input_for_current_prompt();
         } else if tab.termios_password_active {
             tab.termios_dismissed = true;
         }
@@ -863,7 +913,7 @@ impl AppState {
             return;
         };
         tab.wipe_secure_edit();
-        if tab.pending_askpass.is_none() && tab.termios_password_active {
+        if tab.askpass_queue.is_empty() && tab.termios_password_active {
             tab.write_pty(&[0x03]);
             tab.termios_dismissed = true;
         }

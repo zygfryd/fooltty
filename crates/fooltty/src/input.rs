@@ -98,8 +98,8 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // New tab: Ctrl+Shift+T (all platforms) or Cmd+T (macOS)
-        if is_shortcut_char(ev, tx, 't', is_mac, true) {
+        // New tab: Ctrl+Shift+T (all platforms, including macOS)
+        if is_ctrl_shift_char(ev, tx, 't') {
             if let Ok(new_id) = state.spawn_tab_below_active(None) {
                 tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
                 tx.focus(TERMINAL_FOCUS_KEY, false);
@@ -107,8 +107,8 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // Close active tab immediately: Ctrl+Shift+W (all platforms) or Cmd+W (macOS)
-        if is_shortcut_char(ev, tx, 'w', is_mac, true) {
+        // Close active tab immediately: Ctrl+Shift+W (all platforms, including macOS)
+        if is_ctrl_shift_char(ev, tx, 'w') {
             let id = state.active_tab_id;
             state.close_tab(id);
             if state.should_close_window {
@@ -167,6 +167,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         if ev.key == Key::Function(3) && !ev.mods.ctrl && !ev.mods.alt {
             state.refresh_search(false);
             state.jump_search_match(!ev.mods.shift);
+            state.schedule_scrollbar_wake(tx);
             return true;
         }
         if is_left_alt_only
@@ -175,17 +176,20 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             if c == 'x' {
                 state.search.regex = !state.search.regex;
                 state.refresh_search(true);
+                state.schedule_scrollbar_wake(tx);
                 return true;
             }
             if c == 'c' {
                 state.search.match_case = !state.search.match_case;
                 state.refresh_search(true);
+                state.schedule_scrollbar_wake(tx);
                 return true;
             }
         }
         if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key_ascii_char(ev, tx) == Some('g') {
             state.refresh_search(false);
             state.jump_search_match(!ev.mods.shift);
+            state.schedule_scrollbar_wake(tx);
             return true;
         }
         if tx.focused() == Some(SEARCH_INPUT_KEY) {
@@ -194,16 +198,19 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                 Key::Enter if plain => {
                     state.refresh_search(false);
                     state.jump_search_match(!ev.mods.shift);
+                    state.schedule_scrollbar_wake(tx);
                     return true;
                 }
                 Key::Down if plain && !ev.mods.shift => {
                     state.refresh_search(false);
                     state.jump_search_match(true);
+                    state.schedule_scrollbar_wake(tx);
                     return true;
                 }
                 Key::Up if plain && !ev.mods.shift => {
                     state.refresh_search(false);
                     state.jump_search_match(false);
+                    state.schedule_scrollbar_wake(tx);
                     return true;
                 }
                 // Let Rune's text_input handle all typing, selection, and OS clipboard shortcuts!
@@ -280,6 +287,7 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
                 tab.engine.scroll_to_bottom();
                 state.poke_scrollbar();
+                state.schedule_scrollbar_wake(tx);
                 return true;
             }
 
@@ -297,6 +305,7 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
                 tab.engine.scroll_delta(delta);
             }
             state.poke_scrollbar();
+            state.schedule_scrollbar_wake(tx);
             return true;
         }
     }
@@ -471,7 +480,7 @@ fn handle_secure_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
     let has_interrupt = state
         .active_tab()
-        .is_some_and(|t| t.pending_askpass.is_none() && t.termios_password_active);
+        .is_some_and(|t| t.askpass_queue.is_empty() && t.termios_password_active);
 
     match &ev.key {
         Key::Escape => {
@@ -823,6 +832,14 @@ fn key_ascii_char(ev: &KeyEvent, tx: &Tx) -> Option<char> {
         Key::Text(t) => t.chars().next().map(|c| c.to_ascii_lowercase()),
         _ => None,
     }
+}
+
+fn is_ctrl_shift_char(ev: &KeyEvent, tx: &Tx, target: char) -> bool {
+    key_ascii_char(ev, tx) == Some(target)
+        && ev.mods.ctrl
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.logo
 }
 
 fn is_shortcut_char(ev: &KeyEvent, tx: &Tx, target: char, is_mac: bool, linux_needs_shift: bool) -> bool {

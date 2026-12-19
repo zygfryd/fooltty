@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rune::TextEdit;
-use term_core::askpass::{AskpassTabBinding, PendingAskpass};
+use term_core::askpass::{AskpassTabBinding, TabAskpassQueue};
 use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
 use term_core::pty::{PtySession, is_fd_termios_password_prompt};
 use term_core::ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
@@ -38,7 +38,7 @@ pub struct TabState {
     pub termios_password_active: bool,
     pub termios_dismissed: bool,
     pub termios_caller: Option<CallerAttribution>,
-    pub pending_askpass: Option<PendingAskpass>,
+    pub askpass_queue: TabAskpassQueue,
     pub secure_edit: TextEdit,
     pub secure_show_plain: bool,
     pub ssh_sign_queue: TabSignQueue,
@@ -68,7 +68,7 @@ impl TabState {
 
     /// Whether the centered Secure Input overlay should be displayed for this tab.
     pub fn has_secure_input_overlay(&self) -> bool {
-        self.pending_askpass.is_some()
+        !self.askpass_queue.is_empty()
             || (self.termios_password_active
                 && !self.termios_dismissed
                 && !self.engine.is_alt_screen())
@@ -108,8 +108,10 @@ impl TabState {
             self.termios_dismissed = false;
             let fg = pty.foreground_pgrp().unwrap_or(pty.child_pid());
             self.termios_caller = Some(inspect_termios_foreground_caller(fg, pty.child_pid()));
-            self.secure_show_plain = false;
-            self.wipe_secure_edit();
+            if self.askpass_queue.is_empty() {
+                self.secure_show_plain = false;
+                self.wipe_secure_edit();
+            }
             true
         } else if !active && self.termios_password_active {
             self.clear_termios_overlay();
@@ -123,22 +125,24 @@ impl TabState {
         self.termios_password_active = false;
         self.termios_dismissed = false;
         self.termios_caller = None;
-        if self.pending_askpass.is_none() {
+        if self.askpass_queue.is_empty() {
             self.wipe_secure_edit();
         }
     }
 
-    /// Prune a disconnected askpass client (e.g. caller killed or timed out) so stale
-    /// Secure Input overlays dismiss automatically.
+    /// Prune any disconnected askpass clients (`POLLHUP`/EOF) from the FIFO queue.
     pub fn prune_disconnected_askpass(&mut self) -> bool {
-        if self.pending_askpass.as_ref().is_some_and(PendingAskpass::is_client_disconnected) {
-            self.pending_askpass = None;
-            if !self.termios_password_active {
-                self.wipe_secure_edit();
-            }
-            return true;
+        let (pruned, front_changed) = self.askpass_queue.prune_disconnected();
+        if front_changed {
+            self.reset_secure_input_for_current_prompt();
         }
-        false
+        pruned
+    }
+
+    /// Reset visibility mode and wipe the secure input buffer for whichever prompt is now active.
+    pub fn reset_secure_input_for_current_prompt(&mut self) {
+        self.secure_show_plain = self.askpass_queue.front().is_some_and(|r| r.non_secret);
+        self.wipe_secure_edit();
     }
 
     /// Zeroize the in-memory secure input field text cleanly.
@@ -174,9 +178,7 @@ impl TabState {
 
     /// Cancel any in-flight askpass / SSH signature modals cleanly (Section 9).
     pub fn cancel_inflight_modals(&mut self) {
-        if let Some(req) = self.pending_askpass.take() {
-            req.cancel();
-        }
+        self.askpass_queue.cancel_all();
         self.wipe_secure_edit();
         self.ssh_sign_queue.cancel_all();
     }

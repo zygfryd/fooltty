@@ -4,14 +4,16 @@
 use std::sync::Arc;
 
 use rune::TextEdit;
-use term_core::askpass::{AskpassServer, ensure_askpass_helper_script};
+use term_core::askpass::{AskpassServer, TabAskpassQueue, ensure_askpass_helper_script};
 use term_core::live_restart::LiveRestartState;
 use term_core::pty::PtySession;
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
 
 use super::tab::{TabState, make_askpass_binding, spawn_pty_reader};
-use super::{AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
+use super::{
+    AppState, MAX_SIDEBAR_WIDTH, MAX_SPLIT_RATIO, MIN_SIDEBAR_WIDTH, MIN_SPLIT_RATIO,
+};
 
 #[cfg(target_os = "linux")]
 use std::io;
@@ -26,7 +28,7 @@ impl AppState {
     ) {
         self.window_size = saved.window_size;
         self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        self.split_ratio = saved.split_ratio.clamp(0.25, 0.88);
+        self.split_ratio = saved.split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
         self.active_tab_id = saved.active_tab_id;
         self.next_tab_id = saved.next_tab_id;
         self.runtime_dir = Some(saved.runtime_dir.clone());
@@ -96,7 +98,7 @@ impl AppState {
                 termios_password_active: false,
                 termios_dismissed: false,
                 termios_caller: None,
-                pending_askpass: None,
+                askpass_queue: TabAskpassQueue::default(),
                 secure_edit: TextEdit::new(""),
                 secure_show_plain: false,
                 ssh_sign_queue: TabSignQueue::default(),
