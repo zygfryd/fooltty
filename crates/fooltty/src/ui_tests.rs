@@ -820,6 +820,42 @@ fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     assert!(rt.find("secure-input-card").is_none());
 }
 
+#[test]
+fn pty_drain_pending_set_when_output_exceeds_frame_budget() {
+    use crate::state::PtyMsg;
+    use std::sync::mpsc;
+
+    let mut state = AppState::new_headless(80, 24);
+    let (tx, rx) = mpsc::channel();
+    state.tabs[0].pty_rx = Some(rx);
+    for i in 0..100 {
+        tx.send(PtyMsg::Output(format!("chunk-{i:03}\r\n").into_bytes()))
+            .unwrap();
+    }
+
+    assert!(state.poll_background(1.0));
+    assert!(
+        state.pty_drain_pending,
+        "hitting 64-chunk per-frame budget must request follow-up wake"
+    );
+
+    assert!(state.poll_background(1.001));
+    assert!(
+        !state.pty_drain_pending,
+        "once all queued chunks are drained, pty_drain_pending must clear"
+    );
+    let rows = state.tabs[0].engine.snapshot_rows(0, 24);
+    let text: String = rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("chunk-099"),
+        "final chunk must reach terminal screen after follow-up drain"
+    );
+}
+
 fn write_bgra_as_png(path: &str, bgra: &[u8], width: u32, height: u32) {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc: u32 = 0xFFFF_FFFF;

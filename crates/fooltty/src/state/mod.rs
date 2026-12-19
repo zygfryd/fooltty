@@ -38,6 +38,7 @@ pub const MAX_SPLIT_RATIO: f32 = 0.88;
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
 pub const SCROLLBAR_FADE_SECS: f64 = 0.125;
 pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
+pub const PTY_DRAIN_WAKE_KEY: WakeKey = WakeKey::new(2);
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
@@ -195,6 +196,7 @@ pub struct AppState {
 
     // Live restart coordination (Linux)
     pub pending_live_restart: bool,
+    pub pty_drain_pending: bool,
     pub should_close_window: bool,
     pub headless_no_pty: bool,
 }
@@ -272,6 +274,7 @@ impl AppState {
             ssh_hub: None,
             waker: None,
             pending_live_restart: false,
+            pty_drain_pending: false,
             should_close_window: false,
             headless_no_pty,
         }
@@ -666,6 +669,7 @@ impl AppState {
         // 1. Drain PTY output & termios updates across all tabs
         let active_id = self.active_tab_id;
         let mut exited_ids = Vec::new();
+        let mut has_more_pty = false;
         for tab in &mut self.tabs {
             let mut got_output = false;
             let mut got_termios = false;
@@ -698,6 +702,9 @@ impl AppState {
                         Err(mpsc::TryRecvError::Empty) => break,
                     }
                 }
+                if budget == 0 && !tab.exited {
+                    has_more_pty = true;
+                }
             }
             for w in pty_writes {
                 tab.write_pty(&w);
@@ -725,6 +732,7 @@ impl AppState {
                 changed = true;
             }
         }
+        self.pty_drain_pending = has_more_pty;
 
         for id in exited_ids {
             self.close_tab(id);
