@@ -254,9 +254,31 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
     // Standard OS selection (Ctrl+A + Backspace) works natively inside the text input!
     rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CTRL });
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "");
+    let secure_text = |rt: &Runtime<AppState>| {
+        rt.tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("secure-input"))
+            .and_then(|n| n.text())
+            .map(|t| t.content.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(secure_text(&rt), "");
+
+    // Single keystroke must render a single bullet, NOT Rune's 12-dot multiline constant mask.
+    rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "a");
+    assert_eq!(secure_text(&rt), "•");
+
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CTRL });
+    rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
     rt.key(KeyEvent { key: Key::Text("secret".into()), mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "secret");
+    assert_eq!(secure_text(&rt), "••••••");
 
     assert!(rt.find("secure-interrupt").is_some());
 

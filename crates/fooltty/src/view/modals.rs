@@ -56,6 +56,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     let mut input_el = text_input(&tab.secure_edit, ui_font(13.5))
         .key(SECURE_INPUT_KEY)
         .label("Secure input")
+        .single_line()
         .grow(1.0)
         .min_w(0.0)
         .h(32.0)
