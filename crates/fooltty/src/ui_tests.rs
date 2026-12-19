@@ -83,6 +83,20 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
     assert!(rt.find("live-grid").is_some());
     assert!(rt.find("scrollback-pane").is_none());
 
+    let (_, total_rows, m) = rt.state.compute_grid_dims();
+    let (top_rows, bottom_rows) = rt.state.compute_split_rows(total_rows, m.cell_h);
+    let expected_seam_y = top_rows as f32 * m.cell_h;
+    let unsplit_sb = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("overlay-scrollbar"))
+        .expect("overlay-scrollbar when unsplit");
+    assert!(
+        (unsplit_sb.rect[3] - expected_seam_y).abs() < 0.01,
+        "unsplit scrollbar must stay at split length {expected_seam_y}, got {}",
+        unsplit_sb.rect[3]
+    );
+
     rt.key(KeyEvent { key: Key::PageUp, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.active_tab().unwrap().engine.display_offset() > 0);
@@ -94,11 +108,17 @@ fn split_scrollback_activates_on_pageup_collapses_on_shift_end_and_alt_screen() 
     assert!(rt.find("overlay-scrollbar-thumb").is_some());
 
     // Bottom live-tail rows must stay at the exact same Y coordinates as when unsplit.
-    let (_, total_rows, m) = rt.state.compute_grid_dims();
-    let (top_rows, bottom_rows) = rt.state.compute_split_rows(total_rows, m.cell_h);
     assert_eq!(top_rows + bottom_rows, usize::from(total_rows));
-    let expected_seam_y = top_rows as f32 * m.cell_h;
     let elements = rt.elements();
+    let split_sb = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("overlay-scrollbar"))
+        .expect("overlay-scrollbar when split");
+    assert!(
+        (split_sb.rect[3] - expected_seam_y).abs() < 0.01,
+        "split scrollbar must match split length {expected_seam_y}, got {}",
+        split_sb.rect[3]
+    );
     let bot_el = elements
         .iter()
         .find(|e| e.key.as_deref() == Some("live-tail-grid"))

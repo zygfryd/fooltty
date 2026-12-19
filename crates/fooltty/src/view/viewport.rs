@@ -55,6 +55,9 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let selection = tab.engine.selection();
         let (cur_col, cur_row, cur_shape, cur_vis) = tab.engine.cursor();
 
+        let (top_rows, bottom_rows) = state.compute_split_rows(total_rows, metrics.cell_h);
+        let top_h = (top_rows as f32) * metrics.cell_h;
+
         if !split_active {
             // Single 100% live viewport
             let snap = tab.engine.snapshot_rows(0, usize::from(total_rows));
@@ -82,19 +85,12 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let pane_rows = usize::from(total_rows);
             g = attach_pane_interactions(g, 0, pane_rows, true);
             container = container.child(g);
-
-            if !is_alt {
-                container = container.child(overlay_scrollbar(state, vh));
-            }
         } else {
             // MUD-client style split scrollback (~75% top scrollback / ~25% bottom live tail)
-            let (top_rows, bottom_rows) = state.compute_split_rows(total_rows, metrics.cell_h);
             let top_start = -(display_offset as i32);
             let bottom_start = tab.engine.live_tail_start_line(bottom_rows);
 
-            let top_h = (top_rows as f32) * metrics.cell_h;
-
-            // Top ~75% anchored scrollback pane (with overlay scrollbar attached to this pane!)
+            // Top ~75% anchored scrollback pane
             let top_snap = tab.engine.snapshot_rows(top_start, top_rows);
             let top_overlay = GridOverlay {
                 selection,
@@ -122,8 +118,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .shrink()
                 .clip_rounded(0.0)
                 .transition(Transition::none())
-                .child(top_grid)
-                .child(overlay_scrollbar(state, top_h));
+                .child(top_grid);
 
             // Overlay draggable horizontal divider centered on the seam so the bottom live-tail
             // rows stay at the exact same pixel Y coordinates as when unsplit.
@@ -163,6 +158,12 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .child(top_pane)
                 .child(bot_grid)
                 .child(divider);
+        }
+
+        // Always keep the overlay scrollbar at split length (`top_h`) directly on `container`
+        // so it never snaps or drops an active drag when entering/exiting split scrollback.
+        if !is_alt {
+            container = container.child(overlay_scrollbar(state, top_h));
         }
     }
 
@@ -280,8 +281,8 @@ fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
 
     let mut hit_zone = el()
         .key("overlay-scrollbar")
-        .pin(None, Some(0.0), Some(0.0), Some(0.0))
-        .w(SCROLLBAR_HIT_W)
+        .pin(None, Some(0.0), Some(0.0), None)
+        .size(SCROLLBAR_HIT_W, track_h)
         .cursor(Cursor::Pointer)
         .transition(Transition::none())
         .on_hover_change(|s: &mut AppState, hovering, tx: &mut Tx| {
