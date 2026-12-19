@@ -68,7 +68,7 @@ pub fn generate_tab_token() -> String {
 /// `SSH_ASKPASS`, `GIT_ASKPASS`, and `SUDO_ASKPASS` (which execute a path directly without
 /// argument splitting) invoke `<current_exe> --askpass "$@"`.
 pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
     let script_path = runtime_dir.join("ask");
     let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
     let content = format!("#!/bin/sh\nexec '{exe_escaped}' --askpass \"$@\"\n");
@@ -106,10 +106,15 @@ pub struct PendingAskpass {
     pub prompt: String,
     pub caller: CallerAttribution,
     pub non_secret: bool,
+    client_disconnected: Arc<AtomicBool>,
     responder: Option<mpsc::Sender<AskpassReply>>,
 }
 
 impl PendingAskpass {
+    pub fn is_client_disconnected(&self) -> bool {
+        self.client_disconnected.load(Ordering::SeqCst)
+    }
+
     pub fn submit(mut self, secret: Zeroizing<String>) {
         if let Some(tx) = self.responder.take() {
             let _ = tx.send(AskpassReply::Secret(secret));
@@ -357,12 +362,14 @@ fn handle_askpass_conn(
         .unwrap_or(cred.pid);
     let caller = inspect_caller(attr_pid);
 
+    let disconnected = Arc::new(AtomicBool::new(false));
     let (resp_tx, resp_rx) = mpsc::channel();
     let pending = PendingAskpass {
         tab_id: binding.tab_id,
         non_secret: is_non_secret_prompt(&req.prompt),
         prompt: req.prompt,
         caller,
+        client_disconnected: Arc::clone(&disconnected),
         responder: Some(resp_tx),
     };
     if ui_tx.send(pending).is_err() {
@@ -371,10 +378,10 @@ fn handle_askpass_conn(
     }
     wake();
 
-    // Wait for UI response while also detecting client disconnect via poll.
+    // Wait for UI response while also detecting client disconnect via poll + MSG_PEEK EOF.
     let fd = stream.as_raw_fd();
     loop {
-        match resp_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        match resp_rx.recv_timeout(std::time::Duration::from_millis(80)) {
             Ok(AskpassReply::Secret(secret)) => {
                 let _ = send_askpass_resp(&mut stream, true, &secret);
                 return;
@@ -384,10 +391,30 @@ fn handle_askpass_conn(
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLHUP | libc::POLLERR, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLHUP | libc::POLLERR | libc::POLLIN,
+                    revents: 0,
+                };
                 let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-                    return;
+                if rc > 0 {
+                    let hup = (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0;
+                    let eof = (pfd.revents & libc::POLLIN) != 0 && {
+                        let mut b = [0u8; 1];
+                        unsafe {
+                            libc::recv(
+                                fd,
+                                b.as_mut_ptr().cast(),
+                                1,
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            ) == 0
+                        }
+                    };
+                    if hup || eof {
+                        disconnected.store(true, Ordering::SeqCst);
+                        wake();
+                        return;
+                    }
                 }
             }
         }
@@ -395,8 +422,10 @@ fn handle_askpass_conn(
 }
 
 fn send_askpass_resp(stream: &mut UnixStream, ok: bool, secret: &str) -> io::Result<()> {
-    let resp = WireAskpassResp { ok, secret: secret.to_string() };
+    let mut resp = WireAskpassResp { ok, secret: secret.to_string() };
     let mut payload = Zeroizing::new(serde_json::to_string(&resp).unwrap_or_default());
+    use zeroize::Zeroize as _;
+    resp.secret.zeroize();
     payload.push('\n');
     stream.write_all(payload.as_bytes())?;
     stream.flush()

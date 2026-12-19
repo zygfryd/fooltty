@@ -149,7 +149,7 @@ pub fn process_tty_matches(pid: i32, slave_path: Option<&str>) -> bool {
         return true;
     };
     let Ok(meta) = std::fs::metadata(Path::new(slave_path)) else {
-        return true;
+        return false;
     };
     use std::os::unix::fs::MetadataExt;
     let target_rdev = meta.rdev();

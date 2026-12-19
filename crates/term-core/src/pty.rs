@@ -268,13 +268,7 @@ impl PtySession {
     /// Detect active local password prompts strictly via PTY `termios`:
     /// echo disabled (`!ECHO`) in canonical mode (`ICANON`).
     pub fn is_termios_password_prompt(&self) -> bool {
-        match tcgetattr(self.master.as_fd()) {
-            Ok(t) => {
-                t.local_flags.contains(LocalFlags::ICANON)
-                    && !t.local_flags.contains(LocalFlags::ECHO)
-            }
-            Err(_) => false,
-        }
+        is_fd_termios_password_prompt(self.master.as_fd())
     }
 
     /// Return the current foreground process group ID on this PTY (`tcgetpgrp`).
@@ -442,12 +436,22 @@ pub fn process_name(pid: i32) -> Option<String> {
     }
 }
 
+/// Detect active local password prompts (`!ECHO && ICANON`) on any PTY master `BorrowedFd`.
+pub fn is_fd_termios_password_prompt(fd: BorrowedFd<'_>) -> bool {
+    match tcgetattr(fd) {
+        Ok(t) => {
+            t.local_flags.contains(LocalFlags::ICANON)
+                && !t.local_flags.contains(LocalFlags::ECHO)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Helper to spawn a new independent process of the current binary (Section 1: one window per process).
 pub fn spawn_new_window_process() -> io::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Ensure CString check doesn't fail on weird args; spawn detached from parent stdio.
     let _ = CString::new("fooltty");
     cmd.spawn()?;
     Ok(())

@@ -1,44 +1,35 @@
-//! Integrated SSH agent handler, managed per-window fallback `ssh-agent`, per-tab
-//! `SSH_AUTH_SOCK` proxy with signature confirmation queue, upstream confirm-constraint
-//! stripping, OpenSSH public key parsing + SHA-256 fingerprints, and in-memory
-//! "Remember for" policy cache (never persisted to disk or carried across restarts).
+//! Integrated SSH agent handler, per-tab `SSH_AUTH_SOCK` proxy with signature confirmation
+//! queue, in-memory "Remember for" policy cache (never persisted to disk or carried across
+//! restarts), and fail-closed peer/ancestry verification.
+
+pub mod backing;
+pub mod protocol;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use sha2::{Digest, Sha256};
-
 use crate::process_info::{CallerAttribution, current_uid, inspect_caller, is_descendant_of, peer_credentials};
 use crate::pty::set_cloexec;
 
-// OpenSSH agent protocol message types (PROTOCOL.agent)
-pub const SSH_AGENT_FAILURE: u8 = 5;
-pub const SSH_AGENT_SUCCESS: u8 = 6;
-pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
-pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
-pub const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
-pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
-pub const SSH_AGENTC_ADD_IDENTITY: u8 = 17;
-pub const SSH_AGENTC_ADD_SMARTCARD_KEY: u8 = 20;
-pub const SSH_AGENTC_ADD_ID_CONSTRAINED: u8 = 25;
-pub const SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED: u8 = 26;
-
-pub const SSH_AGENT_CONSTRAIN_LIFETIME: u8 = 1;
-pub const SSH_AGENT_CONSTRAIN_CONFIRM: u8 = 2;
-pub const SSH_AGENT_CONSTRAIN_MAXSIGN: u8 = 3;
-pub const SSH_AGENT_CONSTRAIN_EXTENSION: u8 = 255;
-
-const MAX_AGENT_MSG_LEN: usize = 256 * 1024;
+pub use backing::{BackingSshAgent, probe_agent_socket};
+pub use protocol::{
+    SSH_AGENT_CONSTRAIN_CONFIRM, SSH_AGENT_CONSTRAIN_EXTENSION, SSH_AGENT_CONSTRAIN_LIFETIME,
+    SSH_AGENT_CONSTRAIN_MAXSIGN, SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER,
+    SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SUCCESS, SSH_AGENTC_ADD_ID_CONSTRAINED,
+    SSH_AGENTC_ADD_IDENTITY, SSH_AGENTC_ADD_SMARTCARD_KEY,
+    SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED, SSH_AGENTC_REQUEST_IDENTITIES,
+    SSH_AGENTC_SIGN_REQUEST, SshKeyDetails, parse_public_key_details, read_agent_frame,
+    strip_confirm_constraint, write_agent_frame,
+};
+use protocol::{parse_sign_request, resolve_key_comment, snoop_identities_answer};
 
 /// Remember-for policy durations for both Accept and Deny (Section 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,15 +69,12 @@ impl RememberDuration {
             Self::OneWeek => Some(Duration::from_secs(7 * 86_400)),
         }
     }
-}
 
-/// Parsed SSH public key details displayed in the Signature Request modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SshKeyDetails {
-    pub key_blob: Vec<u8>,
-    pub key_type: String,
-    pub sha256_fingerprint: String,
-    pub comment: String,
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&d| d == self).unwrap_or(0) as isize;
+        let next = (idx + delta).clamp(0, (Self::ALL.len() - 1) as isize) as usize;
+        Self::ALL[next]
+    }
 }
 
 /// Decision made by the user (or remembered policy) on a signature request.
@@ -176,160 +164,6 @@ impl SignPolicyCache {
     }
 }
 
-/// Backing SSH agent: either an existing live external agent or a managed per-window fallback.
-pub struct BackingSshAgent {
-    socket_path: PathBuf,
-    managed_child: Option<Child>,
-    managed_pid: Option<i32>,
-    is_managed: bool,
-}
-
-impl BackingSshAgent {
-    /// Reuse a live active external agent if reachable; otherwise spawn a managed
-    /// per-window `ssh-agent -D -a <runtime_dir>/agent` with `0600` socket permissions.
-    pub fn discover_or_spawn(runtime_dir: &Path) -> io::Result<Self> {
-        for candidate in candidate_upstream_sockets() {
-            if probe_agent_socket(&candidate) {
-                return Ok(Self {
-                    socket_path: candidate,
-                    managed_child: None,
-                    managed_pid: None,
-                    is_managed: false,
-                });
-            }
-        }
-        Self::spawn_managed(runtime_dir)
-    }
-
-    /// Reattach to a backing agent (external or previously spawned managed child) after Linux live restart.
-    pub fn from_inherited(socket_path: PathBuf, managed_pid: Option<i32>) -> Self {
-        Self {
-            socket_path,
-            managed_child: None,
-            managed_pid,
-            is_managed: managed_pid.is_some(),
-        }
-    }
-
-    fn spawn_managed(runtime_dir: &Path) -> io::Result<Self> {
-        let sock_path = runtime_dir.join("agent");
-        let _ = std::fs::remove_file(&sock_path);
-        let child = Command::new("ssh-agent")
-            .arg("-D")
-            .arg("-a")
-            .arg(&sock_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let pid = child.id() as i32;
-
-        // Wait briefly for ssh-agent to create and bind the socket.
-        for _ in 0..50 {
-            if sock_path.exists() {
-                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-                if probe_agent_socket(&sock_path) {
-                    break;
-                }
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        Ok(Self {
-            socket_path: sock_path,
-            managed_child: Some(child),
-            managed_pid: Some(pid),
-            is_managed: true,
-        })
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub fn managed_pid(&self) -> Option<i32> {
-        self.managed_pid
-    }
-
-    pub fn is_managed(&self) -> bool {
-        self.is_managed
-    }
-
-    /// Disarm Drop cleanup when handing off to an `execve` replacement process.
-    pub fn release_for_exec(mut self) -> (PathBuf, Option<i32>) {
-        self.is_managed = false;
-        self.managed_child = None;
-        (self.socket_path.clone(), self.managed_pid)
-    }
-}
-
-impl Drop for BackingSshAgent {
-    fn drop(&mut self) {
-        if !self.is_managed {
-            return;
-        }
-        if let Some(pid) = self.managed_pid {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        if let Some(mut child) = self.managed_child.take() {
-            let _ = child.wait();
-        }
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-fn candidate_upstream_sockets() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-        if !sock.is_empty() {
-            out.push(PathBuf::from(sock));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        let base = PathBuf::from(xdg);
-        out.push(base.join("ssh-agent.socket"));
-        out.push(base.join("keyring/ssh"));
-        out.push(base.join("gnupg/S.gpg-agent.ssh"));
-        out.push(base.join("gcr/ssh"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(entries) = std::fs::read_dir("/private/tmp") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with("com.apple.launchd.") {
-                    let listener = entry.path().join("Listeners");
-                    if listener.exists() {
-                        out.push(listener);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Actively probe a Unix socket by connecting and sending `SSH_AGENTC_REQUEST_IDENTITIES`.
-pub fn probe_agent_socket(path: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(path) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    if write_agent_frame(&mut stream, SSH_AGENTC_REQUEST_IDENTITIES, &[]).is_err() {
-        return false;
-    }
-    match read_agent_frame(&mut stream) {
-        Ok((msg_type, _)) => {
-            msg_type == SSH_AGENT_IDENTITIES_ANSWER || msg_type == SSH_AGENT_FAILURE
-        }
-        Err(_) => false,
-    }
-}
-
 /// Per-tab SSH agent proxy (`.../s<tab_id>`) forwarding frames to the backing agent while
 /// intercepting `SSH_AGENTC_SIGN_REQUEST` and stripping upstream confirm constraints.
 pub struct TabSshAgentProxy {
@@ -349,7 +183,7 @@ pub struct SshAgentHub {
     pub pending_tx: mpsc::Sender<PendingSignRequest>,
     pub pending_rx: mpsc::Receiver<PendingSignRequest>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
-    next_req_id: Arc<std::sync::atomic::AtomicU64>,
+    next_req_id: Arc<AtomicU64>,
 }
 
 impl SshAgentHub {
@@ -362,7 +196,7 @@ impl SshAgentHub {
             pending_tx,
             pending_rx,
             wake,
-            next_req_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            next_req_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -431,7 +265,7 @@ impl SshAgentHub {
                 let fd = listener.as_raw_fd();
                 while !stop_c.load(Ordering::SeqCst) {
                     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 80) };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
                     if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
                         continue;
                     }
@@ -483,6 +317,10 @@ impl SshAgentHub {
 
     pub fn record_decision(&self, key_blob: Vec<u8>, decision: SignDecision) {
         self.policy.lock().unwrap().record(key_blob, decision.allow, decision.remember);
+    }
+
+    pub fn lookup_policy(&self, key_blob: &[u8]) -> Option<bool> {
+        self.policy.lock().unwrap().lookup(key_blob)
     }
 }
 
@@ -538,18 +376,18 @@ fn handle_agent_client(
     policy: Arc<Mutex<SignPolicyCache>>,
     pending_tx: mpsc::Sender<PendingSignRequest>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    next_req_id: Arc<std::sync::atomic::AtomicU64>,
+    next_req_id: Arc<AtomicU64>,
 ) {
     let _ = client.set_nonblocking(false);
 
-    // Kernel peer verification: peer_uid == getuid() and ancestry under tab's shell_pid
+    // Kernel peer verification: fail-closed on UID mismatch, missing shell_pid, or non-descendant PID.
     let Ok(cred) = peer_credentials(&client) else {
         return;
     };
     if cred.uid != current_uid() {
         return;
     }
-    if !skip_ancestry_check && shell_pid > 0 && !is_descendant_of(cred.pid, shell_pid) {
+    if !skip_ancestry_check && (shell_pid <= 0 || !is_descendant_of(cred.pid, shell_pid)) {
         return;
     }
 
@@ -565,7 +403,6 @@ fn handle_agent_client(
                     continue;
                 };
 
-                // Check in-memory Remember-for policy cache first.
                 let cached = policy.lock().unwrap().lookup(&key_blob);
                 let approved = match cached {
                     Some(decision) => decision,
@@ -599,62 +436,48 @@ fn handle_agent_client(
                     continue;
                 }
 
-                // Forward approved sign request to backing agent.
-                if write_agent_frame(&mut upstream, msg_type, &payload).is_err() {
-                    let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
+                if !forward_frame(&mut upstream, &mut client, msg_type, &payload, None) {
                     break;
-                }
-                match read_agent_frame(&mut upstream) {
-                    Ok((rt, rp)) => {
-                        if write_agent_frame(&mut client, rt, &rp).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
-                        break;
-                    }
                 }
             }
             SSH_AGENTC_ADD_ID_CONSTRAINED | SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED => {
-                // Strip SSH_AGENT_CONSTRAIN_CONFIRM so backing agent never double-prompts.
                 let (out_type, out_payload) = strip_confirm_constraint(msg_type, &payload);
-                if write_agent_frame(&mut upstream, out_type, &out_payload).is_err() {
-                    let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
+                if !forward_frame(&mut upstream, &mut client, out_type, &out_payload, None) {
                     break;
-                }
-                match read_agent_frame(&mut upstream) {
-                    Ok((rt, rp)) => {
-                        if write_agent_frame(&mut client, rt, &rp).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
-                        break;
-                    }
                 }
             }
             _ => {
-                if write_agent_frame(&mut upstream, msg_type, &payload).is_err() {
-                    let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
+                if !forward_frame(&mut upstream, &mut client, msg_type, &payload, Some(&comments)) {
                     break;
                 }
-                match read_agent_frame(&mut upstream) {
-                    Ok((rt, rp)) => {
-                        if rt == SSH_AGENT_IDENTITIES_ANSWER {
-                            snoop_identities_answer(&rp, &comments);
-                        }
-                        if write_agent_frame(&mut client, rt, &rp).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = write_agent_frame(&mut client, SSH_AGENT_FAILURE, &[]);
-                        break;
-                    }
+            }
+        }
+    }
+}
+
+fn forward_frame(
+    upstream: &mut UnixStream,
+    client: &mut UnixStream,
+    msg_type: u8,
+    payload: &[u8],
+    snoop_comments: Option<&Mutex<HashMap<Vec<u8>, String>>>,
+) -> bool {
+    if write_agent_frame(upstream, msg_type, payload).is_err() {
+        let _ = write_agent_frame(client, SSH_AGENT_FAILURE, &[]);
+        return false;
+    }
+    match read_agent_frame(upstream) {
+        Ok((rt, rp)) => {
+            if rt == SSH_AGENT_IDENTITIES_ANSWER {
+                if let Some(cache) = snoop_comments {
+                    snoop_identities_answer(&rp, cache);
                 }
             }
+            write_agent_frame(client, rt, &rp).is_ok()
+        }
+        Err(_) => {
+            let _ = write_agent_frame(client, SSH_AGENT_FAILURE, &[]);
+            false
         }
     }
 }
@@ -671,7 +494,11 @@ fn wait_decision_or_disconnect(
             Ok(allow) => return allow,
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLHUP | libc::POLLERR | libc::POLLIN, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLHUP | libc::POLLERR | libc::POLLIN,
+                    revents: 0,
+                };
                 let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
                 if rc > 0 {
                     if (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
@@ -680,10 +507,14 @@ fn wait_decision_or_disconnect(
                         return false;
                     }
                     if (pfd.revents & libc::POLLIN) != 0 {
-                        // Peek to see if client closed cleanly (EOF = 0 bytes).
                         let mut b = [0u8; 1];
                         let n = unsafe {
-                            libc::recv(fd, b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+                            libc::recv(
+                                fd,
+                                b.as_mut_ptr().cast(),
+                                1,
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            )
                         };
                         if n == 0 {
                             disconnected.store(true, Ordering::SeqCst);
@@ -715,6 +546,22 @@ impl TabSignQueue {
         self.queue.len() != before
     }
 
+    /// Auto-resolve any queued requests that now match a remembered policy in `hub`.
+    pub fn resolve_cached(&mut self, hub: &SshAgentHub) -> bool {
+        let mut resolved_any = false;
+        let mut remaining = VecDeque::with_capacity(self.queue.len());
+        while let Some(req) = self.queue.pop_front() {
+            if let Some(allow) = hub.lookup_policy(&req.key.key_blob) {
+                req.respond(allow);
+                resolved_any = true;
+            } else {
+                remaining.push_back(req);
+            }
+        }
+        self.queue = remaining;
+        resolved_any
+    }
+
     pub fn front(&self) -> Option<&PendingSignRequest> {
         self.queue.front()
     }
@@ -739,306 +586,6 @@ impl TabSignQueue {
     }
 }
 
-// --- OpenSSH Agent Wire Parsing Helpers ---
-
-pub fn read_agent_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_AGENT_MSG_LEN {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid agent frame length"));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    let msg_type = body[0];
-    let payload = body.split_off(1);
-    Ok((msg_type, payload))
-}
-
-pub fn write_agent_frame<W: Write>(w: &mut W, msg_type: u8, payload: &[u8]) -> io::Result<()> {
-    let total_len = (1 + payload.len()) as u32;
-    w.write_all(&total_len.to_be_bytes())?;
-    w.write_all(&[msg_type])?;
-    w.write_all(payload)?;
-    w.flush()
-}
-
-struct WireReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let b = *self.data.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn read_u32(&mut self) -> Option<u32> {
-        let slice = self.data.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
-        Some(u32::from_be_bytes(slice.try_into().ok()?))
-    }
-
-    fn read_string(&mut self) -> Option<&'a [u8]> {
-        let len = self.read_u32()? as usize;
-        let slice = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
-        Some(slice)
-    }
-
-    fn read_utf8_string(&mut self) -> Option<String> {
-        let bytes = self.read_string()?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
-fn parse_sign_request(payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)> {
-    let mut r = WireReader::new(payload);
-    let key_blob = r.read_string()?.to_vec();
-    let data = r.read_string()?.to_vec();
-    let flags = r.read_u32()?;
-    Some((key_blob, data, flags))
-}
-
-fn snoop_identities_answer(payload: &[u8], cache: &Mutex<HashMap<Vec<u8>, String>>) {
-    let mut r = WireReader::new(payload);
-    let Some(nkeys) = r.read_u32() else {
-        return;
-    };
-    let mut map = cache.lock().unwrap();
-    for _ in 0..nkeys.min(1024) {
-        let Some(blob) = r.read_string() else {
-            break;
-        };
-        let Some(comment) = r.read_utf8_string() else {
-            break;
-        };
-        map.insert(blob.to_vec(), comment);
-    }
-}
-
-fn resolve_key_comment(
-    key_blob: &[u8],
-    comments: &Mutex<HashMap<Vec<u8>, String>>,
-    upstream: &mut UnixStream,
-) -> String {
-    if let Some(c) = comments.lock().unwrap().get(key_blob) {
-        return c.clone();
-    }
-    // Query backing agent once if this key wasn't previously snooped.
-    if write_agent_frame(upstream, SSH_AGENTC_REQUEST_IDENTITIES, &[]).is_ok() {
-        if let Ok((SSH_AGENT_IDENTITIES_ANSWER, rp)) = read_agent_frame(upstream) {
-            snoop_identities_answer(&rp, comments);
-        }
-    }
-    comments.lock().unwrap().get(key_blob).cloned().unwrap_or_default()
-}
-
-/// Parse public key type (including RSA bit length) and compute standard OpenSSH SHA-256 fingerprint.
-pub fn parse_public_key_details(key_blob: &[u8], comment: String) -> SshKeyDetails {
-    let digest = Sha256::digest(key_blob);
-    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
-    let sha256_fingerprint = format!("SHA256:{b64}");
-
-    let mut r = WireReader::new(key_blob);
-    let raw_type = r.read_utf8_string().unwrap_or_else(|| "unknown".to_string());
-    let key_type = match raw_type.as_str() {
-        "ssh-rsa" => {
-            // ssh-rsa wire format: string "ssh-rsa", mpint e, mpint n
-            let _e = r.read_string();
-            if let Some(n) = r.read_string() {
-                let bits = mpint_bit_length(n);
-                format!("ssh-rsa ({bits}-bit)")
-            } else {
-                raw_type
-            }
-        }
-        "ssh-rsa-cert-v01@openssh.com" => {
-            // cert format: string type, string nonce, mpint e, mpint n, ...
-            let _nonce = r.read_string();
-            let _e = r.read_string();
-            if let Some(n) = r.read_string() {
-                let bits = mpint_bit_length(n);
-                format!("ssh-rsa-cert-v01@openssh.com ({bits}-bit)")
-            } else {
-                raw_type
-            }
-        }
-        _ => raw_type,
-    };
-
-    SshKeyDetails {
-        key_blob: key_blob.to_vec(),
-        key_type,
-        sha256_fingerprint,
-        comment,
-    }
-}
-
-fn mpint_bit_length(mpint: &[u8]) -> usize {
-    let first_nonzero = mpint.iter().position(|&b| b != 0);
-    let Some(idx) = first_nonzero else {
-        return 0;
-    };
-    let significant = &mpint[idx..];
-    let lead_bits = 8 - (significant[0].leading_zeros() as usize);
-    lead_bits + (significant.len() - 1) * 8
-}
-
-/// Strip `SSH_AGENT_CONSTRAIN_CONFIRM` (`2`) from `SSH_AGENTC_ADD_ID_CONSTRAINED` (`25`)
-/// or `SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED` (`26`). Preserves all other constraints,
-/// or downgrades to unconstrained `17` / `20` when no other constraints remain.
-pub fn strip_confirm_constraint(msg_type: u8, payload: &[u8]) -> (u8, Vec<u8>) {
-    let Some(constraints_offset) = find_constraints_offset(msg_type, payload) else {
-        return (msg_type, payload.to_vec());
-    };
-    let prefix = &payload[..constraints_offset];
-    let mut r = WireReader::new(&payload[constraints_offset..]);
-    let mut kept_constraints = Vec::new();
-    let mut parse_ok = true;
-
-    while r.remaining() > 0 {
-        let Some(ctype) = r.read_u8() else {
-            parse_ok = false;
-            break;
-        };
-        match ctype {
-            SSH_AGENT_CONSTRAIN_CONFIRM => {
-                // No argument bytes; drop this constraint.
-            }
-            SSH_AGENT_CONSTRAIN_LIFETIME | SSH_AGENT_CONSTRAIN_MAXSIGN => {
-                let Some(val) = r.read_u32() else {
-                    parse_ok = false;
-                    break;
-                };
-                kept_constraints.push(ctype);
-                kept_constraints.extend_from_slice(&val.to_be_bytes());
-            }
-            SSH_AGENT_CONSTRAIN_EXTENSION => {
-                let (Some(name), Some(ext_data)) = (r.read_string(), r.read_string()) else {
-                    parse_ok = false;
-                    break;
-                };
-                kept_constraints.push(ctype);
-                kept_constraints.extend_from_slice(&(name.len() as u32).to_be_bytes());
-                kept_constraints.extend_from_slice(name);
-                kept_constraints.extend_from_slice(&(ext_data.len() as u32).to_be_bytes());
-                kept_constraints.extend_from_slice(ext_data);
-            }
-            _ => {
-                // Unknown constraint format; bail out safely and forward original untouched.
-                parse_ok = false;
-                break;
-            }
-        }
-    }
-
-    if !parse_ok {
-        return (msg_type, payload.to_vec());
-    }
-
-    if kept_constraints.is_empty() {
-        let downgraded = match msg_type {
-            SSH_AGENTC_ADD_ID_CONSTRAINED => SSH_AGENTC_ADD_IDENTITY,
-            SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED => SSH_AGENTC_ADD_SMARTCARD_KEY,
-            other => other,
-        };
-        (downgraded, prefix.to_vec())
-    } else {
-        let mut out = Vec::with_capacity(prefix.len() + kept_constraints.len());
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(&kept_constraints);
-        (msg_type, out)
-    }
-}
-
-fn find_constraints_offset(msg_type: u8, payload: &[u8]) -> Option<usize> {
-    let mut r = WireReader::new(payload);
-    if msg_type == SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED {
-        // string id, string pin, constraints...
-        r.read_string()?;
-        r.read_string()?;
-        return Some(r.pos);
-    }
-    if msg_type != SSH_AGENTC_ADD_ID_CONSTRAINED {
-        return None;
-    }
-
-    let key_type = r.read_utf8_string()?;
-    match key_type.as_str() {
-        "ssh-ed25519" => {
-            // pk (string), sk (string), comment (string)
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-        }
-        "ssh-ed25519-cert-v01@openssh.com" => {
-            // cert (string), pk (string), sk (string), comment (string)
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-        }
-        "ssh-rsa" => {
-            // n, e, d, iqmp, p, q, comment (7 strings)
-            for _ in 0..7 {
-                r.read_string()?;
-            }
-        }
-        "ssh-rsa-cert-v01@openssh.com" => {
-            // cert, d, iqmp, p, q, comment (6 strings)
-            for _ in 0..6 {
-                r.read_string()?;
-            }
-        }
-        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
-            // curve, q, d, comment (4 strings)
-            for _ in 0..4 {
-                r.read_string()?;
-            }
-        }
-        "ecdsa-sha2-nistp256-cert-v01@openssh.com"
-        | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
-        | "ecdsa-sha2-nistp521-cert-v01@openssh.com" => {
-            // cert, d, comment (3 strings)
-            for _ in 0..3 {
-                r.read_string()?;
-            }
-        }
-        "sk-ssh-ed25519@openssh.com" => {
-            // pk, application, flags(u8), key_handle, reserved, comment
-            r.read_string()?;
-            r.read_string()?;
-            r.read_u8()?;
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-        }
-        "sk-ecdsa-sha2-nistp256@openssh.com" => {
-            // curve, q, application, flags(u8), key_handle, reserved, comment
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-            r.read_u8()?;
-            r.read_string()?;
-            r.read_string()?;
-            r.read_string()?;
-        }
-        _ => return None,
-    }
-    Some(r.pos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,7 +597,6 @@ mod tests {
 
     #[test]
     fn parses_ed25519_and_rsa_key_details_and_fingerprints() {
-        // Ed25519 blob
         let mut ed_blob = Vec::new();
         push_ssh_str(&mut ed_blob, b"ssh-ed25519");
         push_ssh_str(&mut ed_blob, &[7u8; 32]);
@@ -1059,7 +605,6 @@ mod tests {
         assert!(d.sha256_fingerprint.starts_with("SHA256:"));
         assert_eq!(d.comment, "user@host");
 
-        // 2048-bit RSA blob (leading 0x00 + 256 bytes with MSB set -> 2048 bits)
         let mut rsa_blob = Vec::new();
         push_ssh_str(&mut rsa_blob, b"ssh-rsa");
         push_ssh_str(&mut rsa_blob, &[0x01, 0x00, 0x01]);
@@ -1079,14 +624,12 @@ mod tests {
         push_ssh_str(&mut base, &[2u8; 64]);
         push_ssh_str(&mut base, b"test-key");
 
-        // Confirm only -> downgrades to SSH_AGENTC_ADD_IDENTITY (17)
         let mut confirm_only = base.clone();
         confirm_only.push(SSH_AGENT_CONSTRAIN_CONFIRM);
         let (t1, p1) = strip_confirm_constraint(SSH_AGENTC_ADD_ID_CONSTRAINED, &confirm_only);
         assert_eq!(t1, SSH_AGENTC_ADD_IDENTITY);
         assert_eq!(p1, base);
 
-        // Lifetime + Confirm -> keeps SSH_AGENTC_ADD_ID_CONSTRAINED (25) with only Lifetime
         let mut life_and_confirm = base.clone();
         life_and_confirm.push(SSH_AGENT_CONSTRAIN_LIFETIME);
         life_and_confirm.extend_from_slice(&300u32.to_be_bytes());
@@ -1130,13 +673,11 @@ mod tests {
             .spawn_tab_proxy(&dir, 7, std::process::id() as i32, true)
             .expect("spawn proxy");
 
-        // Request identities through proxy
         let mut client = UnixStream::connect(proxy.socket_path()).expect("connect proxy");
         write_agent_frame(&mut client, SSH_AGENTC_REQUEST_IDENTITIES, &[]).unwrap();
         let (rt, _rp) = read_agent_frame(&mut client).unwrap();
         assert_eq!(rt, SSH_AGENT_IDENTITIES_ANSWER);
 
-        // Send a synthetic SIGN_REQUEST and verify proxy intercepts it and sends Deny cleanly
         let mut ed_blob = Vec::new();
         push_ssh_str(&mut ed_blob, b"ssh-ed25519");
         push_ssh_str(&mut ed_blob, &[9u8; 32]);
@@ -1169,8 +710,15 @@ mod tests {
         let (resp_type, _) = sign_thread.join().unwrap();
         assert_eq!(resp_type, SSH_AGENT_FAILURE);
 
+        // Verify fail-closed when shell_pid == 0 and ancestry check is enabled
+        let closed_proxy = hub.spawn_tab_proxy(&dir, 8, 0, false).expect("spawn closed proxy");
+        let mut unauth = UnixStream::connect(closed_proxy.socket_path()).expect("connect");
+        let _ = write_agent_frame(&mut unauth, SSH_AGENTC_REQUEST_IDENTITIES, &[]);
+        assert!(read_agent_frame(&mut unauth).is_err(), "shell_pid=0 must fail closed");
+
         drop(client);
         drop(proxy);
+        drop(closed_proxy);
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
     }
