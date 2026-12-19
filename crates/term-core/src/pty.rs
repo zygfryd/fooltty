@@ -194,8 +194,14 @@ impl PtySession {
 
     /// Release ownership of the master FD (with `FD_CLOEXEC` cleared) for `execve` live restart.
     pub fn release_for_exec(self) -> io::Result<RawFd> {
-        let fd = self.master.into_raw_fd();
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `this.master` is read exactly once
+        // and never dropped here; `this.child` is intentionally forgotten for exec handoff.
+        let master = unsafe { std::ptr::read(&this.master) };
+        let fd = master.into_raw_fd();
         set_cloexec(fd, false)?;
+        let _ = this.child.take();
+        let _ = this.slave_path.take();
         Ok(fd)
     }
 
@@ -310,6 +316,24 @@ impl PtySession {
                     return name;
                 }
         process_name(self.child_pid).unwrap_or_else(|| "shell".to_string())
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Let `self.master` close naturally after this returns so the kernel delivers `SIGHUP`
+        // to the controlling session, matching standard terminal behavior. Only reap the child
+        // shell if/when it exits — never force-kill it by hand and never block the UI thread.
+        if let Some(mut child) = self.child.take() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name(format!("fooltty-pty-reap-{}", self.child_pid))
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
@@ -449,7 +473,13 @@ pub fn spawn_new_window_process() -> io::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let _ = CString::new("fooltty");
-    cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("fooltty-win-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 

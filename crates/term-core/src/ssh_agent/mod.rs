@@ -697,9 +697,14 @@ impl Drop for BackingSshAgent {
             }
         }
         if let Some(mut child) = self.managed_child.take() {
-            let _ = child.wait();
+            for _ in 0..25 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
         } else if let Some(pid) = self.managed_pid {
-            for _ in 0..10 {
+            for _ in 0..25 {
                 match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
                     Ok(nix::sys::wait::WaitStatus::StillAlive) => {
                         thread::sleep(Duration::from_millis(10));
