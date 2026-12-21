@@ -1059,3 +1059,126 @@ fn full_ui_cpu_render_snapshot_and_optional_png_dump() {
         write_bgra_as_png(&modal_path, &buf, px_w, px_h);
     }
 }
+
+#[test]
+fn block_cursor_is_empty_xor_border_preserving_underlying_character() {
+    use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+
+    let (ww, wh) = (700.0_f32, 240.0_f32);
+    let bg = [12_u8, 34, 56];
+    let expected_border = [bg[0] ^ 255, bg[1] ^ 255, bg[2] ^ 255];
+
+    for scale in [1.0_f32, 2.0_f32] {
+        let mut spec = AppSpec::new(
+            "cursor-px",
+            (ww, wh),
+            || AppState::new_headless(80, 24),
+            root_view,
+        );
+        spec.fonts = BUNDLED_FONTS;
+        spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+        let mut rt = App::new(spec)
+            .on_key_capture(on_key_capture)
+            .headless_runtime((ww, wh), Env::new(true, scale));
+        rt.update(|s, _| {
+            s.window_size = (ww, wh);
+            s.scale = scale;
+            s.sync_pty_dimensions();
+            s.active_tab_mut().unwrap().engine.feed(
+                b"\x1b[2J\x1b[H\x1b[48;2;12;34;56m\x1b[38;2;250;250;250mM\x1b[0m\x1b[1;1H",
+            );
+        });
+        rt.frame(0.0);
+
+        let px_w = (ww * scale).round() as u32;
+        let px_h = (wh * scale).round() as u32;
+        let render = |r: &Runtime<AppState>| {
+            let mut buf = vec![0u8; (px_w * px_h * 4) as usize];
+            let scene = Scene::new(&r.instances, &r.text.atlas, &r.images, (px_w, px_h), [0.0; 4]);
+            CpuPainter::new(1).paint(&scene, &mut Target::new(&mut buf, px_w, px_h)).unwrap();
+            buf
+        };
+        let pixel = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+            let o = ((y * px_w + x) * 4) as usize;
+            [buf[o + 2], buf[o + 1], buf[o]]
+        };
+
+        // Capture the same frame with the cursor hidden to isolate cursor contributions.
+        rt.update(|s, _| {
+            s.active_tab_mut().unwrap().engine.feed(b"\x1b[?25l");
+        });
+        rt.frame(1.0 / 60.0);
+        let base = render(&rt);
+
+        rt.update(|s, _| {
+            s.active_tab_mut().unwrap().engine.feed(b"\x1b[?25h\x1b[1;1H");
+        });
+        rt.frame(1.0 / 60.0);
+        let with_cursor = render(&rt);
+
+        let grid = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("live-grid"))
+            .expect("live-grid element");
+        let ox = (grid.rect[0] * scale).round() as u32;
+        let oy = (grid.rect[1] * scale).round() as u32;
+        let m = crate::fonts::CellMetrics::measure(scale);
+        let cw = (m.cell_w * scale).round() as u32;
+        let ch = (m.cell_h * scale).round() as u32;
+
+        // Border pixels are the bitwise NOT of the underlying background (XOR with white).
+        // Verify all four sides are drawn and every border pixel over bare background XORs.
+        let mut saw_top = false;
+        let mut saw_bottom = false;
+        for x in (ox + 1)..(ox + cw - 1) {
+            for (y, seen) in [(oy, &mut saw_top), (oy + ch - 1, &mut saw_bottom)] {
+                if pixel(&base, x, y) == bg {
+                    assert_eq!(
+                        pixel(&with_cursor, x, y),
+                        expected_border,
+                        "horizontal cursor border at ({x},{y}) scale={scale}"
+                    );
+                    *seen = true;
+                }
+            }
+        }
+        assert!(saw_top && saw_bottom, "horizontal cursor border missing at scale={scale}");
+
+        let mut saw_left = false;
+        let mut saw_right = false;
+        for y in (oy + 1)..(oy + ch - 1) {
+            for (x, seen) in [(ox, &mut saw_left), (ox + cw - 1, &mut saw_right)] {
+                if pixel(&base, x, y) == bg {
+                    assert_eq!(
+                        pixel(&with_cursor, x, y),
+                        expected_border,
+                        "vertical cursor border at ({x},{y}) scale={scale}"
+                    );
+                    *seen = true;
+                }
+            }
+        }
+        assert!(saw_left && saw_right, "vertical cursor border missing at scale={scale}");
+
+        // Interior stays empty: every non-border pixel, including the glyph, is untouched.
+        let mut glyph_pixels = 0usize;
+        for y in (oy + 2)..(oy + ch - 2) {
+            for x in (ox + 2)..(ox + cw - 2) {
+                let before = pixel(&base, x, y);
+                let after = pixel(&with_cursor, x, y);
+                assert_eq!(
+                    before, after,
+                    "cursor must not fill interior pixel ({x},{y}) at scale={scale}"
+                );
+                if before != bg {
+                    glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            glyph_pixels > 0,
+            "expected visible glyph pixels inside cursor cell at scale={scale}"
+        );
+    }
+}

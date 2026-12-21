@@ -17,19 +17,23 @@ use vector_glyphs::{draw_cell_vector_glyph, draw_cursor_shape};
 
 pub const BG_BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
+const SELECTION_BG_RGB: RgbColor = RgbColor::new(38, 79, 138);
+const SEARCH_MATCH_BG_RGB: RgbColor = RgbColor::new(120, 92, 22);
+const SEARCH_ACTIVE_BG_RGB: RgbColor = RgbColor::new(230, 148, 24);
+
 #[inline]
 pub fn selection_bg() -> Color {
-    Color::srgb_u8(38, 79, 138)
+    rgb_to_color(SELECTION_BG_RGB)
 }
 
 #[inline]
 pub fn search_match_bg() -> Color {
-    Color::srgb_u8(120, 92, 22)
+    rgb_to_color(SEARCH_MATCH_BG_RGB)
 }
 
 #[inline]
 pub fn search_active_bg() -> Color {
-    Color::srgb_u8(230, 148, 24)
+    rgb_to_color(SEARCH_ACTIVE_BG_RGB)
 }
 
 #[inline]
@@ -37,9 +41,18 @@ pub fn search_active_fg() -> Color {
     BG_BLACK
 }
 
+#[cfg(test)]
 #[inline]
 pub fn cursor_color() -> Color {
     rgb_to_color(term_core::terminal::ColorPalette::default().cursor)
+}
+
+/// Cursor outline colour XORed with the cell background so the border stays visible
+/// regardless of the underlying background colour while leaving the interior untouched.
+#[inline]
+pub fn cursor_xor_color(bg: RgbColor) -> Color {
+    let cursor = term_core::terminal::ColorPalette::default().cursor;
+    rgb_to_color(RgbColor::new(cursor.r ^ bg.r, cursor.g ^ bg.g, cursor.b ^ bg.b))
 }
 
 #[inline]
@@ -47,7 +60,7 @@ pub fn rgb_to_color(c: RgbColor) -> Color {
     Color::srgb_u8(c.r, c.g, c.b)
 }
 
-/// Overlay state for rendering selection, search highlights, and non-block cursor shapes.
+/// Overlay state for rendering selection, search highlights, and cursor outlines.
 pub struct GridOverlay<'a> {
     pub selection: Option<TextSelection>,
     pub search_matches: &'a [SearchMatch],
@@ -123,6 +136,7 @@ fn build_single_row(
 
     let mut cur_fill: Option<(u16, Color)> = None;
     let mut active_link: Option<(usize, String)> = None;
+    let mut cursor_bg: Option<RgbColor> = None;
 
     for (col_idx, cell) in row.cells.iter().enumerate() {
         let pos = GridPos::new(row.grid_line, col_idx);
@@ -132,18 +146,24 @@ fn build_single_row(
         let is_search_match = !is_active_match && row_matches.iter().any(|m| m.contains(pos));
 
         let mut fg = rgb_to_color(cell.fg);
-        let bg = if is_active_match {
+        let (bg, bg_rgb) = if is_active_match {
             fg = search_active_fg();
-            Some(search_active_bg())
+            (Some(search_active_bg()), SEARCH_ACTIVE_BG_RGB)
         } else if is_selected {
-            Some(selection_bg())
+            (Some(selection_bg()), SELECTION_BG_RGB)
         } else if is_search_match {
-            Some(search_match_bg())
+            (Some(search_match_bg()), SEARCH_MATCH_BG_RGB)
         } else if cell.bg != RgbColor::BLACK {
-            Some(rgb_to_color(cell.bg))
+            (Some(rgb_to_color(cell.bg)), cell.bg)
         } else {
-            None
+            (None, RgbColor::BLACK)
         };
+
+        if overlay.cursor.is_some_and(|(cline, ccol, _, _)| {
+            cline == row.grid_line && usize::from(ccol) == col_idx
+        }) {
+            cursor_bg = Some(bg_rgb);
+        }
 
         match (cur_fill, bg) {
             (Some((start, c)), Some(new_c)) if colors_eq(c, new_c) => {
@@ -256,8 +276,15 @@ fn build_single_row(
         && visible && cline == row.grid_line && usize::from(ccol) < cols {
             let effective_shape =
                 if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
-            if draw_cursor_shape(&mut shape, ccol, metrics, scale, effective_shape, cursor_color())
-            {
+            let border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
+            if draw_cursor_shape(
+                &mut shape,
+                ccol,
+                metrics,
+                scale,
+                effective_shape,
+                border_color,
+            ) {
                 has_shape = true;
             }
         }

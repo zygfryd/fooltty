@@ -12,7 +12,7 @@ use rune::{
 };
 use term_core::terminal::TermCursorShape;
 
-use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows, cursor_color};
+use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows};
 use crate::input::{
     TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
     on_terminal_wheel,
@@ -79,7 +79,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .ime_purpose(ImePurpose::Terminal);
 
             if cur_vis && cur_shape == TermCursorShape::Block && state.window_focused {
-                g = g.grid_caret(cur_col, cur_row).grid_caret_color(cursor_color());
+                // Keep the grid caret for IME/accessibility, but draw no opaque block over text.
+                g = g.grid_caret(cur_col, cur_row);
             }
 
             let pane_rows = usize::from(total_rows);
@@ -148,9 +149,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             if cur_in_bottom && cur_vis && cur_shape == TermCursorShape::Block && state.window_focused
             {
                 let rel_row = ((cur_row as i32) - bottom_start) as u16;
-                bot_grid = bot_grid
-                    .grid_caret(cur_col, rel_row)
-                    .grid_caret_color(cursor_color());
+                // Keep the grid caret for IME/accessibility, but draw no opaque block over text.
+                bot_grid = bot_grid.grid_caret(cur_col, rel_row);
             }
             bot_grid = attach_pane_interactions(bot_grid, bottom_start, bottom_rows, true);
 

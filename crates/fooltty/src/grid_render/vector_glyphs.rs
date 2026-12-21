@@ -1,6 +1,6 @@
 //! Pixel-snapped cell-fitted vector rendering for block elements (`U+2580..=U+259F`),
 //! shades, box-drawing characters (`U+2500..=U+257F`), Powerline separators (`U+E0B0..=U+E0B3`),
-//! and non-block cursor shapes so adjacent cells meet with zero hairline seams at 1x, 1.5x, and 2x.
+//! and hollow cursor outlines so adjacent cells meet with zero hairline seams at 1x, 1.5x, and 2x.
 
 use rune::{Color, Shape};
 use term_core::terminal::TermCursorShape;
@@ -13,7 +13,8 @@ pub(crate) fn snap(v: f32, scale: f32) -> f32 {
     (v * scale).round() / scale
 }
 
-/// Draw non-solid cursor shapes cleanly on the cell boundary. Returns true if drawn via shape.
+/// Draw cursor shapes cleanly on the cell boundary. Block and hollow cursors are outlines
+/// with an empty interior so the underlying character remains visible. Returns true if drawn.
 pub(crate) fn draw_cursor_shape(
     shape: &mut Shape,
     col: u16,
@@ -37,7 +38,7 @@ pub(crate) fn draw_cursor_shape(
             *shape = std::mem::take(shape).rect([x0, h - beam_w, w, beam_w], color);
             true
         }
-        TermCursorShape::HollowBlock => {
+        TermCursorShape::Block | TermCursorShape::HollowBlock => {
             let s = std::mem::take(shape)
                 .rect([x0, 0.0, w, stroke], color)
                 .rect([x0, h - stroke, w, stroke], color)
@@ -46,7 +47,7 @@ pub(crate) fn draw_cursor_shape(
             *shape = s;
             true
         }
-        TermCursorShape::Block | TermCursorShape::Hidden => false,
+        TermCursorShape::Hidden => false,
     }
 }
 
