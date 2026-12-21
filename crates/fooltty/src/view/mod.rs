@@ -91,6 +91,9 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(menu) = context_menu_overlay(state) {
         root = root.child(menu);
     }
+    if let Some(startup) = modals::startup_password_overlay(state) {
+        root = root.child(startup);
+    }
     root
 }
 

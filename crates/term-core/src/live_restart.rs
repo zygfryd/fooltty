@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::master_key::MasterKey;
 use crate::terminal::VtSnapshot;
 
 /// Complete serializable window & session snapshot carried across an in-place Linux `execve`.
@@ -20,11 +21,15 @@ pub struct LiveRestartState {
     pub split_ratio: f32,
     pub active_tab_id: u64,
     pub next_tab_id: u64,
+    /// Optional named session selected with `--session`; enables session persistence & master key.
+    pub session_name: Option<String>,
     pub runtime_dir: PathBuf,
     pub backing_agent_socket: PathBuf,
     pub managed_agent_pid: Option<i32>,
     pub askpass_listener_fd: Option<RawFd>,
     pub askpass_socket_path: PathBuf,
+    /// Derived in-memory master key carried across the RAM-only memfd live restart.
+    pub master_key: Option<MasterKey>,
     pub tabs: Vec<SavedTabState>,
 }
 
@@ -41,7 +46,7 @@ pub struct SavedTabState {
     pub vt: VtSnapshot,
 }
 
-pub const LIVE_RESTART_FORMAT_VERSION: u32 = 2;
+pub const LIVE_RESTART_FORMAT_VERSION: u32 = 3;
 
 /// Parse `--restore-fd=<N>` from CLI arguments if present.
 pub fn parse_restore_fd_arg(args: &[String]) -> Option<RawFd> {
@@ -207,11 +212,13 @@ mod tests {
             split_ratio: 0.72,
             active_tab_id: 3,
             next_tab_id: 4,
+            session_name: Some("work".into()),
             runtime_dir: PathBuf::from("/tmp/t-1000-1234"),
             backing_agent_socket: PathBuf::from("/tmp/t-1000-1234/agent"),
             managed_agent_pid: Some(5555),
             askpass_listener_fd: Some(9),
             askpass_socket_path: PathBuf::from("/tmp/t-1000-1234/a"),
+            master_key: Some(MasterKey::from_bytes([0x5a; 32])),
             tabs: vec![SavedTabState {
                 tab_id: 3,
                 shell_pid: 4444,
@@ -228,9 +235,14 @@ mod tests {
         assert!(fd >= 0);
         let restored = unsafe { linux::read_state_from_memfd(fd) }.expect("read memfd");
         assert_eq!(restored.active_tab_id, 3);
+        assert_eq!(restored.session_name.as_deref(), Some("work"));
         assert_eq!(restored.sidebar_width, 240.0);
         assert_eq!(restored.tabs.len(), 1);
         assert_eq!(restored.tabs[0].vt.title.as_deref(), Some("live-session"));
         assert!(restored.tabs[0].bell_unread);
+        assert_eq!(
+            restored.master_key.as_ref().map(MasterKey::as_bytes),
+            Some(&[0x5a; 32])
+        );
     }
 }

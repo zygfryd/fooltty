@@ -9,8 +9,8 @@
 use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
 use term_core::ssh_agent::RememberDuration;
 
-use crate::input::{SECURE_INPUT_KEY, sync_focus_for_active_tab};
-use crate::state::{AppState, SecureModalFocus, SshModalFocus};
+use crate::input::{SECURE_INPUT_KEY, STARTUP_PASSWORD_KEY, sync_focus_for_active_tab};
+use crate::state::{AppState, SecureModalFocus, SshModalFocus, StartupModalFocus};
 use crate::view::{chrome, ui_font, ui_font_bold};
 
 /// Centered Secure Input overlay drawn over the active tab's viewport (never stealing focus
@@ -466,6 +466,169 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .fill(Color::srgba_u8(0, 0, 0, 165))
+            .child(card),
+    )
+}
+
+/// Startup password prompt shown on launch until the in-memory master key has been derived.
+pub fn startup_password_overlay(state: &AppState) -> Option<El> {
+    let unlock = state.startup_unlock.as_ref()?;
+    let c = chrome();
+    let focus = unlock.focus;
+    let input_focused = focus == StartupModalFocus::Input;
+    let controls_opacity = 1.0;
+
+    let input_el = text_input(&unlock.password, ui_font(13.5))
+        .key(STARTUP_PASSWORD_KEY)
+        .label("Master password")
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(32.0)
+        .px(10.0)
+        .radius(5.0)
+        .fill(c.input_bg)
+        .border(
+            if input_focused { 2.0 } else { 1.0 },
+            if input_focused { c.key_cyan } else { c.panel_border },
+        )
+        .color(c.text_primary)
+        .placeholder(
+            if unlock.show_plain { "Type password…" } else { "Enter password…" },
+            c.text_muted,
+        )
+        .on_edit(|s: &mut AppState| {
+            &mut s
+                .startup_unlock
+                .as_mut()
+                .expect("startup password modal present")
+                .password
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            s.submit_startup_password();
+            sync_focus_for_active_tab(s, tx);
+        })
+        .secure()
+        .revealed(unlock.show_plain);
+
+    let toggle_focused = focus == StartupModalFocus::ToggleVisibility;
+    let toggle_btn = el()
+        .key("startup-toggle-vis")
+        .h(32.0)
+        .px(8.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(c.input_bg)
+        .border(
+            if toggle_focused { 2.0 } else { 1.0 },
+            if toggle_focused { c.accent } else { c.panel_border },
+        )
+        .opacity(controls_opacity)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if let Some(unlock) = s.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::ToggleVisibility;
+            }
+            s.toggle_startup_password_visibility();
+            sync_focus_for_active_tab(s, tx);
+        })
+        .child(
+            text(if unlock.show_plain { "Hide" } else { "Show" })
+                .font(ui_font(11.5))
+                .color(if toggle_focused { c.text_primary } else { c.text_secondary }),
+        );
+
+    let quit_focused = focus == StartupModalFocus::QuitButton;
+    let quit_btn = el()
+        .key("startup-quit")
+        .h(30.0)
+        .px(12.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(c.danger_bg)
+        .border(
+            if quit_focused { 2.0 } else { 1.0 },
+            if quit_focused { c.text_primary } else { c.danger },
+        )
+        .opacity(controls_opacity)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.quit_from_startup_prompt();
+            tx.close_window();
+        })
+        .child(text("Quit (Esc)").font(ui_font_bold(12.0)).color(c.danger));
+
+    let unlock_focused = focus == StartupModalFocus::UnlockButton;
+    let unlock_btn = el()
+        .key("startup-unlock")
+        .h(30.0)
+        .px(14.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(c.accent_bg)
+        .border(
+            if unlock_focused { 2.0 } else { 1.0 },
+            if unlock_focused { c.text_primary } else { c.accent },
+        )
+        .opacity(controls_opacity)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if let Some(unlock) = s.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::UnlockButton;
+            }
+            s.submit_startup_password();
+            sync_focus_for_active_tab(s, tx);
+        })
+        .child(text("Unlock (Enter)").font(ui_font_bold(12.0)).color(c.text_primary));
+
+    let mut card = col()
+        .key("startup-password-card")
+        .w(480.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(c.panel_bg)
+        .border(1.0, c.key_cyan)
+        .child(
+            text("Master Password")
+                .font(ui_font_bold(14.5))
+                .color(c.key_cyan),
+        )
+        .child(
+            text(
+                "Enter a password to derive the in-memory encryption key. \
+                 The key is never written to disk.",
+            )
+            .font(ui_font(12.5))
+            .color(c.text_secondary)
+            .wrap(),
+        )
+        .child(row().w_full().gap(6.0).items_center().child(input_el).child(toggle_btn));
+
+    if let Some(err) = unlock.error {
+        card = card.child(
+            text(err)
+                .key("startup-password-error")
+                .font(ui_font(11.5))
+                .color(c.danger),
+        );
+    }
+
+    card = card.child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(quit_btn)
+            .child(unlock_btn),
+    );
+
+    Some(
+        el().key("startup-password-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .fill(Color::srgba_u8(0, 0, 0, 220))
+            .on_press(|_: &mut AppState, _: &mut Tx| {})
             .child(card),
     )
 }

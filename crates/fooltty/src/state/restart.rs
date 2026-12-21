@@ -23,9 +23,23 @@ use term_core::live_restart::{LIVE_RESTART_FORMAT_VERSION, SavedTabState};
 impl AppState {
     pub(super) fn restore_from_live_restart(
         &mut self,
-        saved: LiveRestartState,
+        mut saved: LiveRestartState,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
     ) {
+        self.session_name = saved.session_name.clone();
+        if self.session_name.is_some() {
+            if let Some(key) = saved.master_key.take() {
+                self.master_key = Some(key);
+                self.startup_unlock = None;
+                self.modal_last_id = super::ActiveModalId::None;
+            } else {
+                self.master_key = None;
+                self.startup_unlock = Some(super::StartupUnlockState::default());
+            }
+        } else {
+            self.master_key = None;
+            self.startup_unlock = None;
+        }
         self.window_size = saved.window_size;
         self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         self.split_ratio = saved.split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
@@ -178,12 +192,61 @@ impl AppState {
             split_ratio: self.split_ratio,
             active_tab_id: self.active_tab_id,
             next_tab_id: self.next_tab_id,
+            session_name: self.session_name.clone(),
             runtime_dir,
             backing_agent_socket,
             managed_agent_pid,
             askpass_listener_fd,
             askpass_socket_path,
+            master_key: self.master_key.as_ref().cloned(),
             tabs: saved_tabs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use term_core::live_restart::LIVE_RESTART_FORMAT_VERSION;
+    use term_core::master_key::MasterKey;
+
+    use super::*;
+
+    #[test]
+    fn live_restart_restores_master_key_and_skips_startup_prompt() {
+        let mut state = AppState::new_headless_session(80, 24, "work");
+        assert!(state.is_startup_locked());
+
+        let saved = LiveRestartState {
+            version: LIVE_RESTART_FORMAT_VERSION,
+            window_size: (800.0, 600.0),
+            sidebar_width: 216.0,
+            split_ratio: 0.75,
+            active_tab_id: 1,
+            next_tab_id: 2,
+            session_name: Some("work".into()),
+            runtime_dir: PathBuf::from(format!(
+                "/tmp/fooltty-restart-test-{}",
+                std::process::id()
+            )),
+            backing_agent_socket: PathBuf::from("/tmp/fooltty-restart-test-agent"),
+            managed_agent_pid: None,
+            askpass_listener_fd: None,
+            askpass_socket_path: PathBuf::from("/tmp/fooltty-restart-test-askpass"),
+            master_key: Some(MasterKey::from_bytes([0x42; 32])),
+            tabs: Vec::new(),
+        };
+        state.restore_from_live_restart(saved, Arc::new(|| {}));
+
+        assert!(!state.is_startup_locked());
+        assert!(state.startup_unlock.is_none());
+        assert_eq!(state.session_name.as_deref(), Some("work"));
+        assert_eq!(state.window_app_name(), "work");
+        assert_eq!(state.window_title("bash"), "bash — work");
+        assert_eq!(
+            state.master_key.as_ref().map(MasterKey::as_bytes),
+            Some(&[0x42; 32])
+        );
     }
 }

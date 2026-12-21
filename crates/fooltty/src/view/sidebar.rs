@@ -38,7 +38,11 @@ pub fn sidebar_view(state: &AppState) -> El {
     {
         header = header
             .justify_between()
-            .child(text("fooltty").font(ui_font_bold(12.5)).color(c.text_secondary));
+            .child(
+                text(state.window_app_name())
+                    .font(ui_font_bold(12.5))
+                    .color(c.text_secondary),
+            );
     }
     #[cfg(target_os = "macos")]
     {

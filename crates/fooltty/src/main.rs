@@ -1,5 +1,6 @@
-//! `fooltty` binary entrypoint: CLI dispatch (`--askpass`, Linux `--restore-fd=<N>`),
-//! Linux `SIGUSR1` live-restart self-pipe, Rune window lifecycle, and in-place `execve` loop.
+//! `fooltty` binary entrypoint: CLI dispatch (`--askpass`, `--session <name>`,
+//! Linux `--restore-fd=<N>`), Linux `SIGUSR1` live-restart self-pipe, Rune window lifecycle,
+//! and in-place `execve` loop.
 
 mod fonts;
 mod grid_render;
@@ -22,6 +23,7 @@ use state::AppState;
 use view::root_view;
 
 static INITIAL_RESTORE: Mutex<Option<LiveRestartState>> = Mutex::new(None);
+static INITIAL_SESSION: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(target_os = "linux")]
 static PENDING_RESTART_PAYLOAD: Mutex<Option<LiveRestartState>> = Mutex::new(None);
 
@@ -101,11 +103,17 @@ mod sigusr1 {
 fn setup(state: &mut AppState, waker: Waker) {
     #[cfg(target_os = "linux")]
     sigusr1::set_waker(waker.clone());
+    let session = INITIAL_SESSION.lock().unwrap().take();
+    state.set_session_name(session);
     let restored = INITIAL_RESTORE.lock().unwrap().take();
     state.setup_live(waker, restored);
 }
 
 fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
+    if state.is_startup_locked() {
+        sync_focus_for_active_tab(state, tx);
+    }
+
     #[cfg(target_os = "linux")]
     if sigusr1::take() {
         state.pending_live_restart = true;
@@ -139,7 +147,8 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
 
     if changed {
         if let Some(tab) = state.active_tab() {
-            tx.set_title(format!("{} — fooltty", tab.display_title()));
+            let title = state.window_title(&tab.display_title());
+            tx.set_title(title);
         }
         sync_focus_for_active_tab(state, tx);
     }
@@ -160,11 +169,24 @@ pub(crate) fn on_focus(state: &mut AppState, focused: bool, tx: &mut Tx) {
     }
 }
 
-fn run_window(restored: Option<LiveRestartState>) {
+fn app_id_for_session(session: Option<&str>) -> String {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(session) => format!("fooltty.{session}"),
+        None => "fooltty".to_string(),
+    }
+}
+
+fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
     let initial_size = restored
         .as_ref()
         .map_or((1160.0, 760.0), |r| r.window_size);
+    let effective_session = session
+        .clone()
+        .or_else(|| restored.as_ref().and_then(|r| r.session_name.clone()));
+    let app_id = app_id_for_session(effective_session.as_deref());
+    rune::set_app_id("fooltty");
     *INITIAL_RESTORE.lock().unwrap() = restored;
+    *INITIAL_SESSION.lock().unwrap() = session;
 
     let mut spec = AppSpec::new("fooltty", initial_size, AppState::new_live, root_view);
     spec.min_size = Some((480.0, 300.0));
@@ -175,11 +197,39 @@ fn run_window(restored: Option<LiveRestartState>) {
     spec.on_key = Some(on_modifier_key);
 
     App::new(spec)
+        .app_id(app_id)
         .modifier_keys()
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)
         .on_focus(on_focus)
         .run();
+}
+
+fn parse_session_arg(args: &[String]) -> Result<Option<String>, String> {
+    let mut session = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        let value = if arg == "--session" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--session requires a session name".to_string())?;
+            i += 2;
+            value
+        } else if let Some(value) = arg.strip_prefix("--session=") {
+            i += 1;
+            value
+        } else {
+            i += 1;
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value.starts_with("--") {
+            return Err("--session requires a non-empty session name".into());
+        }
+        session = Some(value.to_string());
+    }
+    Ok(session)
 }
 
 fn main() {
@@ -190,6 +240,14 @@ fn main() {
         let code = run_askpass_helper(&args[2..]);
         std::process::exit(code);
     }
+
+    let session_name = match parse_session_arg(&args) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("fooltty: {err}");
+            std::process::exit(2);
+        }
+    };
 
     // Section 9: Linux live restart restore via `--restore-fd=<N>`.
     #[cfg(target_os = "linux")]
@@ -212,7 +270,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     loop {
-        run_window(restored.take());
+        run_window(restored.take(), session_name.clone());
         if let Some(restart_state) = PENDING_RESTART_PAYLOAD.lock().unwrap().take() {
             match term_core::live_restart::linux::write_state_to_memfd(&restart_state) {
                 Ok(memfd) => {
@@ -233,5 +291,5 @@ fn main() {
     }
 
     #[cfg(not(target_os = "linux"))]
-    run_window(restored);
+    run_window(restored, session_name);
 }

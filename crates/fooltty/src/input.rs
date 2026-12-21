@@ -13,17 +13,28 @@ use term_core::ssh_agent::RememberDuration;
 
 use crate::state::{
     ActiveModalId, AppState, ContextMenuState, SecureModalFocus, SshModalFocus,
-    click_count_to_selection_kind, local_xy_to_grid_pos,
+    StartupModalFocus, click_count_to_selection_kind, local_xy_to_grid_pos,
 };
 
 pub const TERMINAL_FOCUS_KEY: &str = "terminal-viewport";
 pub const SEARCH_INPUT_KEY: &str = "search-input";
 pub const SECURE_INPUT_KEY: &str = "secure-input";
+pub const STARTUP_PASSWORD_KEY: &str = "startup-password-input";
 
 /// Keep keyboard focus synchronized with the active tab's overlay state so macOS
 /// `EnableSecureEventInput` activates ONLY while the Secure Input field itself is focused
 /// (after its 0.5s grace period) and releases immediately on tab switch, button focus, or dismiss.
 pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
+    if let Some(unlock) = &state.startup_unlock {
+        if !state.is_modal_in_grace() && unlock.focus == StartupModalFocus::Input {
+            if tx.focused() != Some(STARTUP_PASSWORD_KEY) {
+                tx.focus(STARTUP_PASSWORD_KEY, false);
+            }
+        } else if tx.focused() == Some(STARTUP_PASSWORD_KEY) {
+            tx.blur();
+        }
+        return;
+    }
     let want_secure_field = !state.is_modal_in_grace()
         && state.secure_modal_focus == SecureModalFocus::Input
         && state
@@ -69,7 +80,14 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
 
-    // 2. Enforce 0.5-second input grace period whenever a modal overlay has just stolen focus.
+    // 2. The startup password prompt blocks all shortcuts and terminal input until unlocked.
+    if state.is_startup_locked() {
+        state.sync_modal_transition();
+        sync_focus_for_active_tab(state, tx);
+        return handle_startup_password_key(state, ev, tx);
+    }
+
+    // 3. Enforce 0.5-second input grace period whenever a modal overlay has just stolen focus.
     state.sync_modal_transition();
     if state.is_modal_in_grace() {
         sync_focus_for_active_tab(state, tx);
@@ -460,6 +478,112 @@ fn handle_ssh_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
                 }
                 SshModalFocus::RememberGroup => {}
             }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Keyboard navigation & activation inside the startup password prompt:
+/// - `Tab` / `Shift+Tab`: cycles Input -> Show/Hide -> Quit -> Unlock
+/// - `Esc`: quits without deriving a key
+/// - `Enter`: submits when focused on Input/Unlock; activates other focused buttons
+/// - While Input is focused, all other keys pass through so Rune's text_input handles typing.
+fn handle_startup_password_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.focused() == Some(STARTUP_PASSWORD_KEY)
+        && let Some(unlock) = state.startup_unlock.as_mut()
+    {
+        unlock.focus = StartupModalFocus::Input;
+    }
+    let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
+    let focus = state.startup_unlock.as_ref().map_or(StartupModalFocus::Input, |u| u.focus);
+
+    match &ev.key {
+        Key::Escape => {
+            state.quit_from_startup_prompt();
+            tx.close_window();
+            return true;
+        }
+        Key::Tab if plain => {
+            if let Some(unlock) = state.startup_unlock.as_mut() {
+                unlock.focus = unlock.focus.cycle(if ev.mods.shift { -1 } else { 1 });
+            }
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        Key::Enter if plain => {
+            match focus {
+                StartupModalFocus::ToggleVisibility => state.toggle_startup_password_visibility(),
+                StartupModalFocus::QuitButton => {
+                    state.quit_from_startup_prompt();
+                    tx.close_window();
+                }
+                StartupModalFocus::Input | StartupModalFocus::UnlockButton => {
+                    state.submit_startup_password();
+                }
+            }
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        _ => {}
+    }
+
+    if focus == StartupModalFocus::Input {
+        return false;
+    }
+
+    match &ev.key {
+        Key::Text(s) if plain && s == " " => {
+            match focus {
+                StartupModalFocus::ToggleVisibility => state.toggle_startup_password_visibility(),
+                StartupModalFocus::QuitButton => {
+                    state.quit_from_startup_prompt();
+                    tx.close_window();
+                }
+                StartupModalFocus::UnlockButton => state.submit_startup_password(),
+                StartupModalFocus::Input => {}
+            }
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Left if plain => {
+            if let Some(unlock) = state.startup_unlock.as_mut() {
+                unlock.focus = match unlock.focus {
+                    StartupModalFocus::Input | StartupModalFocus::ToggleVisibility => {
+                        StartupModalFocus::UnlockButton
+                    }
+                    StartupModalFocus::QuitButton => StartupModalFocus::ToggleVisibility,
+                    StartupModalFocus::UnlockButton => StartupModalFocus::QuitButton,
+                };
+            }
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Right if plain => {
+            if let Some(unlock) = state.startup_unlock.as_mut() {
+                unlock.focus = match unlock.focus {
+                    StartupModalFocus::Input | StartupModalFocus::ToggleVisibility => {
+                        StartupModalFocus::QuitButton
+                    }
+                    StartupModalFocus::QuitButton => StartupModalFocus::UnlockButton,
+                    StartupModalFocus::UnlockButton => StartupModalFocus::Input,
+                };
+            }
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Up if plain => {
+            if let Some(unlock) = state.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::Input;
+            }
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Down if plain => {
+            if let Some(unlock) = state.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::UnlockButton;
+            }
+            sync_focus_for_active_tab(state, tx);
             true
         }
         _ => true,

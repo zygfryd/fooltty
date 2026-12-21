@@ -14,6 +14,7 @@ use term_core::askpass::{
     ensure_askpass_helper_script, generate_tab_token, window_runtime_dir,
 };
 use term_core::live_restart::LiveRestartState;
+use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
 use term_core::ssh_agent::{
     BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue,
@@ -48,9 +49,54 @@ pub const MODAL_GRACE_SECS: f64 = 0.5;
 pub enum ActiveModalId {
     #[default]
     None,
+    StartupPassword,
     SshSign { tab_id: u64, req_id: u64 },
     Askpass { tab_id: u64, req_id: u64 },
     Termios { tab_id: u64 },
+}
+
+/// Focused interactive widget inside the startup password modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupModalFocus {
+    #[default]
+    Input,
+    ToggleVisibility,
+    QuitButton,
+    UnlockButton,
+}
+
+impl StartupModalFocus {
+    const ORDER: [Self; 4] = [
+        Self::Input,
+        Self::ToggleVisibility,
+        Self::QuitButton,
+        Self::UnlockButton,
+    ];
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
+        Self::ORDER[next]
+    }
+}
+
+/// Startup password modal state; present until the master key has been derived.
+pub struct StartupUnlockState {
+    pub password: TextEdit,
+    pub show_plain: bool,
+    pub focus: StartupModalFocus,
+    pub error: Option<&'static str>,
+}
+
+impl Default for StartupUnlockState {
+    fn default() -> Self {
+        Self {
+            password: TextEdit::new(""),
+            show_plain: false,
+            focus: StartupModalFocus::Input,
+            error: None,
+        }
+    }
 }
 
 /// Focused interactive widget inside the SSH Signature Request modal.
@@ -149,6 +195,8 @@ pub struct AppState {
     pub active_tab_id: u64,
     pub next_tab_id: u64,
 
+    /// Optional `--session` name; when absent, session persistence and master-key prompt are off.
+    pub session_name: Option<String>,
     pub window_size: (f32, f32),
     pub scale: f32,
     pub observed_window: std::cell::Cell<(f32, f32, f32)>,
@@ -194,6 +242,10 @@ pub struct AppState {
     pub ssh_hub: Option<SshAgentHub>,
     pub waker: Option<Waker>,
 
+    // Startup password / in-memory master key (never serialized or written to disk)
+    pub master_key: Option<MasterKey>,
+    pub startup_unlock: Option<StartupUnlockState>,
+
     // Live restart coordination (Linux)
     pub pending_live_restart: bool,
     pub pty_drain_pending: bool,
@@ -238,11 +290,26 @@ impl AppState {
         s
     }
 
+    /// Construct an unlocked headless `AppState` for UI tests unrelated to startup unlock.
+    #[cfg(test)]
+    pub fn new_headless_unlocked(cols: u16, rows: u16) -> Self {
+        Self::new_headless(cols, rows)
+    }
+
+    /// Construct a named-session headless `AppState` (startup password required, no disk use).
+    #[cfg(test)]
+    pub fn new_headless_session(cols: u16, rows: u16, session: &str) -> Self {
+        let mut s = Self::new_headless(cols, rows);
+        s.set_session_name(Some(session.to_string()));
+        s
+    }
+
     fn new_empty(headless_no_pty: bool) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab_id: 0,
             next_tab_id: 1,
+            session_name: None,
             window_size: (1160.0, 760.0),
             scale: 1.0,
             observed_window: std::cell::Cell::new((1160.0, 760.0, 1.0)),
@@ -273,6 +340,8 @@ impl AppState {
             askpass_server: None,
             ssh_hub: None,
             waker: None,
+            master_key: None,
+            startup_unlock: None,
             pending_live_restart: false,
             pty_drain_pending: false,
             should_close_window: false,
@@ -288,8 +357,46 @@ impl AppState {
         }
     }
 
+    /// Configure the optional named session. Named sessions require a startup password and
+    /// enable the in-memory master key; unnamed sessions skip the prompt and persistence.
+    pub fn set_session_name(&mut self, name: Option<String>) {
+        let name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let changed = self.session_name != name;
+        self.session_name = name;
+        if changed {
+            self.master_key = None;
+            self.startup_unlock = None;
+        }
+        if self.session_name.is_some() && self.master_key.is_none() {
+            self.startup_unlock = Some(StartupUnlockState::default());
+        } else if self.session_name.is_none() {
+            self.master_key = None;
+            self.startup_unlock = None;
+        }
+    }
+
+    /// Name shown as the application name in the window title and sidebar header.
+    pub fn window_app_name(&self) -> &str {
+        self.session_name.as_deref().unwrap_or("fooltty")
+    }
+
+    /// Window title for the active tab: `<tab> — <session-or-app-name>`.
+    pub fn window_title(&self, tab_title: &str) -> String {
+        format!("{tab_title} — {}", self.window_app_name())
+    }
+
+    /// Whether the startup password prompt is still blocking the app.
+    pub fn is_startup_locked(&self) -> bool {
+        self.startup_unlock.is_some()
+    }
+
     /// Identity of the highest-priority modal overlay currently visible on the active tab.
     pub fn active_modal_id(&self) -> ActiveModalId {
+        if self.startup_unlock.is_some() {
+            return ActiveModalId::StartupPassword;
+        }
         let Some(tab) = self.active_tab() else {
             return ActiveModalId::None;
         };
@@ -318,7 +425,13 @@ impl AppState {
             return false;
         }
         self.modal_last_id = current;
-        if current == ActiveModalId::None {
+        if current == ActiveModalId::StartupPassword {
+            if let Some(unlock) = self.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::Input;
+            }
+            // The app starts on this prompt; do not delay the first keystrokes.
+            self.modal_grace_until = 0.0;
+        } else if current == ActiveModalId::None {
             self.modal_grace_until = 0.0;
         } else {
             self.ssh_modal_focus = SshModalFocus::RememberGroup;
@@ -880,6 +993,43 @@ impl AppState {
         self.poke_scrollbar();
     }
 
+    /// Toggle plaintext visibility of the startup password field.
+    pub fn toggle_startup_password_visibility(&mut self) {
+        if let Some(unlock) = self.startup_unlock.as_mut() {
+            unlock.show_plain = !unlock.show_plain;
+        }
+    }
+
+    /// Derive and retain the in-memory master key from the startup password, then dismiss the
+    /// startup prompt. Empty passwords are rejected.
+    pub fn submit_startup_password(&mut self) {
+        if self.session_name.is_none() {
+            self.startup_unlock = None;
+            return;
+        }
+        let Some(unlock) = self.startup_unlock.as_mut() else {
+            return;
+        };
+        if unlock.password.text.is_empty() {
+            unlock.error = Some("Enter a password to continue");
+            unlock.focus = StartupModalFocus::Input;
+            return;
+        }
+        let password = Zeroizing::new(unlock.password.text.clone());
+        unlock.password.replace_text("");
+        unlock.error = None;
+        let key = MasterKey::derive(&password);
+        self.master_key = Some(key);
+        self.startup_unlock = None;
+        self.modal_last_id = ActiveModalId::None;
+        self.modal_grace_until = 0.0;
+    }
+
+    /// Dismiss the startup prompt and request window close without deriving a key.
+    pub fn quit_from_startup_prompt(&mut self) {
+        self.should_close_window = true;
+    }
+
     /// Submit active tab's Secure Input overlay (either front queued askpass or local PTY termios).
     pub fn submit_secure_input(&mut self) {
         let Some(tab) = self.active_tab_mut() else {
@@ -964,6 +1114,9 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        // Wipe the in-memory key/password promptly on shutdown.
+        self.master_key = None;
+        self.startup_unlock = None;
         // Ensure tabs & servers drop before removing runtime_dir.
         self.tabs.clear();
         self.askpass_server = None;
