@@ -274,12 +274,10 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         if is_copy {
             if let Some(sel) = state.active_tab().and_then(|t| t.engine.selected_text()) {
                 tx.copy(sel);
-                return true;
             }
-            // On macOS, if no selection, Cmd+C doesn't fall through as Ctrl+C; consume cleanly.
-            if is_mac {
-                return true;
-            }
+            // Consume the shortcut even when there is no selection so it never falls
+            // through to handle_terminal_key() and becomes a literal Ctrl+C (0x03).
+            return true;
         }
 
         // Paste: Ctrl+Shift+V (Linux) or Cmd+V (macOS)
