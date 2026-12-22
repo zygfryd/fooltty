@@ -68,7 +68,7 @@ struct RestoredSession {
 
 struct SessionRestoreJob {
     session: String,
-    state_home: Option<PathBuf>,
+    state_home: PathBuf,
     restore_existing_tabs: bool,
     password: Zeroizing<String>,
     cols: u16,
@@ -121,111 +121,109 @@ fn perform_session_restore(
 
     let mut session_lock = None;
     let mut tabs = Vec::new();
-    if let Some(state_home) = state_home {
-        match acquire_session_lock(&state_home, session) {
-            Ok(lock) => session_lock = Some(lock),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                return Err("Session is already open in another window");
-            }
-            Err(err) => {
-                eprintln!("fooltty: warning: could not acquire session lock: {err}");
-            }
+    match acquire_session_lock(&state_home, session) {
+        Ok(lock) => session_lock = Some(lock),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            return Err("Session is already open in another window");
         }
-        if cancel.load(Ordering::Relaxed) {
+        Err(err) => {
+            eprintln!("fooltty: warning: could not acquire session lock: {err}");
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Session restore cancelled");
+    }
+    if let Err(err) = ensure_or_verify_session_verifier(&state_home, session, &key) {
+        eprintln!("fooltty: {err}");
+        return Err("Incorrect password or corrupted scrollback history");
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Session restore cancelled");
+    }
+    if restore_existing_tabs {
+        if tx
+            .send(SessionRestoreMsg::Stage(StartupRestoreStage::Restoring))
+            .is_err()
+        {
             return Err("Session restore cancelled");
         }
-        if let Err(err) = ensure_or_verify_session_verifier(&state_home, session, &key) {
-            eprintln!("fooltty: {err}");
-            return Err("Incorrect password or corrupted scrollback history");
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Session restore cancelled");
-        }
-        if restore_existing_tabs {
-            if tx
-                .send(SessionRestoreMsg::Stage(StartupRestoreStage::Restoring))
-                .is_err()
-            {
+        wake();
+        for tab_id in list_session_tab_ids_in(&state_home, session) {
+            if cancel.load(Ordering::Relaxed) {
                 return Err("Session restore cancelled");
             }
-            wake();
-            for tab_id in list_session_tab_ids_in(&state_home, session) {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Session restore cancelled");
-                }
-                let loaded = load_tab_history_within_limit(
-                    &state_home,
-                    session,
-                    tab_id,
-                    &key,
-                    SCROLLBACK_RESTORE_MAX_BYTES,
-                );
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Session restore cancelled");
-                }
-                if !loaded.failed_chunk_ids.is_empty() {
-                    eprintln!(
-                        "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
-                        loaded.failed_chunk_ids
-                    );
-                }
-                let mut engine = TerminalEngine::new(cols, rows);
-                let mut transition = Zeroizing::new(Vec::new());
-                if !loaded.bytes.is_empty() {
-                    let _ = engine.feed(loaded.bytes.as_slice());
-                }
-                let alt_text = engine
-                    .is_alt_screen()
-                    .then(|| Zeroizing::new(snapshot_screen_text(&engine)));
-                if alt_text.is_some() || !loaded.bytes.is_empty() {
-                    engine.reset_input_parser();
-                    let mut reset = String::from(
-                        "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
-                    );
-                    let cols = engine.cols();
-                    for col in (9..=cols).step_by(8) {
-                        reset.push_str(&format!("\x1b[{col}G\x1bH"));
-                    }
-                    transition.extend_from_slice(reset.as_bytes());
-                    let _ = engine.feed(reset.as_bytes());
-                    if let Some(text) = alt_text {
-                        // Preserve the last visible alternate-screen frame instead of dropping it.
-                        transition.extend_from_slice(b"\x1b[2J\x1b[H");
-                        transition.extend_from_slice(text.as_bytes());
-                        let _ = engine.feed(b"\x1b[2J\x1b[H");
-                        let _ = engine.feed(text.as_bytes());
-                    }
-                    engine.set_title(None);
-                    engine.set_osc7_cwd(None);
-                }
-                // Leave restored content visible; start the new shell on a fresh bottom line.
-                let rows = engine.rows();
-                let ready = if bottom_row_has_content(&engine, rows) {
-                    format!("\x1b[{rows};1H\r\n")
-                } else {
-                    format!("\x1b[{rows};1H")
-                };
-                transition.extend_from_slice(ready.as_bytes());
-                let _ = engine.feed(ready.as_bytes());
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Session restore cancelled");
-                }
-                let next_chunk_id = match loaded.max_chunk_id.checked_add(1) {
-                    Some(next_id) => Some(next_id),
-                    None => {
-                        eprintln!(
-                            "fooltty: scrollback chunk id space exhausted for tab {tab_id}"
-                        );
-                        None
-                    }
-                };
-                tabs.push(RestoredTab {
-                    tab_id,
-                    engine,
-                    next_chunk_id,
-                    transition,
-                });
+            let loaded = load_tab_history_within_limit(
+                &state_home,
+                session,
+                tab_id,
+                &key,
+                SCROLLBACK_RESTORE_MAX_BYTES,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Session restore cancelled");
             }
+            if !loaded.failed_chunk_ids.is_empty() {
+                eprintln!(
+                    "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
+                    loaded.failed_chunk_ids
+                );
+            }
+            let mut engine = TerminalEngine::new(cols, rows);
+            let mut transition = Zeroizing::new(Vec::new());
+            if !loaded.bytes.is_empty() {
+                let _ = engine.feed(loaded.bytes.as_slice());
+            }
+            let alt_text = engine
+                .is_alt_screen()
+                .then(|| Zeroizing::new(snapshot_screen_text(&engine)));
+            if alt_text.is_some() || !loaded.bytes.is_empty() {
+                engine.reset_input_parser();
+                let mut reset = String::from(
+                    "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
+                );
+                let cols = engine.cols();
+                for col in (9..=cols).step_by(8) {
+                    reset.push_str(&format!("\x1b[{col}G\x1bH"));
+                }
+                transition.extend_from_slice(reset.as_bytes());
+                let _ = engine.feed(reset.as_bytes());
+                if let Some(text) = alt_text {
+                    // Preserve the last visible alternate-screen frame instead of dropping it.
+                    transition.extend_from_slice(b"\x1b[2J\x1b[H");
+                    transition.extend_from_slice(text.as_bytes());
+                    let _ = engine.feed(b"\x1b[2J\x1b[H");
+                    let _ = engine.feed(text.as_bytes());
+                }
+                engine.set_title(None);
+                engine.set_osc7_cwd(None);
+            }
+            // Leave restored content visible; start the new shell on a fresh bottom line.
+            let rows = engine.rows();
+            let ready = if bottom_row_has_content(&engine, rows) {
+                format!("\x1b[{rows};1H\r\n")
+            } else {
+                format!("\x1b[{rows};1H")
+            };
+            transition.extend_from_slice(ready.as_bytes());
+            let _ = engine.feed(ready.as_bytes());
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Session restore cancelled");
+            }
+            let next_chunk_id = match loaded.max_chunk_id.checked_add(1) {
+                Some(next_id) => Some(next_id),
+                None => {
+                    eprintln!(
+                        "fooltty: scrollback chunk id space exhausted for tab {tab_id}"
+                    );
+                    None
+                }
+            };
+            tabs.push(RestoredTab {
+                tab_id,
+                engine,
+                next_chunk_id,
+                transition,
+            });
         }
     }
     Ok(RestoredSession {
@@ -264,16 +262,26 @@ impl AppState {
                 });
             if let Some(key) = saved.master_key.take() {
                 let mut locked = true;
+                let mut lock_error = "Session is already open in another window";
                 if let Some(lock) = inherited_lock.take() {
                     self.session_lock = Some(lock);
-                } else if let Some(session) = self.session_name.clone()
-                    && let Ok(state_home) = self.history_state_home()
-                {
-                    match term_core::scrollback_store::acquire_session_lock(&state_home, &session) {
-                        Ok(lock) => self.session_lock = Some(lock),
+                } else if let Some(session) = self.session_name.clone() {
+                    match self.history_state_home() {
+                        Ok(state_home) => {
+                            match term_core::scrollback_store::acquire_session_lock(
+                                &state_home, &session,
+                            ) {
+                                Ok(lock) => self.session_lock = Some(lock),
+                                Err(err) => {
+                                    eprintln!("fooltty: failed to lock session: {err}");
+                                    locked = false;
+                                }
+                            }
+                        }
                         Err(err) => {
-                            eprintln!("fooltty: failed to lock session: {err}");
+                            eprintln!("fooltty: failed to resolve session state home: {err}");
                             locked = false;
+                            lock_error = "Session storage directory unavailable";
                         }
                     }
                 }
@@ -285,7 +293,7 @@ impl AppState {
                     self.master_key = None;
                     self.startup_unlock = Some(super::StartupUnlockState {
                         requires_confirmation,
-                        error: Some("Session is already open in another window"),
+                        error: Some(lock_error),
                         ..super::StartupUnlockState::default()
                     });
                 }
@@ -403,7 +411,7 @@ impl AppState {
         let Some(session) = self.session_name.clone() else {
             return Ok(());
         };
-        let state_home = self.history_state_home().ok();
+        let state_home = self.history_state_home()?;
         let restore_existing_tabs = self.tabs.is_empty();
         let (cols, rows, _) = self.compute_grid_dims();
         let wake: Arc<dyn Fn() + Send + Sync> = match &self.waker {
@@ -791,5 +799,53 @@ mod tests {
         let reacquired = acquire_session_lock(&base, "work").unwrap();
         drop(reacquired);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn named_session_unlock_fails_when_state_home_unavailable() {
+        let mut state = AppState::new_headless_session(80, 24, "work");
+        state.scrollback_state_home = Some(PathBuf::new());
+        if let Some(unlock) = state.startup_unlock.as_mut() {
+            unlock.password.replace_text("secret");
+            unlock.confirm_password.replace_text("secret");
+        }
+        state.submit_startup_password();
+        assert!(state.master_key.is_none());
+        assert!(state.session_restore.is_none());
+        let unlock = state.startup_unlock.as_ref().expect("startup prompt stays open");
+        assert!(unlock.restore_stage.is_none());
+        assert_eq!(unlock.error, Some("Failed to start session restore"));
+    }
+
+    #[test]
+    fn live_restart_fails_closed_when_state_home_unavailable() {
+        let mut state = AppState::new_headless_named_empty(80, 24, "work");
+        state.scrollback_state_home = Some(PathBuf::new());
+        let saved = LiveRestartState {
+            version: LIVE_RESTART_FORMAT_VERSION,
+            window_size: (800.0, 600.0),
+            sidebar_width: 216.0,
+            split_ratio: 0.75,
+            active_tab_id: 1,
+            next_tab_id: 2,
+            session_name: Some("work".into()),
+            runtime_dir: PathBuf::from(format!(
+                "/tmp/fooltty-restart-nohome-{}",
+                std::process::id()
+            )),
+            backing_agent_socket: PathBuf::from("/tmp/fooltty-restart-nohome-agent"),
+            managed_agent_pid: None,
+            askpass_listener_fd: None,
+            askpass_socket_path: PathBuf::from("/tmp/fooltty-restart-nohome-askpass"),
+            session_lock_fd: None,
+            master_key: Some(MasterKey::from_bytes([0x42; 32])),
+            tabs: Vec::new(),
+        };
+        state.restore_from_live_restart(saved, Arc::new(|| {}));
+
+        assert!(state.master_key.is_none());
+        assert!(state.session_lock.is_none());
+        let unlock = state.startup_unlock.as_ref().expect("startup prompt shown");
+        assert_eq!(unlock.error, Some("Session storage directory unavailable"));
     }
 }

@@ -465,7 +465,11 @@ impl AppState {
 
     fn history_state_home(&self) -> io::Result<PathBuf> {
         match &self.scrollback_state_home {
-            Some(path) => Ok(path.clone()),
+            Some(path) if !path.as_os_str().is_empty() => Ok(path.clone()),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "session state home is empty",
+            )),
             None => scrollback_store::xdg_state_home(),
         }
     }
