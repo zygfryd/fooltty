@@ -1,16 +1,14 @@
 //! Background scrollback persistence writer.
 //!
-//! All active-chunk buffering, rotation, zstd compression, AES-128-GCM encryption, disk writes,
-//! pruning, and closed-tab deletion run on a dedicated worker thread so the UI thread never
-//! performs persistence I/O or crypto. The command queue is bounded and save failures use
-//! exponential backoff so a broken disk cannot spin the worker or grow memory without bound.
+//! Output is compressed and AES-128-CTR encrypted incrementally on a worker thread and appended
+//! directly to the active chunk file. No chunk is rewritten from scratch and no per-flush frames
+//! are used. Chunks rotate at 10 MB of uncompressed input. The command queue is bounded and
+//! failures back off instead of spinning.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, SyncSender, TrySendError,
-};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,15 +17,19 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::master_key::MasterKey;
 use crate::scrollback_store::{
-    SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, derive_tab_key, next_chunk_id_in,
-    prune_old_chunks_with_key, remove_tab_history_in, rotation_split_point, save_chunk_file,
-    tab_history_chunk_path_in,
+    SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
+    create_chunk_writer, derive_tab_key, next_chunk_id_in, prune_old_chunks_with_keys,
+    remove_tab_history_in, tab_history_chunk_path_in, write_chunk_mac,
 };
 
-pub const SCROLLBACK_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const SCROLLBACK_QUEUE_DEPTH: usize = 256;
-const MAX_BUFFER_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
+const MAX_PENDING_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const ZSTD_LEVEL: i32 = 3;
+
+type ErrorSlot = Arc<Mutex<Option<String>>>;
+type TabKey = (String, u64);
 
 enum Cmd {
     Register {
@@ -56,32 +58,27 @@ enum Cmd {
     },
 }
 
-use std::sync::mpsc::Sender;
-
-type ErrorSlot = Arc<Mutex<Option<String>>>;
-
 struct TabWriter {
     state_home: PathBuf,
     session: String,
     tab_id: u64,
     key: Zeroizing<[u8; 16]>,
+    mac_key: Zeroizing<[u8; 32]>,
     chunk_id: u64,
-    buf: Vec<u8>,
-    dirty: bool,
-    last_save: Option<Instant>,
+    chunk_uncompressed: usize,
+    encoder: Option<zstd::stream::write::Encoder<'static, ChunkEncryptWriter>>,
+    pending_prefix: Zeroizing<Vec<u8>>,
+    retry_buf: Zeroizing<Vec<u8>>,
     next_retry: Option<Instant>,
     retry_backoff: Duration,
-    pending_prefix: Zeroizing<Vec<u8>>,
 }
 
 impl Drop for TabWriter {
     fn drop(&mut self) {
-        self.buf.zeroize();
         self.pending_prefix.zeroize();
+        self.retry_buf.zeroize();
     }
 }
-
-type TabKey = (String, u64);
 
 fn note_error(slot: &ErrorSlot, message: impl Into<String>) {
     let message = message.into();
@@ -92,184 +89,225 @@ fn note_error(slot: &ErrorSlot, message: impl Into<String>) {
     *guard = Some(message);
 }
 
-fn clear_error(slot: &ErrorSlot) {
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-}
-
 fn mark_failure(tab: &mut TabWriter, slot: &ErrorSlot, message: impl Into<String>) {
     note_error(slot, message);
-    tab.dirty = true;
+    // Drop any partially-written zstd stream and move to a fresh chunk on retry.
+    let _ = tab.encoder.take();
+    tab.chunk_uncompressed = 0;
+    if let Some(next_id) = tab.chunk_id.checked_add(1) {
+        tab.chunk_id = next_id;
+    }
     let now = Instant::now();
     tab.next_retry = Some(now + tab.retry_backoff);
     tab.retry_backoff = (tab.retry_backoff * 2).min(MAX_RETRY_BACKOFF);
 }
 
-fn mark_success(tab: &mut TabWriter, slot: &ErrorSlot) {
-    tab.dirty = false;
-    tab.last_save = Some(Instant::now());
-    tab.next_retry = None;
-    tab.retry_backoff = SCROLLBACK_FLUSH_INTERVAL;
-    clear_error(slot);
-}
-
-fn rotate_completed(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
-    let mut ok = true;
-    while let Some(split) = rotation_split_point(&tab.buf, SCROLLBACK_CHUNK_MAX_BYTES) {
-        let Some(next_id) = tab.chunk_id.checked_add(1) else {
-            mark_failure(tab, slot, "scrollback chunk id space exhausted");
-            return false;
-        };
-        let rest = tab.buf.split_off(split);
-        let mut chunk = std::mem::replace(&mut tab.buf, rest);
+fn finish_encoder(tab: &mut TabWriter) -> io::Result<()> {
+    if let Some(encoder) = tab.encoder.take() {
+        let writer = encoder.finish()?;
+        let tag = writer.mac_tag();
+        let ct_len = writer.ciphertext_len();
+        writer.finish()?;
         let path =
             tab_history_chunk_path_in(&tab.state_home, &tab.session, tab.tab_id, tab.chunk_id);
-        if let Err(err) = save_chunk_file(
-            &path,
-            &tab.key,
-            &tab.session,
-            tab.tab_id,
-            tab.chunk_id,
-            &chunk,
-        ) {
-            mark_failure(tab, slot, format!("failed to save scrollback chunk: {err}"));
-            chunk.extend_from_slice(&tab.buf);
-            let mut old_tail = std::mem::replace(&mut tab.buf, chunk);
-            old_tail.zeroize();
-            ok = false;
-            break;
-        }
-        chunk.zeroize();
-        tab.chunk_id = next_id;
-        prune_old_chunks_with_key(
-            &tab.state_home,
-            &tab.session,
-            tab.tab_id,
-            &tab.key,
-            SCROLLBACK_RESTORE_MAX_BYTES,
-        );
+        write_chunk_mac(&path, ct_len, &tag)?;
     }
-    if tab.buf.is_empty() && ok {
-        tab.dirty = false;
-    }
-    ok
+    tab.chunk_uncompressed = 0;
+    Ok(())
 }
 
-fn save_active(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
-    if !tab.dirty || tab.buf.is_empty() {
-        return true;
+fn choose_write_len(data: &[u8], remaining: usize) -> usize {
+    let limit = remaining.min(data.len()).max(1);
+    if limit == data.len() {
+        return limit;
     }
-    if !rotate_completed(tab, slot) {
-        return false;
-    }
-    if tab.buf.is_empty() {
-        return true;
-    }
-    if tab.buf.len() >= SCROLLBACK_CHUNK_MAX_BYTES {
-        mark_failure(tab, slot, "scrollback chunk exceeds rotation limit");
-        return false;
+    data[..limit]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|rel| rel + 1)
+        .filter(|&boundary| boundary >= limit / 2)
+        .unwrap_or(limit)
+}
+
+fn ensure_encoder(tab: &mut TabWriter) -> io::Result<()> {
+    if tab.encoder.is_some() {
+        return Ok(());
     }
     let path = tab_history_chunk_path_in(&tab.state_home, &tab.session, tab.tab_id, tab.chunk_id);
-    match save_chunk_file(
+    let writer = create_chunk_writer(
         &path,
         &tab.key,
+        &tab.mac_key,
         &tab.session,
         tab.tab_id,
         tab.chunk_id,
-        &tab.buf,
-    ) {
-        Ok(()) => {
-            mark_success(tab, slot);
-            true
+    )?;
+    let encoder = zstd::stream::write::Encoder::new(writer, ZSTD_LEVEL)?;
+    tab.encoder = Some(encoder);
+    tab.chunk_uncompressed = 0;
+    Ok(())
+}
+
+fn rotate_chunk(tab: &mut TabWriter) -> Result<(), String> {
+    finish_encoder(tab).map_err(|err| format!("failed to finish scrollback chunk: {err}"))?;
+    let Some(next_id) = tab.chunk_id.checked_add(1) else {
+        return Err("scrollback chunk id space exhausted".into());
+    };
+    tab.chunk_id = next_id;
+    prune_old_chunks_with_keys(
+        &tab.state_home,
+        &tab.session,
+        tab.tab_id,
+        &tab.key,
+        &tab.mac_key,
+        SCROLLBACK_RESTORE_MAX_BYTES,
+    );
+    Ok(())
+}
+
+fn write_stream(tab: &mut TabWriter, data: &[u8]) -> Result<(), (usize, String)> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if tab.chunk_uncompressed >= SCROLLBACK_CHUNK_MAX_BYTES
+            && let Err(msg) = rotate_chunk(tab)
+        {
+            return Err((pos, msg));
         }
-        Err(err) => {
-            mark_failure(tab, slot, format!("failed to save scrollback chunk: {err}"));
-            false
+        if let Err(err) = ensure_encoder(tab) {
+            return Err((pos, format!("failed to open scrollback chunk: {err}")));
         }
+        let remaining = SCROLLBACK_CHUNK_MAX_BYTES.saturating_sub(tab.chunk_uncompressed);
+        if remaining == 0 {
+            if let Err(msg) = rotate_chunk(tab) {
+                return Err((pos, msg));
+            }
+            continue;
+        }
+        let take = choose_write_len(&data[pos..], remaining);
+        let slice = &data[pos..pos + take];
+        let result = (|| -> io::Result<()> {
+            {
+                let encoder = tab.encoder.as_mut().expect("encoder opened above");
+                encoder.write_all(slice)?;
+                encoder.flush()?;
+            }
+            let (ct_len, tag) = {
+                let writer = tab
+                    .encoder
+                    .as_ref()
+                    .expect("encoder opened above")
+                    .get_ref();
+                (writer.ciphertext_len(), writer.mac_tag())
+            };
+            let path = tab_history_chunk_path_in(
+                &tab.state_home,
+                &tab.session,
+                tab.tab_id,
+                tab.chunk_id,
+            );
+            write_chunk_mac(&path, ct_len, &tag)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            return Err((pos, format!("failed to write scrollback chunk: {err}")));
+        }
+        pos += take;
+        tab.chunk_uncompressed += take;
+        if tab.chunk_uncompressed >= SCROLLBACK_CHUNK_MAX_BYTES
+            && let Err(msg) = rotate_chunk(tab)
+        {
+            return Err((pos, msg));
+        }
+    }
+    Ok(())
+}
+
+fn keep_tail(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    if bytes.len() > MAX_PENDING_BYTES {
+        Zeroizing::new(bytes[bytes.len() - MAX_PENDING_BYTES..].to_vec())
+    } else {
+        Zeroizing::new(bytes.to_vec())
     }
 }
 
-fn append_bytes(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
+fn queue_or_write(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
     if bytes.is_empty() {
         return;
     }
     if !tab.pending_prefix.is_empty() {
         let mut prefix = std::mem::take(&mut *tab.pending_prefix);
-        if tab.buf.is_empty() {
-            tab.buf = prefix;
-        } else {
-            prefix.extend_from_slice(&tab.buf);
-            let mut old_buf = std::mem::replace(&mut tab.buf, prefix);
-            old_buf.zeroize();
-        }
-        tab.dirty = true;
-    }
-    if tab.buf.len() >= MAX_BUFFER_BYTES {
+        prefix.extend_from_slice(&bytes);
         bytes.zeroize();
-        mark_failure(
-            tab,
-            slot,
-            "scrollback log buffer full while persistence is failing; dropping output",
-        );
+        bytes = prefix;
+    }
+    let mut combined = Zeroizing::new(bytes);
+    if !tab.retry_buf.is_empty() {
+        let mut merged = std::mem::take(&mut *tab.retry_buf);
+        merged.extend_from_slice(&combined);
+        combined.zeroize();
+        combined = Zeroizing::new(merged);
+    }
+    if combined.len() > MAX_PENDING_BYTES {
+        let keep_from = combined.len() - MAX_PENDING_BYTES;
+        let trimmed = combined.split_off(keep_from);
+        combined.zeroize();
+        combined = Zeroizing::new(trimmed);
+        note_error(slot, "scrollback pending buffer exceeded limit; dropping oldest output");
+    }
+    if tab.next_retry.is_some_and(|retry| Instant::now() < retry) {
+        tab.retry_buf = combined;
         return;
     }
-    if tab.buf.is_empty() {
-        tab.buf = bytes;
-    } else {
-        tab.buf.extend_from_slice(&bytes);
-        bytes.zeroize();
-    }
-    tab.dirty = true;
-    if tab.next_retry.is_none_or(|t| Instant::now() >= t) {
-        let _ = rotate_completed(tab, slot);
+    match write_stream(tab, combined.as_slice()) {
+        Ok(()) => {
+            combined.zeroize();
+            tab.next_retry = None;
+            tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+        }
+        Err((committed, message)) => {
+            mark_failure(tab, slot, message);
+            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+        }
     }
 }
 
-fn next_save_timeout(tabs: &HashMap<TabKey, TabWriter>) -> Duration {
-    let mut timeout = Duration::from_secs(60);
-    let now = Instant::now();
-    for tab in tabs.values() {
-        if !tab.dirty || tab.buf.is_empty() {
-            continue;
-        }
-        if let Some(retry) = tab.next_retry {
-            timeout = timeout.min(retry.saturating_duration_since(now));
-            continue;
-        }
-        match tab.last_save {
-            None => return Duration::ZERO,
-            Some(last) => {
-                let due = SCROLLBACK_FLUSH_INTERVAL.saturating_sub(now.saturating_duration_since(last));
-                timeout = timeout.min(due);
-            }
-        }
-    }
-    timeout
-}
-
-fn save_due(
-    tabs: &mut HashMap<TabKey, TabWriter>,
-    force: bool,
-    slot: &ErrorSlot,
-) -> bool {
+fn retry_due(tabs: &mut HashMap<TabKey, TabWriter>, force: bool, slot: &ErrorSlot) -> bool {
     let mut ok = true;
     let now = Instant::now();
     for tab in tabs.values_mut() {
-        if !tab.dirty || tab.buf.is_empty() {
+        if tab.retry_buf.is_empty() {
             continue;
         }
         if !force && tab.next_retry.is_some_and(|retry| now < retry) {
             continue;
         }
-        let due = force
-            || tab.last_save.is_none_or(|last| {
-                now.saturating_duration_since(last) >= SCROLLBACK_FLUSH_INTERVAL
-            });
-        if due {
-            ok &= save_active(tab, slot);
+        let combined = Zeroizing::new(std::mem::take(&mut *tab.retry_buf));
+        match write_stream(tab, combined.as_slice()) {
+            Ok(()) => {
+                tab.next_retry = None;
+                tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+            }
+            Err((committed, message)) => {
+                mark_failure(tab, slot, message);
+                tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+                ok = false;
+            }
         }
     }
     ok
+}
+
+fn next_timeout(tabs: &HashMap<TabKey, TabWriter>) -> Duration {
+    let now = Instant::now();
+    let mut timeout = Duration::from_secs(60);
+    for tab in tabs.values() {
+        if !tab.retry_buf.is_empty()
+            && let Some(retry) = tab.next_retry
+        {
+            timeout = timeout.min(retry.saturating_duration_since(now));
+        }
+    }
+    timeout
 }
 
 fn process_cmd(
@@ -289,6 +327,9 @@ fn process_cmd(
             initial_prefix,
         } => {
             let key = derive_tab_key(&master, &session, tab_id);
+            let mac_key = crate::scrollback_store::derive_tab_mac_key_for_worker(
+                &master, &session, tab_id,
+            );
             let chunk_id = match start_chunk_id {
                 Some(id) => Some(id),
                 None => next_chunk_id_in(&state_home, &session, tab_id),
@@ -297,11 +338,12 @@ fn process_cmd(
                 note_error(slot, "scrollback chunk id space exhausted");
                 return false;
             };
-            prune_old_chunks_with_key(
+            prune_old_chunks_with_keys(
                 &state_home,
                 &session,
                 tab_id,
                 &key,
+                &mac_key,
                 SCROLLBACK_RESTORE_MAX_BYTES,
             );
             let tab = TabWriter {
@@ -309,13 +351,14 @@ fn process_cmd(
                 session: session.clone(),
                 tab_id,
                 key,
+                mac_key,
                 chunk_id,
-                buf: Vec::new(),
-                dirty: false,
-                last_save: None,
-                next_retry: None,
-                retry_backoff: SCROLLBACK_FLUSH_INTERVAL,
+                chunk_uncompressed: 0,
+                encoder: None,
                 pending_prefix: initial_prefix,
+                retry_buf: Zeroizing::new(Vec::new()),
+                next_retry: None,
+                retry_backoff: INITIAL_RETRY_BACKOFF,
             };
             tabs.insert((session, tab_id), tab);
         }
@@ -326,10 +369,11 @@ fn process_cmd(
         } => {
             let raw = std::mem::take(&mut *bytes);
             if let Some(tab) = tabs.get_mut(&(session, tab_id)) {
-                append_bytes(tab, raw, slot);
+                queue_or_write(tab, raw, slot);
             } else {
                 let mut raw = raw;
                 raw.zeroize();
+                note_error(slot, "scrollback append for unregistered tab");
             }
         }
         Cmd::RemoveTab {
@@ -341,11 +385,19 @@ fn process_cmd(
             remove_tab_history_in(&state_home, &session, tab_id);
         }
         Cmd::Flush { ack } => {
-            ok = save_due(tabs, true, slot);
+            ok = retry_due(tabs, true, slot);
             let _ = ack.send(ok);
         }
         Cmd::Shutdown { ack } => {
-            ok = save_due(tabs, true, slot);
+            ok = retry_due(tabs, true, slot);
+            for tab in tabs.values_mut() {
+                if tab.encoder.is_some()
+                    && let Err(err) = finish_encoder(tab)
+                {
+                    note_error(slot, format!("failed to finish scrollback chunk: {err}"));
+                    ok = false;
+                }
+            }
             tabs.clear();
             if let Some(ack) = ack {
                 let _ = ack.send(ok);
@@ -360,7 +412,7 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot) {
     let mut tabs: HashMap<TabKey, TabWriter> = HashMap::new();
     let mut should_stop = false;
     while !should_stop {
-        let timeout = next_save_timeout(&tabs);
+        let timeout = next_timeout(&tabs);
         let first = match rx.recv_timeout(timeout) {
             Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
@@ -381,7 +433,7 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot) {
             let _ = ok;
         }
         if !should_stop {
-            let _ = save_due(&mut tabs, false, &slot);
+            let _ = retry_due(&mut tabs, false, &slot);
         }
     }
     tabs.clear();
@@ -454,7 +506,7 @@ impl ScrollbackSender {
         }
     }
 
-    /// Wait for all previously queued appends/removals to be flushed to disk.
+    /// Wait for all previously queued appends/removals and retries to complete.
     pub fn flush_sync(&self) -> bool {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Flush { ack: tx }).is_err() {
@@ -511,5 +563,27 @@ impl ScrollbackWriter {
 impl Drop for ScrollbackWriter {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_write_len_prefers_newline_boundaries() {
+        let data = b"aaaa\nbbbbbbbbbb";
+        assert_eq!(choose_write_len(data, 8), 5);
+        let data = b"aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(choose_write_len(data, 8), 8);
+        assert_eq!(choose_write_len(b"short", 100), 5);
+    }
+
+    #[test]
+    fn keep_tail_is_bounded() {
+        let huge = vec![7u8; MAX_PENDING_BYTES + 10];
+        let kept = keep_tail(&huge);
+        assert_eq!(kept.len(), MAX_PENDING_BYTES);
+        assert!(kept.iter().all(|&b| b == 7));
     }
 }

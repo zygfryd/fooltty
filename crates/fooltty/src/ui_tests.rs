@@ -1351,9 +1351,7 @@ fn window_app_id_combines_fooltty_and_optional_session() {
 
 #[test]
 fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not() {
-    use term_core::scrollback_store::{
-        chunk_aad, decrypt_and_decompress, derive_tab_key, load_chunk_file,
-    };
+    use term_core::scrollback_store::{derive_tab_key, load_chunk_plaintext};
 
     let base = std::env::temp_dir().join(format!(
         "fooltty-session-history-test-{}",
@@ -1411,25 +1409,18 @@ fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not
     assert_ne!(*key1, *key2);
 
     let raw1 = std::fs::read(&path1).unwrap();
+    assert_eq!(raw1[0], term_core::scrollback_store::SCROLLBACK_FILE_VERSION);
     assert!(!raw1.windows(10).any(|w| w == b"persisted "));
-    let plaintext1 = load_chunk_file(&path1, &key1, "work-1", tab1, 1)
+    let plaintext1 = load_chunk_plaintext(&path1, master, "work-1", tab1, 1)
         .expect("decrypt tab 1 history");
     assert!(String::from_utf8_lossy(&plaintext1).contains("persisted line one"));
-    let aad1 = chunk_aad("work-1", tab1, 1);
-    assert_eq!(
-        &*decrypt_and_decompress(&key1, &aad1, &raw1).unwrap(),
-        &*plaintext1
-    );
+    let wrong_master = term_core::master_key::MasterKey::from_bytes([0x55; 32]);
     assert!(
-        load_chunk_file(&path1, &key2, "work-1", tab1, 1).is_err(),
-        "a different tab key must not decrypt this tab's history"
-    );
-    assert!(
-        load_chunk_file(&path1, &key1, "work-1", tab1, 2).is_err(),
-        "a chunk id swap must not authenticate"
+        load_chunk_plaintext(&path1, &wrong_master, "work-1", tab1, 1).is_err(),
+        "a different password/key must not decrypt this tab's history"
     );
 
-    let plaintext2 = load_chunk_file(&path2, &key2, "work-1", tab2, 1)
+    let plaintext2 = load_chunk_plaintext(&path2, master, "work-1", tab2, 1)
         .expect("decrypt tab 2 history");
     assert!(
         String::from_utf8_lossy(&plaintext2).contains("second tab history"),
@@ -1455,7 +1446,7 @@ fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not
 #[test]
 fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     use term_core::scrollback_store::{
-        derive_tab_key, load_chunk_file, max_chunk_id_in, tab_history_chunk_path_in,
+        derive_tab_key, load_chunk_plaintext, max_chunk_id_in, tab_history_chunk_path_in,
     };
 
     let base = std::env::temp_dir().join(format!(
@@ -1528,7 +1519,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
         restored_text.contains("OLD SCROLLBACK MARKER"),
         "existing history should be restored: {restored_text:?} old_plain={:?} chunks={:?}",
         String::from_utf8_lossy(
-            &load_chunk_file(&old_chunk_path, &old_key, session, tab_id, old_max).unwrap()
+            &load_chunk_plaintext(&old_chunk_path, state.master_key.as_ref().unwrap(), session, tab_id, old_max).unwrap()
         ),
         term_core::scrollback_store::list_chunks_in(&base, session, tab_id)
     );
@@ -1579,16 +1570,14 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     let new_max = max_chunk_id_in(&base, session, tab_id);
     assert_eq!(new_max, old_max + 1, "new scrollback opens a fresh chunk file");
     let new_chunk_path = tab_history_chunk_path_in(&base, session, tab_id, new_max);
-    let new_plain =
-        load_chunk_file(&new_chunk_path, &new_key, session, tab_id, new_max).unwrap();
+    let new_plain = load_chunk_plaintext(&new_chunk_path, restored.master_key.as_ref().unwrap(), session, tab_id, new_max).unwrap();
     let new_text = String::from_utf8_lossy(&new_plain);
     assert!(new_text.contains("NEW SCROLLBACK MARKER"));
     assert!(
         !new_text.contains("OLD SCROLLBACK MARKER"),
         "old restored scrollback must not be re-logged into the new chunk"
     );
-    let old_plain =
-        load_chunk_file(&old_chunk_path, &old_key, session, tab_id, old_max).unwrap();
+    let old_plain = load_chunk_plaintext(&old_chunk_path, state.master_key.as_ref().unwrap(), session, tab_id, old_max).unwrap();
     let old_text = String::from_utf8_lossy(&old_plain);
     assert!(old_text.contains("OLD SCROLLBACK MARKER"));
     assert!(!old_text.contains("NEW SCROLLBACK MARKER"));

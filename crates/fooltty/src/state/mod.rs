@@ -16,7 +16,9 @@ use term_core::askpass::{
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
-use term_core::scrollback_store::{self, tab_history_path_in, verify_session_key};
+use term_core::scrollback_store::{
+    self, ensure_or_verify_session_verifier, tab_history_path_in,
+};
 use term_core::scrollback_writer::{ScrollbackSender, ScrollbackWriter};
 use term_core::ssh_agent::{
     BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue,
@@ -1266,8 +1268,10 @@ impl AppState {
         let key = MasterKey::derive(&password);
         if let Some(session) = self.session_name.clone()
             && let Ok(state_home) = self.history_state_home()
-            && verify_session_key(&state_home, &session, &key).is_err()
+            && let Err(err) =
+                ensure_or_verify_session_verifier(&state_home, &session, &key)
         {
+            eprintln!("fooltty: {err}");
             if let Some(unlock) = self.startup_unlock.as_mut() {
                 unlock.error = Some("Incorrect password or corrupted scrollback history");
                 unlock.focus = StartupModalFocus::Input;

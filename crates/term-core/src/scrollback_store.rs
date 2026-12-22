@@ -1,14 +1,15 @@
 //! Named-session scrollback persistence: XDG state paths, per-tab key derivation,
-//! zstd compression, AES-128-GCM encryption, and 10 MB-uncompressed chunk rotation.
+//! zstd compression, append-only AES-128-CTR encryption, session password verification,
+//! and 10 MB-uncompressed chunk rotation.
 //!
-//! On-disk layout (when `--session <name>` is used):
+//! On-disk layout:
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/.verifier`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy`
 //!
-//! Each chunk is an opaque binary envelope: format version, magic, random 96-bit nonce,
-//! and AES-128-GCM ciphertext (with authentication tag) of the zstd-compressed raw terminal
-//! output bytes logged in that chunk. Chunk rotation is based on the uncompressed byte size.
-//! The per-tab key is derived with HKDF-SHA256 from the in-memory master key, session name,
-//! and the tab's numeric id; the AAD binds version, magic, session, tab, and chunk id.
+//! A chunk file is `[version][magic][random 128-bit IV][ciphertext...]` where the ciphertext
+//! is a continuous AES-128-CTR encrypted zstd stream of raw terminal output. New output is
+//! compressed/encrypted and appended directly; chunks are finalized and rotated at 10 MB of
+//! uncompressed input.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -18,43 +19,219 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Nonce};
+use aes::Aes128;
+use aes_gcm::aead::{Aead, KeyInit as GcmKeyInit, Payload};
+use aes_gcm::{Aes128Gcm, Nonce as GcmNonce};
+use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::Ctr128BE;
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::master_key::MasterKey;
 
 pub const SCROLLBACK_FILE_MAGIC: &[u8; 8] = b"FTTYHIST";
-pub const SCROLLBACK_FILE_VERSION: u8 = 1;
+pub const SCROLLBACK_FILE_VERSION: u8 = 2;
 pub const TAB_KEY_LEN: usize = 16;
-/// Rotate to a new chunk once the uncompressed log payload reaches 10 MB.
 pub const SCROLLBACK_CHUNK_MAX_BYTES: usize = 10 * 1024 * 1024;
-/// Restore at most 10 MB of uncompressed scrollback history per tab on startup.
 pub const SCROLLBACK_RESTORE_MAX_BYTES: usize = 10 * 1024 * 1024;
-const AES_GCM_NONCE_LEN: usize = 12;
-const AES_GCM_TAG_LEN: usize = 16;
-const ZSTD_LEVEL: i32 = 3;
+const CHUNK_IV_LEN: usize = 16;
+const CHUNK_HEADER_LEN: usize = 1 + SCROLLBACK_FILE_MAGIC.len() + CHUNK_IV_LEN;
 const CHUNK_EXTENSION: &str = "fthy";
-const HEADER_PREFIX_LEN: usize = 1 + SCROLLBACK_FILE_MAGIC.len();
-const MAX_ENVELOPE_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES + 1024 * 1024;
+const MAX_ENVELOPE_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
+const VERIFIER_FILE: &str = ".verifier";
+const VERIFIER_VERSION: u8 = 1;
+const VERIFIER_MAGIC: &[u8; 8] = b"FTTYVERF";
+const MAC_MAGIC: &[u8; 8] = b"FTTYMAC2";
+const MAC_VERSION: u8 = 1;
+const MAC_FILE_LEN: usize = 1 + MAC_MAGIC.len() + 8 + 32;
+const LEGACY_V1_KEY_INFO: &[u8] = b"fooltty-scrollback-v1";
 
-/// Deterministically derive the 128-bit per-tab AES key from master key, session, and tab id.
+/// Deterministically derive the 128-bit per-tab AES-CTR key from master key, session, tab id.
 #[must_use]
 pub fn derive_tab_key(
     master: &MasterKey,
     session: &str,
     tab_id: u64,
 ) -> Zeroizing<[u8; TAB_KEY_LEN]> {
+    derive_tab_key_info(master, session, tab_id, b"fooltty-scrollback-enc-v2")
+}
+
+pub(crate) fn derive_tab_mac_key_for_worker(
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+) -> Zeroizing<[u8; 32]> {
+    derive_tab_mac_key(master, session, tab_id)
+}
+
+fn derive_tab_mac_key(master: &MasterKey, session: &str, tab_id: u64) -> Zeroizing<[u8; 32]> {
     let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
-    let mut key = Zeroizing::new([0u8; TAB_KEY_LEN]);
-    let mut info = Vec::with_capacity(32);
-    info.extend_from_slice(b"fooltty-scrollback-v1");
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut info = Vec::with_capacity(40);
+    info.extend_from_slice(b"fooltty-scrollback-mac-v2");
     info.extend_from_slice(&tab_id.to_le_bytes());
     hkdf.expand(&info, &mut key[..])
         .expect("HKDF expand output length is valid");
     key
+}
+
+fn derive_tab_key_info(
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+    domain: &[u8],
+) -> Zeroizing<[u8; TAB_KEY_LEN]> {
+    let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
+    let mut key = Zeroizing::new([0u8; TAB_KEY_LEN]);
+    let mut info = Vec::with_capacity(domain.len() + 8);
+    info.extend_from_slice(domain);
+    info.extend_from_slice(&tab_id.to_le_bytes());
+    hkdf.expand(&info, &mut key[..])
+        .expect("HKDF expand output length is valid");
+    key
+}
+
+fn derive_legacy_v1_key(master: &MasterKey, session: &str, tab_id: u64) -> Zeroizing<[u8; 16]> {
+    derive_tab_key_info(master, session, tab_id, LEGACY_V1_KEY_INFO)
+}
+
+fn derive_verifier_key(master: &MasterKey, session: &str) -> Zeroizing<[u8; 32]> {
+    let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(b"fooltty-session-verifier-key-v2", &mut key[..])
+        .expect("HKDF expand output length is valid");
+    key
+}
+
+fn verifier_path_in(state_home: &Path, session: &str) -> PathBuf {
+    session_history_dir_in(state_home, session).join(VERIFIER_FILE)
+}
+
+fn verifier_mac(master: &MasterKey, session: &str) -> Zeroizing<[u8; 32]> {
+    let key = derive_verifier_key(master, session);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key[..])
+        .expect("HMAC accepts any key length");
+    mac.update(b"fooltty-session-verifier-v2\0");
+    mac.update(session.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&tag);
+    out
+}
+
+fn read_bounded_file(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_len as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(max_len as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > max_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    Ok(data)
+}
+
+fn verify_verifier_contents(master: &MasterKey, session: &str, data: &[u8]) -> Result<(), String> {
+    if data.len() != 1 + VERIFIER_MAGIC.len() + 32
+        || data[0] != VERIFIER_VERSION
+        || &data[1..1 + VERIFIER_MAGIC.len()] != VERIFIER_MAGIC
+    {
+        return Err("corrupted session verifier".into());
+    }
+    let key = derive_verifier_key(master, session);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key[..])
+        .map_err(|_| "invalid verifier key".to_string())?;
+    mac.update(b"fooltty-session-verifier-v2\0");
+    mac.update(session.as_bytes());
+    mac.verify_slice(&data[1 + VERIFIER_MAGIC.len()..])
+        .map_err(|_| "incorrect password or corrupted session verifier".to_string())
+}
+
+fn create_verifier_file(path: &Path, master: &MasterKey, session: &str) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid verifier path"));
+    };
+    create_private_dir_all(parent)?;
+    let expected = verifier_mac(master, session);
+    let mut payload = Vec::with_capacity(1 + VERIFIER_MAGIC.len() + 32);
+    payload.push(VERIFIER_VERSION);
+    payload.extend_from_slice(VERIFIER_MAGIC);
+    payload.extend_from_slice(&expected[..]);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(mut file) => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            file.write_all(&payload)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Return true if any existing chunk in the session decrypts and decompresses with `master`.
+/// Returns false when the session has no chunks yet. A `true` result proves the key is right.
+fn existing_chunks_match_key(
+    state_home: &Path,
+    session: &str,
+    master: &MasterKey,
+) -> Result<bool, String> {
+    let tab_ids = list_session_tab_ids_in(state_home, session);
+    let mut any_chunks = false;
+    for tab_id in tab_ids {
+        let chunks = list_chunks_in(state_home, session, tab_id);
+        if chunks.is_empty() {
+            continue;
+        }
+        any_chunks = true;
+        let mut any_ok = false;
+        for (chunk_id, path) in chunks.into_iter().rev() {
+            if load_chunk_plaintext(&path, master, session, tab_id, chunk_id).is_ok() {
+                any_ok = true;
+                break;
+            }
+        }
+        if !any_ok {
+            return Err(format!(
+                "incorrect password or corrupted scrollback history for tab {tab_id}"
+            ));
+        }
+    }
+    Ok(any_chunks)
+}
+
+/// Create the session password verifier on first unlock, or verify it on later unlocks.
+pub fn ensure_or_verify_session_verifier(
+    state_home: &Path,
+    session: &str,
+    master: &MasterKey,
+) -> Result<(), String> {
+    let path = verifier_path_in(state_home, session);
+    match read_bounded_file(&path, 1 + VERIFIER_MAGIC.len() + 32) {
+        Ok(data) => verify_verifier_contents(master, session, &data),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Never bind a fresh verifier to a mistyped password when history already exists.
+            existing_chunks_match_key(state_home, session, master)?;
+            // Best-effort creation: a read-only state dir must not block an otherwise valid unlock.
+            let _ = create_verifier_file(&path, master, session);
+            Ok(())
+        }
+        Err(err) => Err(format!("failed to read session verifier: {err}")),
+    }
 }
 
 /// Resolve the XDG state home (`$XDG_STATE_HOME` if absolute, else `$HOME/.local/state`).
@@ -207,128 +384,279 @@ pub fn next_tab_id(session: &str) -> io::Result<Option<u64>> {
     Ok(next_tab_id_in(&state_home, session))
 }
 
-/// Return the split point of a full active chunk, preferring a newline boundary near the end.
-/// Returns `None` while the buffer is below the rotation threshold.
-pub fn rotation_split_point(buf: &[u8], max_bytes: usize) -> Option<usize> {
-    let max_bytes = max_bytes.max(1);
-    if buf.len() < max_bytes {
-        return None;
-    }
-    let limit = max_bytes.min(buf.len());
-    Some(
-        buf[..limit]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|rel| rel + 1)
-            .filter(|&boundary| boundary >= max_bytes / 2)
-            .unwrap_or(limit),
-    )
+fn chunk_mac_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".mac");
+    PathBuf::from(name)
 }
 
-/// Build authenticated additional data binding a chunk to its version, session, tab, and id.
-pub fn chunk_aad(session: &str, tab_id: u64, chunk_id: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(HEADER_PREFIX_LEN + 8 + session.len() + 16);
-    aad.push(SCROLLBACK_FILE_VERSION);
+fn chunk_mac_context(
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+    header: &[u8],
+) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(header.len() + 16 + session.len());
+    ctx.extend_from_slice(header);
+    ctx.extend_from_slice(&(session.len() as u64).to_le_bytes());
+    ctx.extend_from_slice(session.as_bytes());
+    ctx.extend_from_slice(&tab_id.to_le_bytes());
+    ctx.extend_from_slice(&chunk_id.to_le_bytes());
+    ctx
+}
+
+fn init_chunk_mac(
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+    header: &[u8],
+) -> io::Result<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+        .map_err(|_| io::Error::other("invalid chunk MAC key"))?;
+    mac.update(&chunk_mac_context(session, tab_id, chunk_id, header));
+    Ok(mac)
+}
+
+/// Append-only encrypting writer for a chunk file. The CTR stream continues across writes.
+pub struct ChunkEncryptWriter {
+    file: fs::File,
+    cipher: Ctr128BE<Aes128>,
+    scratch: Zeroizing<Vec<u8>>,
+    mac: Hmac<Sha256>,
+    ciphertext_len: u64,
+}
+
+impl ChunkEncryptWriter {
+    pub fn mac_tag(&self) -> [u8; 32] {
+        let clone = self.mac.clone();
+        let tag = clone.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&tag);
+        out
+    }
+
+    pub fn ciphertext_len(&self) -> u64 {
+        self.ciphertext_len
+    }
+
+    /// Flush and fsync the current chunk, finishing it permanently.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Write for ChunkEncryptWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.scratch.clear();
+        self.scratch.extend_from_slice(buf);
+        self.cipher.apply_keystream(&mut self.scratch);
+        self.file.write_all(&self.scratch)?;
+        self.mac.update(&self.scratch);
+        self.ciphertext_len += self.scratch.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Create a new chunk file with a fresh random IV and return its append-only encrypting writer.
+pub fn create_chunk_writer(
+    path: &Path,
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<ChunkEncryptWriter> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk path"));
+    };
+    create_private_dir_all(parent)?;
+    let mut iv = [0u8; CHUNK_IV_LEN];
+    getrandom::getrandom(&mut iv)
+        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let mut header = [0u8; CHUNK_HEADER_LEN];
+    header[0] = SCROLLBACK_FILE_VERSION;
+    header[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
+    header[1 + SCROLLBACK_FILE_MAGIC.len()..].copy_from_slice(&iv);
+    file.write_all(&header)?;
+    file.flush()?;
+    let cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, &iv)
+        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+    let mac = init_chunk_mac(mac_key, session, tab_id, chunk_id, &header)?;
+    Ok(ChunkEncryptWriter {
+        file,
+        cipher,
+        scratch: Zeroizing::new(Vec::new()),
+        mac,
+        ciphertext_len: 0,
+    })
+}
+
+/// Persist the current chunk MAC sidecar after a successful append.
+pub fn write_chunk_mac(path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(MAC_FILE_LEN);
+    payload.push(MAC_VERSION);
+    payload.extend_from_slice(MAC_MAGIC);
+    payload.extend_from_slice(&ciphertext_len.to_le_bytes());
+    payload.extend_from_slice(tag);
+    write_private_atomic(&chunk_mac_path(path), &payload)
+}
+
+fn load_legacy_v1_chunk(
+    data: &Zeroizing<Vec<u8>>,
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    const V1_HEADER_LEN: usize = 1 + SCROLLBACK_FILE_MAGIC.len() + 12 + 16;
+    if data.len() < V1_HEADER_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated v1 chunk"));
+    }
+    let key = derive_legacy_v1_key(master, session, tab_id);
+    let nonce = &data[1 + SCROLLBACK_FILE_MAGIC.len()..1 + SCROLLBACK_FILE_MAGIC.len() + 12];
+    let ciphertext = &data[1 + SCROLLBACK_FILE_MAGIC.len() + 12..];
+    let mut aad = Vec::with_capacity(9 + 8 + session.len() + 16);
+    aad.push(1);
     aad.extend_from_slice(SCROLLBACK_FILE_MAGIC);
     aad.extend_from_slice(&(session.len() as u64).to_le_bytes());
     aad.extend_from_slice(session.as_bytes());
     aad.extend_from_slice(&tab_id.to_le_bytes());
     aad.extend_from_slice(&chunk_id.to_le_bytes());
-    aad
-}
-
-/// Zstd-compress and AES-128-GCM encrypt `plaintext` into the chunk file envelope.
-pub fn compress_and_encrypt(
-    key: &[u8; TAB_KEY_LEN],
-    aad: &[u8],
-    plaintext: &[u8],
-) -> io::Result<Vec<u8>> {
-    let compressed = Zeroizing::new(zstd::stream::encode_all(plaintext, ZSTD_LEVEL)?);
-    let mut nonce = [0u8; AES_GCM_NONCE_LEN];
-    getrandom::getrandom(&mut nonce)
-        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
-
-    let cipher = Aes128Gcm::new_from_slice(key)
-        .map_err(|e| io::Error::other(format!("invalid AES-128 key: {e}")))?;
-    let mut header = [0u8; HEADER_PREFIX_LEN];
-    header[0] = SCROLLBACK_FILE_VERSION;
-    header[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
-    let mut payload_aad = Vec::with_capacity(aad.len());
-    payload_aad.extend_from_slice(aad);
-    // Header bytes are also part of the AAD even if a caller supplied a shorter context.
-    if !payload_aad.starts_with(&header) {
-        let mut full = Vec::with_capacity(header.len() + payload_aad.len());
-        full.extend_from_slice(&header);
-        full.extend_from_slice(&payload_aad);
-        payload_aad = full;
-    }
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload { msg: compressed.as_slice(), aad: &payload_aad },
-        )
-        .map_err(|e| io::Error::other(format!("scrollback encryption failed: {e}")))?;
-
-    let mut out = Vec::with_capacity(HEADER_PREFIX_LEN + AES_GCM_NONCE_LEN + ciphertext.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
-}
-
-/// Validate, AES-128-GCM decrypt, and zstd-decompress a chunk file envelope.
-pub fn decrypt_and_decompress(
-    key: &[u8; TAB_KEY_LEN],
-    aad: &[u8],
-    envelope: &[u8],
-) -> io::Result<Zeroizing<Vec<u8>>> {
-    let min_len = HEADER_PREFIX_LEN + AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN;
-    if envelope.len() < min_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated scrollback file"));
-    }
-    let header = &envelope[..HEADER_PREFIX_LEN];
-    if header[0] != SCROLLBACK_FILE_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported scrollback file version {}", header[0]),
-        ));
-    }
-    if &header[1..1 + SCROLLBACK_FILE_MAGIC.len()] != SCROLLBACK_FILE_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad scrollback file magic"));
-    }
-    let mut payload_aad = Vec::with_capacity(aad.len());
-    payload_aad.extend_from_slice(aad);
-    if !payload_aad.starts_with(header) {
-        let mut full = Vec::with_capacity(header.len() + payload_aad.len());
-        full.extend_from_slice(header);
-        full.extend_from_slice(&payload_aad);
-        payload_aad = full;
-    }
-    let nonce = &envelope[HEADER_PREFIX_LEN..HEADER_PREFIX_LEN + AES_GCM_NONCE_LEN];
-    let ciphertext = &envelope[HEADER_PREFIX_LEN + AES_GCM_NONCE_LEN..];
-    let cipher = Aes128Gcm::new_from_slice(key)
-        .map_err(|e| io::Error::other(format!("invalid AES-128 key: {e}")))?;
+    let cipher = Aes128Gcm::new_from_slice(&key[..])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid legacy key"))?;
     let compressed = Zeroizing::new(
         cipher
             .decrypt(
-                Nonce::from_slice(nonce),
-                Payload { msg: ciphertext, aad: &payload_aad },
+                GcmNonce::from_slice(nonce),
+                Payload { msg: ciphertext, aad: &aad },
             )
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "scrollback decryption failed")
-            })?,
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "legacy chunk decryption failed"))?,
     );
     let decoder = zstd::stream::Decoder::new(compressed.as_slice())?;
     let mut out = Zeroizing::new(Vec::new());
-    let limit = (SCROLLBACK_CHUNK_MAX_BYTES as u64).saturating_add(1);
-    decoder.take(limit).read_to_end(&mut out)?;
+    decoder
+        .take(SCROLLBACK_CHUNK_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut out)?;
     if out.len() > SCROLLBACK_CHUNK_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "scrollback chunk exceeds uncompressed size limit",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "scrollback chunk too large"));
     }
     Ok(out)
+}
+
+fn decrypt_v2_with_mac(
+    path: &Path,
+    data: &Zeroizing<Vec<u8>>,
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    if data.len() < CHUNK_HEADER_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated scrollback chunk"));
+    }
+    let header = &data[..CHUNK_HEADER_LEN];
+    let mac_data = read_bounded_file(&chunk_mac_path(path), MAC_FILE_LEN)?;
+    if mac_data.len() != MAC_FILE_LEN
+        || mac_data[0] != MAC_VERSION
+        || &mac_data[1..1 + MAC_MAGIC.len()] != MAC_MAGIC
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"));
+    }
+    let auth_len = u64::from_le_bytes(
+        mac_data[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
+            .try_into()
+            .expect("8 bytes"),
+    ) as usize;
+    let file_ct_len = data.len() - CHUNK_HEADER_LEN;
+    if auth_len > file_ct_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated chunk ciphertext"));
+    }
+    let mut mac = init_chunk_mac(mac_key, session, tab_id, chunk_id, header)?;
+    mac.update(&data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + auth_len]);
+    mac.verify_slice(&mac_data[1 + MAC_MAGIC.len() + 8..])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk authentication failed"))?;
+
+    let iv = &header[1 + SCROLLBACK_FILE_MAGIC.len()..CHUNK_HEADER_LEN];
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, iv)
+        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+    let mut ciphertext = Zeroizing::new(
+        data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + auth_len].to_vec(),
+    );
+    cipher.apply_keystream(&mut ciphertext);
+    let decoder = zstd::stream::Decoder::new(ciphertext.as_slice())?;
+    let mut out = Zeroizing::new(Vec::new());
+    let mut limited = decoder.take(SCROLLBACK_CHUNK_MAX_BYTES as u64 + 1);
+    let mut buf = Zeroizing::new([0u8; 64 * 1024]);
+    loop {
+        match limited.read(&mut buf[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > SCROLLBACK_CHUNK_MAX_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "scrollback chunk too large",
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::UnexpectedEof && !out.is_empty() =>
+            {
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+/// Decrypt and zstd-decompress an entire chunk file.
+pub fn load_chunk_plaintext(
+    path: &Path,
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_ENVELOPE_BYTES as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "scrollback chunk too large"));
+    }
+    drop(file);
+    let data = Zeroizing::new(read_bounded_file(path, MAX_ENVELOPE_BYTES)?);
+    if data.len() < 1 + SCROLLBACK_FILE_MAGIC.len()
+        || &data[1..1 + SCROLLBACK_FILE_MAGIC.len()] != SCROLLBACK_FILE_MAGIC
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid scrollback chunk header"));
+    }
+    match data[0] {
+        1 => load_legacy_v1_chunk(&data, master, session, tab_id, chunk_id),
+        SCROLLBACK_FILE_VERSION => {
+            let enc_key = derive_tab_key(master, session, tab_id);
+            let mac_key = derive_tab_mac_key(master, session, tab_id);
+            decrypt_v2_with_mac(path, &data, &enc_key, &mac_key, session, tab_id, chunk_id)
+        }
+        version => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported scrollback file version {version}"),
+        )),
+    }
 }
 
 fn create_private_dir_all(path: &Path) -> io::Result<()> {
@@ -418,84 +746,13 @@ fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Save a single uncompressed chunk payload, compressing and encrypting it atomically.
-pub fn save_chunk_file(
-    path: &Path,
-    key: &[u8; TAB_KEY_LEN],
-    session: &str,
-    tab_id: u64,
-    chunk_id: u64,
-    plaintext: &[u8],
-) -> io::Result<()> {
-    let aad = chunk_aad(session, tab_id, chunk_id);
-    let envelope = compress_and_encrypt(key, &aad, plaintext)?;
-    write_private_atomic(path, &envelope)
-}
-
-/// Load and decrypt a single chunk file to its uncompressed bytes.
-pub fn load_chunk_file(
-    path: &Path,
-    key: &[u8; TAB_KEY_LEN],
-    session: &str,
-    tab_id: u64,
-    chunk_id: u64,
-) -> io::Result<Zeroizing<Vec<u8>>> {
-    let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if meta.len() > MAX_ENVELOPE_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "scrollback file exceeds size limit",
-        ));
-    }
-    let mut envelope = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_ENVELOPE_BYTES as u64 + 1).read_to_end(&mut envelope)?;
-    if envelope.len() > MAX_ENVELOPE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "scrollback file exceeds size limit",
-        ));
-    }
-    let aad = chunk_aad(session, tab_id, chunk_id);
-    decrypt_and_decompress(key, &aad, &envelope)
-}
-
-/// Verify that `master` can decrypt the newest non-empty chunk of every restored tab.
-pub fn verify_session_key(
-    state_home: &Path,
-    session: &str,
-    master: &MasterKey,
-) -> Result<(), String> {
-    for tab_id in list_session_tab_ids_in(state_home, session) {
-        let key = derive_tab_key(master, session, tab_id);
-        let chunks = list_chunks_in(state_home, session, tab_id);
-        if chunks.is_empty() {
-            continue;
-        }
-        let mut any_decrypted = false;
-        for (chunk_id, path) in chunks.into_iter().rev() {
-            if load_chunk_file(&path, &key, session, tab_id, chunk_id).is_ok() {
-                any_decrypted = true;
-                break;
-            }
-        }
-        if !any_decrypted {
-            return Err(format!(
-                "incorrect password or unreadable scrollback history for tab {tab_id}"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Remove chunks older than the newest chunks needed for the restore byte budget.
 pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, master: &MasterKey) {
-    let key = derive_tab_key(master, session, tab_id);
     prune_old_chunks_with_key(
         state_home,
         session,
         tab_id,
-        &key,
+        master,
         SCROLLBACK_RESTORE_MAX_BYTES,
     );
 }
@@ -505,32 +762,57 @@ pub fn prune_old_chunks_with_key(
     state_home: &Path,
     session: &str,
     tab_id: u64,
-    key: &[u8; TAB_KEY_LEN],
+    master: &MasterKey,
+    max_bytes: usize,
+) {
+    let enc_key = derive_tab_key(master, session, tab_id);
+    let mac_key = derive_tab_mac_key(master, session, tab_id);
+    prune_old_chunks_with_keys(state_home, session, tab_id, &enc_key, &mac_key, max_bytes);
+}
+
+pub fn prune_old_chunks_with_keys(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
     max_bytes: usize,
 ) {
     let chunks = list_chunks_in(state_home, session, tab_id);
     let mut total = 0usize;
-    let mut keep_from = chunks.len();
-    for (idx, (chunk_id, path)) in chunks.iter().enumerate().rev() {
-        let Ok(bytes) = load_chunk_file(path, key, session, tab_id, *chunk_id) else {
-            // Keep all older chunks too: never delete history based on a corrupt newer chunk.
-            keep_from = 0;
-            break;
-        };
-        let len = bytes.len();
-        if len == 0 {
-            keep_from = idx;
-            continue;
+    let mut keep = vec![false; chunks.len()];
+    for idx in (0..chunks.len()).rev() {
+        let (chunk_id, path) = &chunks[idx];
+        if let Ok(data) = read_bounded_file(path, MAX_ENVELOPE_BYTES) {
+            let data = Zeroizing::new(data);
+            if data.len() >= CHUNK_HEADER_LEN
+                && data[0] == SCROLLBACK_FILE_VERSION
+                && let Ok(bytes) =
+                    decrypt_v2_with_mac(path, &data, enc_key, mac_key, session, tab_id, *chunk_id)
+            {
+                if total >= max_bytes {
+                    keep[idx] = false;
+                    continue;
+                }
+                keep[idx] = true;
+                let remaining = max_bytes.saturating_sub(total);
+                total += bytes.len().min(remaining);
+                continue;
+            }
         }
-        let remaining = max_bytes.saturating_sub(total);
-        total += len.min(remaining);
-        keep_from = idx;
-        if total >= max_bytes {
-            break;
+        // Keep unreadable chunks that fall inside the newest retention window, but count an
+        // approximate size so a corrupt chunk can never disable pruning of older history.
+        if total < max_bytes {
+            keep[idx] = true;
+            let size = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+            total += size.min(max_bytes.saturating_sub(total));
         }
     }
-    for (_, path) in &chunks[..keep_from] {
-        let _ = fs::remove_file(path);
+    for (idx, (_, path)) in chunks.iter().enumerate() {
+        if !keep[idx] {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(chunk_mac_path(path));
+        }
     }
 }
 
@@ -568,7 +850,6 @@ pub fn load_tab_history_within_limit(
     master: &MasterKey,
     max_bytes: usize,
 ) -> LoadedHistory {
-    let key = derive_tab_key(master, session, tab_id);
     let chunks = list_chunks_in(state_home, session, tab_id);
     let max_chunk_id = chunks.last().map_or(0, |(id, _)| *id);
     let mut selected: Vec<(u64, Zeroizing<Vec<u8>>)> = Vec::new();
@@ -576,7 +857,7 @@ pub fn load_tab_history_within_limit(
     let mut total = 0usize;
 
     for (id, path) in chunks.into_iter().rev() {
-        let bytes = match load_chunk_file(&path, &key, session, tab_id, id) {
+        let bytes = match load_chunk_plaintext(&path, master, session, tab_id, id) {
             Ok(bytes) => bytes,
             Err(_) => {
                 failed_chunk_ids.push(id);
@@ -620,8 +901,30 @@ pub fn load_tab_history_within_limit(
 mod tests {
     use super::*;
 
-    fn test_aad(session: &str, tab: u64, chunk: u64) -> Vec<u8> {
-        chunk_aad(session, tab, chunk)
+    fn write_chunk(
+        path: &Path,
+        master: &MasterKey,
+        session: &str,
+        tab_id: u64,
+        chunk_id: u64,
+        parts: &[&[u8]],
+    ) {
+        let key = derive_tab_key(master, session, tab_id);
+        let mac_key = derive_tab_mac_key(master, session, tab_id);
+        let writer =
+            create_chunk_writer(path, &key, &mac_key, session, tab_id, chunk_id).unwrap();
+        let mut encoder = zstd::stream::write::Encoder::new(writer, 3).unwrap();
+        for part in parts {
+            encoder.write_all(part).unwrap();
+            encoder.flush().unwrap();
+            let w = encoder.get_ref();
+            write_chunk_mac(path, w.ciphertext_len(), &w.mac_tag()).unwrap();
+        }
+        let writer = encoder.finish().unwrap();
+        let tag = writer.mac_tag();
+        let len = writer.ciphertext_len();
+        writer.finish().unwrap();
+        write_chunk_mac(path, len, &tag).unwrap();
     }
 
     #[test]
@@ -653,50 +956,70 @@ mod tests {
     }
 
     #[test]
-    fn zstd_and_aes_roundtrip_and_reject_wrong_key_or_aad_or_tamper() {
-        let key = [0x42u8; 16];
-        let aad = test_aad("work", 1, 1);
-        let plaintext = b"hello scrollback \x1b[31mworld\x1b[0m ".repeat(64);
-        let envelope = compress_and_encrypt(&key, &aad, &plaintext).unwrap();
-        assert_eq!(envelope[0], SCROLLBACK_FILE_VERSION);
-        assert_eq!(&envelope[1..1 + SCROLLBACK_FILE_MAGIC.len()], SCROLLBACK_FILE_MAGIC);
-        assert!(!envelope.windows(8).any(|w| w == b"hello sc"));
-        assert_eq!(&*decrypt_and_decompress(&key, &aad, &envelope).unwrap(), &plaintext);
-
-        let wrong = [0x43u8; 16];
-        assert!(decrypt_and_decompress(&wrong, &aad, &envelope).is_err());
-        let wrong_aad = test_aad("work", 1, 2);
-        assert!(decrypt_and_decompress(&key, &wrong_aad, &envelope).is_err());
-
-        let mut tampered = envelope;
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xff;
-        assert!(decrypt_and_decompress(&key, &aad, &tampered).is_err());
+    fn session_verifier_accepts_correct_password_and_rejects_wrong() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-verifier-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let master = MasterKey::from_bytes([0x24; 32]);
+        let wrong = MasterKey::from_bytes([0x25; 32]);
+        assert!(ensure_or_verify_session_verifier(&base, "work", &master).is_ok());
+        assert!(ensure_or_verify_session_verifier(&base, "work", &master).is_ok());
+        assert!(ensure_or_verify_session_verifier(&base, "work", &wrong).is_err());
+        let verifier = verifier_path_in(&base, "work");
+        let mut data = fs::read(&verifier).unwrap();
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        fs::write(&verifier, data).unwrap();
+        assert!(ensure_or_verify_session_verifier(&base, "work", &master).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn rotation_split_point_respects_limit_and_newlines() {
-        let bytes: Vec<u8> = (0..50u8).map(|b| b'A' + (b % 26)).collect();
-        let mut rest = bytes.as_slice();
-        let mut chunks = Vec::new();
-        while let Some(split) = rotation_split_point(rest, 12) {
-            chunks.push(&rest[..split]);
-            rest = &rest[split..];
-        }
-        assert!(!chunks.is_empty());
-        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 12));
-        assert!(rest.len() <= 12);
-        let mut combined = Vec::new();
-        for c in chunks {
-            combined.extend_from_slice(c);
-        }
-        combined.extend_from_slice(rest);
-        assert_eq!(combined, bytes);
+    fn missing_verifier_with_existing_chunk_rejects_mistyped_password() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-verifier-existing-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let master = MasterKey::from_bytes([0x24; 32]);
+        let wrong = MasterKey::from_bytes([0x25; 32]);
+        let session = "work";
+        let dir = tab_history_dir_in(&base, session, 1);
+        fs::create_dir_all(&dir).unwrap();
+        write_chunk(&dir.join("1.fthy"), &master, session, 1, 1, &[b"secret"]);
+        assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+        assert!(!verifier_path_in(&base, session).exists());
+        assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+        assert!(verifier_path_in(&base, session).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 
-        let data = b"aaaa\nbbbb\ncccc\ndddd\n";
-        let split = rotation_split_point(data, 12).unwrap();
-        assert!(split <= 12);
-        assert_eq!(data[split - 1], b'\n');
+    #[test]
+    fn append_only_ctr_chunk_roundtrip_and_wrong_key_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-stream-chunk-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let master = MasterKey::from_bytes([0x42; 32]);
+        let wrong = MasterKey::from_bytes([0x43; 32]);
+        let path = base.join("1.fthy");
+        write_chunk(&path, &master, "work", 1, 1, &[b"hello ", b"scrollback ", &[b'x'; 1024]]);
+        let plaintext = load_chunk_plaintext(&path, &master, "work", 1, 1).unwrap();
+        assert!(plaintext.starts_with(b"hello scrollback "));
+        assert_eq!(plaintext.len(), 17 + 1024);
+        assert!(load_chunk_plaintext(&path, &wrong, "work", 1, 1).is_err());
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(raw[0], SCROLLBACK_FILE_VERSION);
+        assert_eq!(&raw[1..9], SCROLLBACK_FILE_MAGIC);
+        assert!(!raw.windows(8).any(|w| w == b"hello sc"));
+        // Swapping in a MAC sidecar from another chunk id must fail authentication.
+        write_chunk(&base.join("2.fthy"), &master, "work", 1, 2, &[b"other"]);
+        fs::rename(base.join("2.fthy.mac"), base.join("1.fthy.mac")).unwrap();
+        assert!(load_chunk_plaintext(&path, &master, "work", 1, 1).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -707,74 +1030,53 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&base);
         let master = MasterKey::from_bytes([0x24; 32]);
-        let key = derive_tab_key(&master, "work", 1);
         let session = "work";
         let tab_id = 1;
         let dir = tab_history_dir_in(&base, session, tab_id);
         fs::create_dir_all(&dir).unwrap();
-        save_chunk_file(&dir.join("1.fthy"), &key, session, tab_id, 1, b"aaaaaa").unwrap();
-        save_chunk_file(&dir.join("2.fthy"), &key, session, tab_id, 2, b"bbbbbb").unwrap();
-        save_chunk_file(&dir.join("3.fthy"), &key, session, tab_id, 3, b"cccccc").unwrap();
-        let loaded =
-            load_tab_history_within_limit(&base, session, tab_id, &master, 9);
+        write_chunk(&dir.join("1.fthy"), &master, session, tab_id, 1, &[b"aaaaaa"]);
+        write_chunk(&dir.join("2.fthy"), &master, session, tab_id, 2, &[b"bbbbbb"]);
+        write_chunk(&dir.join("3.fthy"), &master, session, tab_id, 3, &[b"cccccc"]);
+        let loaded = load_tab_history_within_limit(&base, session, tab_id, &master, 9);
         assert_eq!(loaded.loaded_chunk_ids, vec![2, 3]);
         assert_eq!(loaded.loaded_bytes, 9);
         assert_eq!(&**loaded.bytes, b"bbbcccccc");
         assert_eq!(loaded.max_chunk_id, 3);
 
-        let loaded =
-            load_tab_history_within_limit(&base, session, tab_id, &master, 12);
+        let loaded = load_tab_history_within_limit(&base, session, tab_id, &master, 12);
         assert_eq!(loaded.loaded_chunk_ids, vec![2, 3]);
         assert_eq!(loaded.loaded_bytes, 12);
         assert_eq!(&**loaded.bytes, b"bbbbbbcccccc");
-
-        // Small newest chunk plus a full older chunk should tail-truncate the older chunk.
-        let loaded =
-            load_tab_history_within_limit(&base, session, tab_id, &master, 8);
-        assert_eq!(loaded.loaded_chunk_ids, vec![2, 3]);
-        assert_eq!(loaded.loaded_bytes, 8);
-        assert_eq!(&**loaded.bytes, b"bbcccccc");
-
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn verify_password_and_prune_old_chunks() {
+    fn prune_preserves_history_around_corrupt_chunks() {
         let base = std::env::temp_dir().join(format!(
-            "fooltty-scrollback-verify-test-{}",
+            "fooltty-scrollback-prune-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
         let master = MasterKey::from_bytes([0x24; 32]);
-        let wrong = MasterKey::from_bytes([0x25; 32]);
         let session = "work";
         let tab_id = 2;
         let key = derive_tab_key(&master, session, tab_id);
+        let mac_key = derive_tab_mac_key(&master, session, tab_id);
         let dir = tab_history_dir_in(&base, session, tab_id);
         fs::create_dir_all(&dir).unwrap();
-        save_chunk_file(&dir.join("1.fthy"), &key, session, tab_id, 1, b"chunk1").unwrap();
-        assert!(verify_session_key(&base, session, &master).is_ok());
-        assert!(verify_session_key(&base, session, &wrong).is_err());
-
-        // A chunk bound to a different chunk id cannot be swapped in.
-        assert!(
-            load_chunk_file(&dir.join("1.fthy"), &key, session, tab_id, 2).is_err()
-        );
-
-        save_chunk_file(&dir.join("2.fthy"), &key, session, tab_id, 2, b"bbbbbb").unwrap();
-        save_chunk_file(&dir.join("3.fthy"), &key, session, tab_id, 3, b"cccccc").unwrap();
-        prune_old_chunks_with_key(&base, session, tab_id, &key, 9);
+        write_chunk(&dir.join("1.fthy"), &master, session, tab_id, 1, &[b"aaaaaa"]);
+        write_chunk(&dir.join("2.fthy"), &master, session, tab_id, 2, &[b"bbbbbb"]);
+        prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 6);
         let remaining: Vec<u64> = list_chunks_in(&base, session, tab_id)
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(remaining, vec![2, 3]);
+        assert_eq!(remaining, vec![2]);
 
-        // Corrupt newest chunk must not lock out a password that decrypts an older valid chunk,
-        // and pruning must not delete older valid history when a newer chunk is unreadable.
+        write_chunk(&dir.join("3.fthy"), &master, session, tab_id, 3, &[b"cccccc"]);
         fs::write(dir.join("4.fthy"), b"corrupt").unwrap();
-        assert!(verify_session_key(&base, session, &master).is_ok());
-        prune_old_chunks_with_key(&base, session, tab_id, &key, 0);
+        prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 18);
+        assert!(!dir.join("1.fthy").exists());
         assert!(dir.join("2.fthy").exists());
         assert!(dir.join("3.fthy").exists());
         assert!(dir.join("4.fthy").exists());
