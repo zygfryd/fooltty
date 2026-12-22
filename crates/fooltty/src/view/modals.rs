@@ -6,7 +6,7 @@
 //! Both overlays enforce a 0.5-second input grace period upon opening/focus-stealing and
 //! render clear keyboard focus rings for `Tab`/`Shift+Tab`/arrow navigation.
 
-use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, LoopSpec, Shape, Tx, col, el, row, text, text_input};
 use term_core::ssh_agent::RememberDuration;
 
 use crate::input::{
@@ -477,6 +477,49 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
 pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let unlock = state.startup_unlock.as_ref()?;
     let c = chrome();
+    if let Some(stage) = unlock.restore_stage {
+        let throbber = restore_throbber_el(c.key_cyan);
+        let card = col()
+            .key("startup-restore-card")
+            .w(480.0)
+            .padding(22.0)
+            .gap(14.0)
+            .radius(10.0)
+            .fill(c.panel_bg)
+            .border(1.0, c.key_cyan)
+            .child(
+                text("Master Password")
+                    .font(ui_font_bold(14.5))
+                    .color(c.key_cyan),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_center()
+                    .justify_center()
+                    .child(throbber)
+                    .child(
+                        text(stage.label())
+                            .key("startup-restore-status")
+                            .font(ui_font(13.0))
+                            .color(c.text_primary),
+                    ),
+            )
+            .child(
+                text("Press Esc to quit while this finishes.")
+                    .font(ui_font(11.5))
+                    .color(c.text_muted),
+            );
+        return Some(
+            el().key("startup-password-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .fill(Color::srgba_u8(0, 0, 0, 220))
+                .on_press(|_: &mut AppState, _: &mut Tx| {})
+                .child(card),
+        );
+    }
     let focus = unlock.focus;
     let input_focused = focus == StartupModalFocus::Input;
 
@@ -676,4 +719,27 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             .on_press(|_: &mut AppState, _: &mut Tx| {})
             .child(card),
     )
+}
+
+/// Animated ring spinner shown while the background unlock/session-restore job runs.
+fn restore_throbber_el(color: Color) -> El {
+    let center = 9.0_f32;
+    let radius = 7.0_f32;
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = std::f32::consts::PI * 1.5;
+    let points: Vec<[f32; 2]> = (0..=28)
+        .map(|i| {
+            let t = i as f32 / 28.0;
+            let angle = start + sweep * t;
+            [
+                center + radius * angle.cos(),
+                center + radius * angle.sin(),
+            ]
+        })
+        .collect();
+    let shape = Shape::new().stroke(points, 2.2, color);
+    el().key("startup-restore-throbber")
+        .size(18.0, 18.0)
+        .shape(shape)
+        .looping(LoopSpec::rotation(0.9).essential(true))
 }

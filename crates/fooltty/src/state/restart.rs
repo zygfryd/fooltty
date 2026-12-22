@@ -1,15 +1,21 @@
 //! Linux `memfd_create` + `execve` live restart serialization and restoration (Section 9).
 //! Isolates all inherited-FD `unsafe` handoff logic cleanly away from general UI state.
 
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
 use rune::TextEdit;
 use term_core::askpass::{AskpassServer, TabAskpassQueue, ensure_askpass_helper_script};
 use term_core::live_restart::LiveRestartState;
-use term_core::scrollback_store::{
-    SCROLLBACK_RESTORE_MAX_BYTES, list_session_tab_ids_in, load_tab_history_within_limit,
-};
+use term_core::master_key::MasterKey;
 use term_core::pty::PtySession;
+use term_core::scrollback_store::{
+    SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, ensure_or_verify_session_verifier,
+    list_session_tab_ids_in, load_tab_history_within_limit,
+};
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
@@ -19,12 +25,213 @@ use zeroize::Zeroize;
 use super::tab::{TabState, make_askpass_binding, spawn_pty_reader};
 use super::{
     AppState, MAX_SIDEBAR_WIDTH, MAX_SPLIT_RATIO, MIN_SIDEBAR_WIDTH, MIN_SPLIT_RATIO,
+    StartupModalFocus, StartupRestoreStage,
 };
 
 #[cfg(target_os = "linux")]
-use std::io;
-#[cfg(target_os = "linux")]
 use term_core::live_restart::{LIVE_RESTART_FORMAT_VERSION, SavedTabState};
+
+/// Channel receiver for a background named-session unlock/restore job.
+pub(super) struct SessionRestoreHandle {
+    rx: mpsc::Receiver<SessionRestoreMsg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SessionRestoreHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Messages delivered from the background session-restore thread to the UI thread.
+enum SessionRestoreMsg {
+    Stage(StartupRestoreStage),
+    Done(Result<RestoredSession, &'static str>),
+}
+
+/// A fully decrypted and replayed tab awaiting installation on the UI thread.
+struct RestoredTab {
+    tab_id: u64,
+    engine: TerminalEngine,
+    next_chunk_id: Option<u64>,
+    transition: Zeroizing<Vec<u8>>,
+}
+
+/// Result of a successful background unlock/restore.
+struct RestoredSession {
+    master_key: MasterKey,
+    session_lock: Option<std::fs::File>,
+    tabs: Vec<RestoredTab>,
+}
+
+struct SessionRestoreJob {
+    session: String,
+    state_home: Option<PathBuf>,
+    restore_existing_tabs: bool,
+    password: Zeroizing<String>,
+    cols: u16,
+    rows: u16,
+}
+
+fn spawn_session_restore(
+    job: SessionRestoreJob,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> io::Result<SessionRestoreHandle> {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    std::thread::Builder::new()
+        .name("fooltty-session-restore".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                perform_session_restore(job, &tx, &wake, &worker_cancel)
+            }))
+            .unwrap_or_else(|_| {
+                eprintln!("fooltty: panic during session restore");
+                Err("Session restore failed")
+            });
+            let _ = tx.send(SessionRestoreMsg::Done(result));
+            wake();
+        })?;
+    Ok(SessionRestoreHandle { rx, cancel })
+}
+
+fn perform_session_restore(
+    job: SessionRestoreJob,
+    tx: &Sender<SessionRestoreMsg>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    cancel: &AtomicBool,
+) -> Result<RestoredSession, &'static str> {
+    let SessionRestoreJob {
+        session,
+        state_home,
+        restore_existing_tabs,
+        password,
+        cols,
+        rows,
+    } = job;
+    let session = session.as_str();
+    let key = MasterKey::derive(&password);
+    drop(password);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Session restore cancelled");
+    }
+
+    let mut session_lock = None;
+    let mut tabs = Vec::new();
+    if let Some(state_home) = state_home {
+        match acquire_session_lock(&state_home, session) {
+            Ok(lock) => session_lock = Some(lock),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return Err("Session is already open in another window");
+            }
+            Err(err) => {
+                eprintln!("fooltty: warning: could not acquire session lock: {err}");
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Session restore cancelled");
+        }
+        if let Err(err) = ensure_or_verify_session_verifier(&state_home, session, &key) {
+            eprintln!("fooltty: {err}");
+            return Err("Incorrect password or corrupted scrollback history");
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Session restore cancelled");
+        }
+        if restore_existing_tabs {
+            if tx
+                .send(SessionRestoreMsg::Stage(StartupRestoreStage::Restoring))
+                .is_err()
+            {
+                return Err("Session restore cancelled");
+            }
+            wake();
+            for tab_id in list_session_tab_ids_in(&state_home, session) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Session restore cancelled");
+                }
+                let loaded = load_tab_history_within_limit(
+                    &state_home,
+                    session,
+                    tab_id,
+                    &key,
+                    SCROLLBACK_RESTORE_MAX_BYTES,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Session restore cancelled");
+                }
+                if !loaded.failed_chunk_ids.is_empty() {
+                    eprintln!(
+                        "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
+                        loaded.failed_chunk_ids
+                    );
+                }
+                let mut engine = TerminalEngine::new(cols, rows);
+                let mut transition = Zeroizing::new(Vec::new());
+                if !loaded.bytes.is_empty() {
+                    let _ = engine.feed(loaded.bytes.as_slice());
+                }
+                let alt_text = engine
+                    .is_alt_screen()
+                    .then(|| Zeroizing::new(snapshot_screen_text(&engine)));
+                if alt_text.is_some() || !loaded.bytes.is_empty() {
+                    engine.reset_input_parser();
+                    let mut reset = String::from(
+                        "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
+                    );
+                    let cols = engine.cols();
+                    for col in (9..=cols).step_by(8) {
+                        reset.push_str(&format!("\x1b[{col}G\x1bH"));
+                    }
+                    transition.extend_from_slice(reset.as_bytes());
+                    let _ = engine.feed(reset.as_bytes());
+                    if let Some(text) = alt_text {
+                        // Preserve the last visible alternate-screen frame instead of dropping it.
+                        transition.extend_from_slice(b"\x1b[2J\x1b[H");
+                        transition.extend_from_slice(text.as_bytes());
+                        let _ = engine.feed(b"\x1b[2J\x1b[H");
+                        let _ = engine.feed(text.as_bytes());
+                    }
+                    engine.set_title(None);
+                    engine.set_osc7_cwd(None);
+                }
+                // Leave restored content visible; start the new shell on a fresh bottom line.
+                let rows = engine.rows();
+                let ready = if bottom_row_has_content(&engine, rows) {
+                    format!("\x1b[{rows};1H\r\n")
+                } else {
+                    format!("\x1b[{rows};1H")
+                };
+                transition.extend_from_slice(ready.as_bytes());
+                let _ = engine.feed(ready.as_bytes());
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Session restore cancelled");
+                }
+                let next_chunk_id = match loaded.max_chunk_id.checked_add(1) {
+                    Some(next_id) => Some(next_id),
+                    None => {
+                        eprintln!(
+                            "fooltty: scrollback chunk id space exhausted for tab {tab_id}"
+                        );
+                        None
+                    }
+                };
+                tabs.push(RestoredTab {
+                    tab_id,
+                    engine,
+                    next_chunk_id,
+                    transition,
+                });
+            }
+        }
+    }
+    Ok(RestoredSession {
+        master_key: key,
+        session_lock,
+        tabs,
+    })
+}
 
 impl AppState {
     pub(super) fn restore_from_live_restart(
@@ -176,105 +383,151 @@ impl AppState {
         self.attach_persistence_to_tabs();
     }
 
-    /// Restore named-session tabs from encrypted scrollback chunks after the master key becomes
-    /// available. Loads at most 10 MB of uncompressed history per tab and opens a fresh chunk
-    /// for new scrollback so restored history is never re-logged.
-    pub(super) fn restore_named_session_tabs(&mut self) {
+    /// Start the password unlock, verifier check, and scrollback restore on a background thread.
+    /// Returns immediately; progress and the result are pumped by [`Self::poll_session_restore`].
+    pub(super) fn start_session_restore(&mut self, password: Zeroizing<String>) -> io::Result<()> {
         let Some(session) = self.session_name.clone() else {
-            return;
+            return Ok(());
         };
-        if !self.tabs.is_empty() {
-            return;
+        let state_home = self.history_state_home().ok();
+        let restore_existing_tabs = self.tabs.is_empty();
+        let (cols, rows, _) = self.compute_grid_dims();
+        let wake: Arc<dyn Fn() + Send + Sync> = match &self.waker {
+            Some(w) => {
+                let wc = w.clone();
+                Arc::new(move || wc())
+            }
+            None => Arc::new(|| {}),
+        };
+        let job = SessionRestoreJob {
+            session,
+            state_home,
+            restore_existing_tabs,
+            password,
+            cols,
+            rows,
+        };
+        self.session_restore = Some(spawn_session_restore(job, wake)?);
+        Ok(())
+    }
+
+    /// Drain progress/completion messages from the background unlock/restore thread.
+    pub(crate) fn poll_session_restore(&mut self) -> bool {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(handle) = &self.session_restore {
+            loop {
+                match handle.rx.try_recv() {
+                    Ok(msg) => messages.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
         }
-        let Ok(state_home) = self.history_state_home() else {
-            let _ = self.spawn_tab_below_active(None);
-            return;
-        };
-        let tab_ids = list_session_tab_ids_in(&state_home, &session);
-        if tab_ids.is_empty() {
-            let _ = self.spawn_tab_below_active(None);
-            return;
+        let mut changed = false;
+        for msg in messages {
+            match msg {
+                SessionRestoreMsg::Stage(stage) => {
+                    if let Some(unlock) = self.startup_unlock.as_mut()
+                        && unlock.restore_stage.is_some()
+                    {
+                        unlock.restore_stage = Some(stage);
+                        changed = true;
+                    }
+                }
+                SessionRestoreMsg::Done(result) => {
+                    self.session_restore = None;
+                    changed |= self.complete_session_restore(result);
+                    break;
+                }
+            }
         }
-        let Some(master) = self.master_key.as_ref().cloned() else {
-            return;
-        };
+        if disconnected && self.session_restore.is_some() {
+            self.session_restore = None;
+            if let Some(unlock) = self.startup_unlock.as_mut()
+                && unlock.restore_stage.is_some()
+            {
+                unlock.restore_stage = None;
+                unlock.error = Some("Session restore failed");
+                unlock.focus = StartupModalFocus::Input;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn complete_session_restore(&mut self, result: Result<RestoredSession, &'static str>) -> bool {
+        let active = self
+            .startup_unlock
+            .as_ref()
+            .is_some_and(|u| u.restore_stage.is_some());
+        if !active {
+            return false;
+        }
+        match result {
+            Err(message) => {
+                if let Some(unlock) = self.startup_unlock.as_mut() {
+                    unlock.restore_stage = None;
+                    unlock.error = Some(message);
+                    unlock.focus = StartupModalFocus::Input;
+                }
+                true
+            }
+            Ok(restored) => {
+                self.install_restored_session(restored);
+                true
+            }
+        }
+    }
+
+    fn install_restored_session(&mut self, restored: RestoredSession) {
+        let had_existing_tabs = !self.tabs.is_empty();
+        self.master_key = Some(restored.master_key);
+        self.session_lock = restored.session_lock;
+        self.startup_unlock = None;
+        self.modal_last_id = super::ActiveModalId::None;
+        self.modal_grace_until = 0.0;
+
         let mut registrations = Vec::new();
-        for tab_id in tab_ids {
-            let id = match self.spawn_tab_inner(None, Some(tab_id), false) {
-                Ok(id) => id,
+        for RestoredTab {
+            tab_id,
+            engine,
+            next_chunk_id,
+            transition,
+        } in restored.tabs
+        {
+            match self.spawn_tab_inner(None, Some(tab_id), false) {
+                Ok(id) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        tab.engine = engine;
+                    }
+                    registrations.push((id, next_chunk_id, transition));
+                }
                 Err(err) => {
                     eprintln!("fooltty: failed to restore tab {tab_id}: {err}");
-                    continue;
-                }
-            };
-            let loaded = load_tab_history_within_limit(
-                &state_home,
-                &session,
-                tab_id,
-                &master,
-                SCROLLBACK_RESTORE_MAX_BYTES,
-            );
-            if !loaded.failed_chunk_ids.is_empty() {
-                eprintln!(
-                    "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
-                    loaded.failed_chunk_ids
-                );
-            }
-            let mut transition = Zeroizing::new(Vec::new());
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                if !loaded.bytes.is_empty() {
-                    let _ = tab.engine.feed(loaded.bytes.as_slice());
-                }
-                let alt_text = tab
-                    .engine
-                    .is_alt_screen()
-                    .then(|| Zeroizing::new(snapshot_screen_text(&tab.engine)));
-                if alt_text.is_some() || !loaded.bytes.is_empty() {
-                    tab.engine.reset_input_parser();
-                    let mut reset = String::from(
-                        "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
-                    );
-                    let cols = tab.engine.cols();
-                    for col in (9..=cols).step_by(8) {
-                        reset.push_str(&format!("\x1b[{col}G\x1bH"));
-                    }
-                    transition.extend_from_slice(reset.as_bytes());
-                    let _ = tab.engine.feed(reset.as_bytes());
-                    if let Some(text) = alt_text {
-                        // Preserve the last visible alternate-screen frame instead of dropping it.
-                        transition.extend_from_slice(b"\x1b[2J\x1b[H");
-                        transition.extend_from_slice(text.as_bytes());
-                        let _ = tab.engine.feed(b"\x1b[2J\x1b[H");
-                        let _ = tab.engine.feed(text.as_bytes());
-                    }
-                    tab.engine.set_title(None);
-                    tab.engine.set_osc7_cwd(None);
-                }
-                // Leave restored content visible; start the new shell on a fresh bottom line.
-                let rows = tab.engine.rows();
-                let ready = if bottom_row_has_content(&tab.engine, rows) {
-                    format!("\x1b[{rows};1H\r\n")
-                } else {
-                    format!("\x1b[{rows};1H")
-                };
-                transition.extend_from_slice(ready.as_bytes());
-                let _ = tab.engine.feed(ready.as_bytes());
-            }
-            match loaded.max_chunk_id.checked_add(1) {
-                Some(next_id) => registrations.push((tab_id, next_id, transition)),
-                None => {
-                    eprintln!("fooltty: scrollback chunk id space exhausted for tab {tab_id}");
+                    drop(engine);
+                    drop(transition);
                 }
             }
         }
-        for (tab_id, next_id, transition) in registrations {
-            self.register_tab_for_persistence(tab_id, Some(next_id), transition);
-        }
+
         if self.tabs.is_empty() {
             let _ = self.spawn_tab_below_active(None);
-        } else {
+        } else if !had_existing_tabs {
             self.active_tab_id = self.tabs[0].id;
+            self.sync_pty_dimensions();
         }
+        for (tab_id, next_id, transition) in registrations {
+            if let Some(next_id) = next_id {
+                self.register_tab_for_persistence(tab_id, Some(next_id), transition);
+            } else {
+                drop(transition);
+            }
+        }
+        self.attach_persistence_to_tabs();
     }
 
     /// Serialize living sessions into a Linux `memfd_create` state snapshot and prepare FDs

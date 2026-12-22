@@ -16,9 +16,7 @@ use term_core::askpass::{
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
-use term_core::scrollback_store::{
-    self, acquire_session_lock, ensure_or_verify_session_verifier, tab_history_path_in,
-};
+use term_core::scrollback_store::{self, tab_history_path_in};
 use term_core::scrollback_writer::{ScrollbackSender, ScrollbackWriter};
 use term_core::ssh_agent::{
     BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue,
@@ -83,6 +81,22 @@ impl StartupModalFocus {
     }
 }
 
+/// Background unlock/restore phase shown in the startup modal throbber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupRestoreStage {
+    Unlocking,
+    Restoring,
+}
+
+impl StartupRestoreStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unlocking => "Unlocking session…",
+            Self::Restoring => "Restoring scrollback…",
+        }
+    }
+}
+
 /// Startup password modal state; present until the master key has been derived.
 pub struct StartupUnlockState {
     pub password: TextEdit,
@@ -91,6 +105,7 @@ pub struct StartupUnlockState {
     pub show_plain: bool,
     pub focus: StartupModalFocus,
     pub error: Option<&'static str>,
+    pub restore_stage: Option<StartupRestoreStage>,
 }
 
 impl Default for StartupUnlockState {
@@ -102,6 +117,7 @@ impl Default for StartupUnlockState {
             show_plain: false,
             focus: StartupModalFocus::Input,
             error: None,
+            restore_stage: None,
         }
     }
 }
@@ -210,6 +226,8 @@ pub struct AppState {
     pub scrollback_writer: Option<ScrollbackWriter>,
     /// Exclusive per-session lock held while this process owns a named session.
     pub session_lock: Option<std::fs::File>,
+    /// Background unlock/session-restore job in progress, if any.
+    session_restore: Option<restart::SessionRestoreHandle>,
     pub window_size: (f32, f32),
     pub scale: f32,
     pub observed_window: std::cell::Cell<(f32, f32, f32)>,
@@ -371,6 +389,7 @@ impl AppState {
             startup_unlock: None,
             scrollback_writer: None,
             session_lock: None,
+            session_restore: None,
             pending_live_restart: false,
             pty_drain_pending: false,
             should_close_window: false,
@@ -395,6 +414,7 @@ impl AppState {
         let changed = self.session_name != name;
         if changed {
             self.drain_readers_to_writer();
+            self.session_restore = None;
             self.session_name = name;
             self.master_key = None;
             self.startup_unlock = None;
@@ -409,6 +429,10 @@ impl AppState {
             }
         } else {
             self.session_name = name;
+        }
+        // Re-applying the same session name must not clobber an in-flight unlock/restore prompt.
+        if !changed && self.session_restore.is_some() {
+            return;
         }
         if self.session_name.is_some() && self.master_key.is_none() {
             let requires_confirmation = self
@@ -1029,6 +1053,17 @@ impl AppState {
             changed = true;
         }
 
+        if self.poll_session_restore() {
+            changed = true;
+        }
+        // While a background unlock is pending, leave PTY output queued so it can be logged
+        // once the master key is installed instead of being consumed unpersisted.
+        let restore_pending = self.session_restore.is_some()
+            && self
+                .startup_unlock
+                .as_ref()
+                .is_some_and(|u| u.restore_stage.is_some());
+
         // 1. Drain PTY output & termios updates across all tabs
         const MAX_DRAIN_BYTES_PER_TAB: usize = 2 * 1024 * 1024;
         const MAX_DRAIN_TIME_PER_TAB: std::time::Duration = std::time::Duration::from_millis(8);
@@ -1042,6 +1077,9 @@ impl AppState {
         let mut exited_ids = Vec::new();
         let mut has_more_pty = false;
         for tab in &mut self.tabs {
+            if restore_pending {
+                break;
+            }
             let mut got_output = false;
             let mut got_termios = false;
             let mut pty_writes = Vec::new();
@@ -1271,13 +1309,16 @@ impl AppState {
 
     /// Toggle plaintext visibility of the startup password field.
     pub fn toggle_startup_password_visibility(&mut self) {
-        if let Some(unlock) = self.startup_unlock.as_mut() {
+        if let Some(unlock) = self.startup_unlock.as_mut()
+            && unlock.restore_stage.is_none()
+        {
             unlock.show_plain = !unlock.show_plain;
         }
     }
 
-    /// Derive and retain the in-memory master key from the startup password, then dismiss the
-    /// startup prompt. Empty passwords are rejected.
+    /// Validate the startup password fields and start unlocking/restoring the named session on a
+    /// background thread. Progress is shown with a throbber and pumped by `poll_background`.
+    /// Empty passwords and mismatched confirmations are rejected immediately.
     pub fn submit_startup_password(&mut self) {
         if self.session_name.is_none() {
             self.startup_unlock = None;
@@ -1286,6 +1327,9 @@ impl AppState {
         let Some(unlock) = self.startup_unlock.as_mut() else {
             return;
         };
+        if unlock.restore_stage.is_some() {
+            return;
+        }
         if unlock.password.text.is_empty() {
             unlock.error = Some("Enter a password to continue");
             unlock.focus = StartupModalFocus::Input;
@@ -1300,46 +1344,23 @@ impl AppState {
         unlock.password.replace_text("");
         unlock.confirm_password.replace_text("");
         unlock.error = None;
-        let key = MasterKey::derive(&password);
-        let session_state = self
-            .session_name
-            .clone()
-            .zip(self.history_state_home().ok());
-        if let Some((session, state_home)) = &session_state {
-            match acquire_session_lock(state_home, session) {
-                Ok(lock) => self.session_lock = Some(lock),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    eprintln!("fooltty: {err}");
-                    if let Some(unlock) = self.startup_unlock.as_mut() {
-                        unlock.error = Some("Session is already open in another window");
-                        unlock.focus = StartupModalFocus::Input;
-                    }
-                    return;
-                }
-                Err(err) => {
-                    eprintln!("fooltty: warning: could not acquire session lock: {err}");
-                }
-            }
-            if let Err(err) = ensure_or_verify_session_verifier(state_home, session, &key) {
-                self.session_lock = None;
-                eprintln!("fooltty: {err}");
-                if let Some(unlock) = self.startup_unlock.as_mut() {
-                    unlock.error = Some("Incorrect password or corrupted scrollback history");
-                    unlock.focus = StartupModalFocus::Input;
-                }
-                return;
+        unlock.restore_stage = Some(StartupRestoreStage::Unlocking);
+        if let Err(err) = self.start_session_restore(password) {
+            eprintln!("fooltty: failed to start session restore: {err}");
+            if let Some(unlock) = self.startup_unlock.as_mut() {
+                unlock.restore_stage = None;
+                unlock.error = Some("Failed to start session restore");
+                unlock.focus = StartupModalFocus::Input;
             }
         }
-        self.master_key = Some(key);
-        self.startup_unlock = None;
-        self.modal_last_id = ActiveModalId::None;
-        self.modal_grace_until = 0.0;
-        self.restore_named_session_tabs();
-        self.attach_persistence_to_tabs();
     }
 
     /// Dismiss the startup prompt and request window close without deriving a key.
     pub fn quit_from_startup_prompt(&mut self) {
+        self.session_restore = None;
+        if let Some(unlock) = self.startup_unlock.as_mut() {
+            unlock.restore_stage = None;
+        }
         self.should_close_window = true;
     }
 
@@ -1427,6 +1448,7 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.session_restore = None;
         self.drain_readers_to_writer();
         if let Some(mut writer) = self.scrollback_writer.take() {
             writer.shutdown();

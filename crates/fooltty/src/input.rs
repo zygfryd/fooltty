@@ -27,6 +27,12 @@ pub const STARTUP_CONFIRM_PASSWORD_KEY: &str = "startup-confirm-password-input";
 /// (after its 0.5s grace period) and releases immediately on tab switch, button focus, or dismiss.
 pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
     if let Some(unlock) = &state.startup_unlock {
+        if unlock.restore_stage.is_some() {
+            if tx.focused().is_some() {
+                tx.blur();
+            }
+            return;
+        }
         let want = match unlock.focus {
             StartupModalFocus::Input => Some(STARTUP_PASSWORD_KEY),
             StartupModalFocus::ConfirmInput if unlock.requires_confirmation => {
@@ -503,6 +509,17 @@ fn handle_ssh_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
 /// - `Enter`: submits when focused on Input/Unlock; activates other focused buttons
 /// - While Input is focused, all other keys pass through so Rune's text_input handles typing.
 fn handle_startup_password_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state
+        .startup_unlock
+        .as_ref()
+        .is_some_and(|unlock| unlock.restore_stage.is_some())
+    {
+        if matches!(ev.key, Key::Escape) {
+            state.quit_from_startup_prompt();
+            tx.close_window();
+        }
+        return true;
+    }
     if let Some(unlock) = state.startup_unlock.as_mut() {
         if tx.focused() == Some(STARTUP_PASSWORD_KEY) {
             unlock.focus = StartupModalFocus::Input;

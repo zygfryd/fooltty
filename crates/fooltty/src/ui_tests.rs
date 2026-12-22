@@ -35,6 +35,25 @@ fn make_headless_app() -> Runtime<AppState> {
     rt
 }
 
+fn wait_for_session_restore(state: &mut AppState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        state.poll_background(0.0);
+        if !state
+            .startup_unlock
+            .as_ref()
+            .is_some_and(|u| u.restore_stage.is_some())
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background session restore"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn tab_management_bell_icon_and_ctrl_tab_cycling() {
     let mut rt = make_headless_app();
@@ -1272,9 +1291,41 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
     );
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
+    // Unlock/restore runs off the UI thread, showing a throbber until the worker finishes.
+    assert!(rt.state.is_startup_locked());
+    assert!(rt.state.master_key.is_none());
+    assert!(
+        rt.state
+            .startup_unlock
+            .as_ref()
+            .unwrap()
+            .restore_stage
+            .is_some()
+    );
+    assert!(rt.find("startup-restore-throbber").is_some());
+    assert!(rt.find("startup-restore-status").is_some());
+    assert!(rt.find("startup-password-input").is_none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while rt
+        .state
+        .startup_unlock
+        .as_ref()
+        .is_some_and(|u| u.restore_stage.is_some())
+    {
+        rt.update(|s, _| {
+            s.poll_background(0.0);
+        });
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background session restore"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    rt.frame(1.0 / 60.0);
     assert!(!rt.state.is_startup_locked());
     assert!(rt.state.startup_unlock.is_none());
     assert!(rt.find("startup-password-card").is_none());
+    assert!(rt.find("startup-restore-throbber").is_none());
     let key = rt.state.master_key.as_ref().expect("derived in-memory master key");
     let mut hex = String::with_capacity(64);
     for b in key.as_bytes() {
@@ -1383,6 +1434,7 @@ fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("hunter2");
     state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("hunter2");
     state.submit_startup_password();
+    wait_for_session_restore(&mut state);
     assert!(!state.is_startup_locked());
 
     let tab1 = state.tabs[0].id;
@@ -1481,6 +1533,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
     state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("restore-pw");
     state.submit_startup_password();
+    wait_for_session_restore(&mut state);
     assert_eq!(state.tabs.len(), 1);
     let tab_id = state.tabs[0].id;
 
@@ -1511,6 +1564,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     wrong.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("wrong-pw");
     wrong.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("wrong-pw");
     wrong.submit_startup_password();
+    wait_for_session_restore(&mut wrong);
     assert!(wrong.is_startup_locked());
     assert!(wrong.master_key.is_none());
     assert!(wrong.startup_unlock.as_ref().unwrap().error.is_some());
@@ -1521,6 +1575,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
     restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("restore-pw");
     restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
     assert_eq!(restored.tabs.len(), 1);
     assert_eq!(restored.tabs[0].id, tab_id);
 
@@ -1628,6 +1683,7 @@ fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
     state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     state.submit_startup_password();
+    wait_for_session_restore(&mut state);
     assert_eq!(state.tabs.len(), 1);
     let tab_id = state.tabs[0].id;
     state.feed_tab_output(tab_id, b"closed tab history\r\n");
@@ -1646,6 +1702,7 @@ fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
     restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
     assert_eq!(restored.tabs.len(), 1);
     assert!(
         restored.tabs[0].engine.history_size() == 0,
@@ -1669,6 +1726,7 @@ fn restore_keeps_short_and_alt_screen_content_visible() {
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
     state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("edge-pw");
     state.submit_startup_password();
+    wait_for_session_restore(&mut state);
     let tab1 = state.tabs[0].id;
     state.feed_tab_output(tab1, b"ONLY VISIBLE LINE\r\n");
     let tab2 = state.spawn_tab_below_active(None).expect("second tab");
@@ -1681,6 +1739,7 @@ fn restore_keeps_short_and_alt_screen_content_visible() {
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
     restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("edge-pw");
     restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
     assert_eq!(restored.tabs.len(), 2);
 
     let visible_text = |engine: &term_core::terminal::TerminalEngine| -> String {
@@ -1741,6 +1800,7 @@ fn repeated_save_restore_does_not_expose_zsh_partial_line_marker() {
     initial.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
     initial.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     initial.submit_startup_password();
+    wait_for_session_restore(&mut initial);
     let tab_id = initial.tabs[0].id;
     initial.feed_tab_output(tab_id, b"OLD PROMPT> ");
     initial.persist_scrollback_now();
@@ -1753,6 +1813,7 @@ fn repeated_save_restore_does_not_expose_zsh_partial_line_marker() {
         restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
         restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
         restored.submit_startup_password();
+        wait_for_session_restore(&mut restored);
         let tab = restored.tabs.iter().find(|t| t.id == tab_id).expect("tab restored");
         let hist = tab.engine.history_size();
         let all_rows = tab.engine.snapshot_rows(-(hist as i32), hist + usize::from(tab.engine.rows()));
@@ -1817,6 +1878,7 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
         u.confirm_password = rune::TextEdit::new("different");
     }
     first.submit_startup_password();
+    wait_for_session_restore(&mut first);
     assert!(first.is_startup_locked());
     assert_eq!(
         first.startup_unlock.as_ref().unwrap().error,
@@ -1828,6 +1890,8 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
         u.confirm_password = rune::TextEdit::new("one");
     }
     first.submit_startup_password();
+    first.set_session_name(Some(session.to_string()));
+    wait_for_session_restore(&mut first);
     assert!(!first.is_startup_locked());
 
     let mut second = AppState::new_headless_named_empty(80, 24, session);
@@ -1838,6 +1902,7 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
         u.confirm_password = rune::TextEdit::new("one");
     }
     second.submit_startup_password();
+    wait_for_session_restore(&mut second);
     assert!(second.is_startup_locked());
     assert_eq!(
         second.startup_unlock.as_ref().unwrap().error,
@@ -1851,6 +1916,7 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
         u.confirm_password = rune::TextEdit::new("one");
     }
     second.submit_startup_password();
+    wait_for_session_restore(&mut second);
     assert!(!second.is_startup_locked());
 
     drop(second);
