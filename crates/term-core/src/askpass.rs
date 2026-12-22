@@ -2,9 +2,10 @@
 //! non-secret prompt detection, and `--askpass` helper client with `/dev/tty` fallback.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,32 +25,126 @@ use crate::pty::set_cloexec;
 pub const ENV_ASKPASS_SOCK: &str = "FOOLTTY_ASKPASS_SOCK";
 pub const ENV_ASKPASS_TOKEN: &str = "FOOLTTY_ASKPASS_TOKEN";
 
+/// Keep some room for socket names (`a`, `agent`, `s<tab-id>`) inside the 104-byte
+/// macOS `UNIX_PATH_MAX` limit.
+#[cfg(target_os = "linux")]
+const RUNTIME_PARENT_MAX_LEN: usize = 48;
+const RUNTIME_DIR_ATTEMPTS: usize = 16;
+
+fn random_hex_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| io::Error::other(format!("OS CSPRNG unavailable: {err}")))?;
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// Confirm `path` is a real directory owned by `uid` with no group/other permissions.
+fn verify_private_dir(path: &Path, uid: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "runtime path must be a real directory, not a symlink",
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory is not owned by the current user",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory permissions are too broad",
+        ));
+    }
+    Ok(())
+}
+
+fn create_private_runtime_dir(parent: &Path, uid: u32) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..RUNTIME_DIR_ATTEMPTS {
+        let suffix = random_hex_suffix()?;
+        let candidate = parent.join(format!("t-{pid}-{suffix}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                let verify = (|| -> io::Result<()> {
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                        .open(&candidate)?;
+                    let meta = file.metadata()?;
+                    if !meta.is_dir() || meta.uid() != uid {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "runtime directory owner mismatch",
+                        ));
+                    }
+                    let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let meta = file.metadata()?;
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "runtime directory permissions are too broad",
+                        ));
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = verify {
+                    let _ = fs::remove_dir(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique runtime directory",
+    ))
+}
+
 /// Short `0700` per-window runtime directory keeping all Unix socket paths well under
 /// macOS's 104-byte `UNIX_PATH_MAX`.
+///
+/// The directory name includes a CSPRNG random suffix and is created atomically with
+/// mode `0700`, then verified via `O_NOFOLLOW | O_DIRECTORY` and `fstat`/`fchmod` so a
+/// pre-created `/tmp` symlink or directory cannot redirect or hijack it.
 pub fn window_runtime_dir() -> io::Result<PathBuf> {
-    let pid = std::process::id();
     let uid = current_uid();
-    let dir = {
-        #[cfg(target_os = "linux")]
+    let mut parents = Vec::new();
+    #[cfg(target_os = "linux")]
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let xdg_path = PathBuf::from(&xdg);
+        if !xdg.is_empty()
+            && xdg.len() <= RUNTIME_PARENT_MAX_LEN
+            && xdg_path.is_absolute()
+            && verify_private_dir(&xdg_path, uid).is_ok()
         {
-            if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-                if !xdg.is_empty() && xdg.len() < 64 && Path::new(&xdg).is_dir() {
-                    PathBuf::from(xdg).join(format!("t-{pid}"))
-                } else {
-                    PathBuf::from(format!("/tmp/t-{uid}-{pid}"))
-                }
-            } else {
-                PathBuf::from(format!("/tmp/t-{uid}-{pid}"))
-            }
+            parents.push(xdg_path);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            PathBuf::from(format!("/tmp/t-{uid}-{pid}"))
+    }
+    parents.push(PathBuf::from("/tmp"));
+
+    let mut last_err = None;
+    for parent in parents {
+        match create_private_runtime_dir(&parent, uid) {
+            Ok(dir) => return Ok(dir),
+            Err(err) => last_err = Some(err),
         }
-    };
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("no usable runtime directory parent")))
 }
 
 /// Generate a cryptographically random 256-bit hex capability token for a tab.
@@ -68,13 +163,49 @@ pub fn generate_tab_token() -> String {
 /// `SSH_ASKPASS`, `GIT_ASKPASS`, and `SUDO_ASKPASS` (which execute a path directly without
 /// argument splitting) invoke `<current_exe> --askpass "$@"`.
 pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
+    verify_private_dir(runtime_dir, current_uid())?;
     let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
     let script_path = runtime_dir.join("ask");
     let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
     let content = format!("#!/bin/sh\nexec '{exe_escaped}' --askpass \"$@\"\n");
-    std::fs::write(&script_path, content)?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
-    Ok(script_path)
+
+    for _ in 0..RUNTIME_DIR_ATTEMPTS {
+        let temp_path = runtime_dir.join(format!(".ask-{}", random_hex_suffix()?));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&temp_path, &script_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        return Ok(script_path);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a temporary askpass script",
+    ))
 }
 
 /// Detect non-secret askpass prompts (e.g. OpenSSH `(yes/no` host-key confirmations,
@@ -779,5 +910,64 @@ mod tests {
         q.cancel_all();
         assert!(q.is_empty());
         assert_eq!(rx3.recv().unwrap(), None);
+    }
+
+    fn private_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn runtime_dir_is_unique_private_and_rejects_symlinks_or_broad_dirs() {
+        let base = private_test_dir("fooltty-runtime-dir-test");
+        let uid = current_uid();
+
+        let d1 = create_private_runtime_dir(&base, uid).unwrap();
+        let d2 = create_private_runtime_dir(&base, uid).unwrap();
+        assert_ne!(d1, d2);
+        verify_private_dir(&d1, uid).unwrap();
+        verify_private_dir(&d2, uid).unwrap();
+        let meta = fs::symlink_metadata(&d1).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), uid);
+
+        let link = base.join("linked");
+        std::os::unix::fs::symlink(&d1, &link).unwrap();
+        assert!(verify_private_dir(&link, uid).is_err());
+
+        let broad = base.join("broad");
+        DirBuilder::new().mode(0o755).create(&broad).unwrap();
+        fs::set_permissions(&broad, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_private_dir(&broad, uid).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn askpass_helper_script_is_private_and_replaces_symlink_without_following_it() {
+        let base = private_test_dir("fooltty-askpass-script-test");
+        let target = base.join("target");
+        fs::write(&target, b"do-not-overwrite").unwrap();
+        let script_link = base.join("ask");
+        std::os::unix::fs::symlink(&target, &script_link).unwrap();
+
+        let script = ensure_askpass_helper_script(&base).unwrap();
+        assert_eq!(script, script_link);
+        assert_eq!(fs::read(&target).unwrap(), b"do-not-overwrite");
+        let meta = fs::symlink_metadata(&script).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let contents = fs::read_to_string(&script).unwrap();
+        assert!(contents.starts_with("#!/bin/sh\nexec '"));
+        assert!(contents.contains("--askpass \"$@\""));
+
+        let broad = base.join("broad");
+        DirBuilder::new().mode(0o755).create(&broad).unwrap();
+        fs::set_permissions(&broad, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_askpass_helper_script(&broad).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

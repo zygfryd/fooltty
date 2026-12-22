@@ -703,16 +703,19 @@ impl AppState {
             return;
         }
 
-        let dir = match window_runtime_dir() {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        self.askpass_helper_path = ensure_askpass_helper_script(&dir).ok();
-        self.askpass_server = AskpassServer::bind(&dir, Arc::clone(&wake_fn)).ok();
-        if let Ok(backing) = BackingSshAgent::discover_or_spawn(&dir) {
-            self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+        match window_runtime_dir() {
+            Ok(dir) => {
+                self.askpass_helper_path = ensure_askpass_helper_script(&dir).ok();
+                self.askpass_server = AskpassServer::bind(&dir, Arc::clone(&wake_fn)).ok();
+                if let Ok(backing) = BackingSshAgent::discover_or_spawn(&dir) {
+                    self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+                }
+                self.runtime_dir = Some(dir);
+            }
+            Err(err) => {
+                eprintln!("fooltty: warning: background services unavailable: {err}");
+            }
         }
-        self.runtime_dir = Some(dir);
 
         if self.tabs.is_empty() && !self.headless_no_pty && self.session_name.is_none() {
             let _ = self.spawn_tab_below_active(None);
