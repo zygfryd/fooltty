@@ -16,6 +16,7 @@ use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::conn_limit::ConnectionLimit;
 use crate::process_info::{
     CallerAttribution, current_uid, inspect_caller, is_descendant_of, parent_pid,
     peer_credentials, process_pgrp, process_tty_matches,
@@ -24,6 +25,7 @@ use crate::pty::set_cloexec;
 
 pub const ENV_ASKPASS_SOCK: &str = "FOOLTTY_ASKPASS_SOCK";
 pub const ENV_ASKPASS_TOKEN: &str = "FOOLTTY_ASKPASS_TOKEN";
+const MAX_ASKPASS_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Keep some room for socket names (`a`, `agent`, `s<tab-id>`) inside the 104-byte
 /// macOS `UNIX_PATH_MAX` limit.
@@ -413,13 +415,14 @@ impl AskpassServer {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let limit = ConnectionLimit::new();
 
         let b_clone = Arc::clone(&bindings);
         let stop_clone = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("fooltty-askpass".into())
             .spawn(move || {
-                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id);
+                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id, limit);
             })?;
 
         Ok(Self {
@@ -487,6 +490,7 @@ fn accept_loop(
     wake: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    limit: ConnectionLimit,
 ) {
     let fd = listener.as_raw_fd();
     while !stop.load(Ordering::SeqCst) {
@@ -497,13 +501,19 @@ fn accept_loop(
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                let Some(slot) = limit.try_acquire() else {
+                    continue;
+                };
                 let b = Arc::clone(&bindings);
                 let tx = ui_tx.clone();
                 let w = Arc::clone(&wake);
                 let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                 let _ = thread::Builder::new()
                     .name("fooltty-askpass-conn".into())
-                    .spawn(move || handle_askpass_conn(stream, req_id, b, tx, w));
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_askpass_conn(stream, req_id, b, tx, w);
+                    });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(_) => break,
@@ -532,8 +542,10 @@ fn handle_askpass_conn(
     // 2. Read length-delimited or newline-delimited JSON request
     let mut line = String::new();
     {
-        let mut reader = BufReader::new(&stream);
-        if reader.read_line(&mut line).is_err() || line.len() > 16 * 1024 {
+        let mut reader = BufReader::new(
+            (&stream).take((MAX_ASKPASS_REQUEST_BYTES + 1) as u64),
+        );
+        if reader.read_line(&mut line).is_err() || line.len() > MAX_ASKPASS_REQUEST_BYTES {
             return;
         }
     }
@@ -969,5 +981,46 @@ mod tests {
         assert!(ensure_askpass_helper_script(&broad).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn askpass_rejects_oversized_request_line_without_queueing() {
+        let dir = private_test_dir("fooltty-askpass-oversize-test");
+        let server = AskpassServer::bind(&dir, Arc::new(|| {})).expect("bind askpass");
+        let token = generate_tab_token();
+        server.register_tab(AskpassTabBinding {
+            tab_id: 1,
+            token: token.clone(),
+            shell_pid: std::process::id() as i32,
+            slave_path: None,
+            fg_pgrp_fn: Arc::new(|| None),
+            skip_tty_pgrp_check: true,
+        });
+
+        let sock = server.socket_path().to_path_buf();
+        let client = thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            let mut request = serde_json::to_string(&WireAskpassReq {
+                token,
+                prompt: "x".repeat(MAX_ASKPASS_REQUEST_BYTES),
+            })
+            .unwrap();
+            request.push('\n');
+            assert!(request.len() > MAX_ASKPASS_REQUEST_BYTES + 1);
+            let _ = stream.write_all(request.as_bytes());
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 1];
+            stream.read(&mut buf)
+        });
+        match client.join().unwrap() {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF after rejected request, got {n} bytes"),
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(err) => panic!("expected EOF or connection reset, got {err}"),
+        }
+        assert!(server.try_recv().is_none());
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

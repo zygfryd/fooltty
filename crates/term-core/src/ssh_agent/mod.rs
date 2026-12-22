@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use nix::sys::wait::{WaitPidFlag, waitpid};
 use nix::unistd::Pid;
 
+use crate::conn_limit::ConnectionLimit;
 use crate::process_info::{CallerAttribution, current_uid, inspect_caller, is_descendant_of, peer_credentials};
 use crate::pty::set_cloexec;
 
@@ -260,6 +261,7 @@ impl SshAgentHub {
         let next_id = Arc::clone(&self.next_req_id);
         let stop_c = Arc::clone(&stop);
         let spid_c = Arc::clone(&shell_pid_arc);
+        let limit = ConnectionLimit::new();
 
         let handle = thread::Builder::new()
             .name(format!("fooltty-ssh-tab-{tab_id}"))
@@ -273,6 +275,9 @@ impl SshAgentHub {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let Some(slot) = limit.try_acquire() else {
+                                continue;
+                            };
                             let bs = backing_sock.clone();
                             let cm = Arc::clone(&comments);
                             let pol = Arc::clone(&policy);
@@ -283,6 +288,7 @@ impl SshAgentHub {
                             let _ = thread::Builder::new()
                                 .name(format!("fooltty-ssh-conn-{tab_id}"))
                                 .spawn(move || {
+                                    let _slot = slot;
                                     handle_agent_client(
                                         stream,
                                         tab_id,

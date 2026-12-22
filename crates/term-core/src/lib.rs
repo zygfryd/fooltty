@@ -2,6 +2,7 @@
 //! and Linux `memfd_create` + `execve` live restart core for `fooltty`.
 
 pub mod askpass;
+mod conn_limit;
 pub mod key_encode;
 pub mod live_restart;
 pub mod process_info;
