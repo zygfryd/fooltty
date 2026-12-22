@@ -52,7 +52,22 @@ pub fn cursor_color() -> Color {
 #[inline]
 pub fn cursor_xor_color(bg: RgbColor) -> Color {
     let cursor = term_core::terminal::ColorPalette::default().cursor;
-    rgb_to_color(RgbColor::new(cursor.r ^ bg.r, cursor.g ^ bg.g, cursor.b ^ bg.b))
+    let xr = cursor.r ^ bg.r;
+    let xg = cursor.g ^ bg.g;
+    let xb = cursor.b ^ bg.b;
+    let lum = |r: u8, g: u8, b: u8| {
+        (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
+    };
+    let (r, g, b) = if (lum(xr, xg, xb) - lum(bg.r, bg.g, bg.b)).abs() < 0.3 {
+        if lum(bg.r, bg.g, bg.b) < 0.5 {
+            (255, 255, 255)
+        } else {
+            (0, 0, 0)
+        }
+    } else {
+        (xr, xg, xb)
+    };
+    rgb_to_color(RgbColor::new(r, g, b))
 }
 
 #[inline]
@@ -276,7 +291,10 @@ fn build_single_row(
         && visible && cline == row.grid_line && usize::from(ccol) < cols {
             let effective_shape =
                 if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
-            let border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
+            let mut border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
+            if !overlay.focused {
+                border_color.a = 0.45;
+            }
             if draw_cursor_shape(
                 &mut shape,
                 ccol,
