@@ -9,7 +9,9 @@
 
 use std::time::Duration;
 
-use rune::{Cursor, Drag, El, Phase, ScrollPos, ScrollSpec, Shape, Tx, col, el, row, text};
+use rune::{
+    Cursor, Cycle, Drag, El, LoopSpec, Phase, ScrollPos, ScrollSpec, Shape, Tx, col, el, row, text,
+};
 
 use crate::input::TERMINAL_FOCUS_KEY;
 use crate::state::{
@@ -22,6 +24,26 @@ const TAB_ROW_GAP: f32 = 2.0;
 const TAB_LIST_PAD_Y: f32 = 4.0;
 const SIDEBAR_HEADER_H: f32 = 36.0;
 const DRAG_AUTOSCROLL_EDGE: f32 = 36.0;
+/// One flash cycle every 1/3 second: three flashes per second while a security request is active.
+const SECURITY_FLASH_PERIOD: f32 = 1.0 / 3.0;
+const SECURITY_FLASH_STOPS: &[(f32, f32)] = &[
+    (0.0, 1.0),
+    (0.35, 1.0),
+    (0.50, 0.25),
+    (0.85, 0.25),
+    (1.0, 1.0),
+];
+
+fn security_attention_flash() -> LoopSpec {
+    LoopSpec::cycle(Cycle {
+        period: SECURITY_FLASH_PERIOD,
+        phase: 0.0,
+        stops: SECURITY_FLASH_STOPS,
+        still: 1.0,
+        fps: Cycle::DISPLAY_RATE,
+    })
+    .essential(true)
+}
 
 pub fn sidebar_view(state: &AppState) -> El {
     let c = chrome();
@@ -261,6 +283,9 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
         .child(icons)
         .child(close_btn);
 
+    if tab.has_key_icon() {
+        row_el = row_el.looping(security_attention_flash());
+    }
     if is_active {
         row_el = row_el.border_sides([0.0, 0.0, 0.0, 2.0], c.accent);
     }
