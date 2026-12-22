@@ -595,6 +595,22 @@ fn ctrl_shift_r_sets_pending_live_restart_for_poll_without_premature_exit() {
 }
 
 #[test]
+fn poll_background_normalizes_out_of_range_window_once_without_looping() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.window_size = (1000.0, 640.0);
+    state.scale = 1.0;
+    state.observed_window.set((0.0, 0.0, 0.0));
+
+    assert!(state.poll_background(0.0));
+    assert_eq!(state.window_size, (320.0, 200.0));
+    assert_eq!(state.scale, 1.0);
+    assert!(
+        !state.poll_background(0.0),
+        "normalized out-of-range observed window must not re-trigger sync every poll"
+    );
+}
+
+#[test]
 fn tab_shortcuts_use_ctrl_shift_and_ignore_cmd_t_and_cmd_w() {
     let mut rt = make_headless_app();
     assert_eq!(rt.state.tabs.len(), 1);

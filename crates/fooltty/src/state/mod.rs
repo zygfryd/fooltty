@@ -1042,12 +1042,14 @@ impl AppState {
     pub fn poll_background(&mut self, now_secs: f64) -> bool {
         let mut changed = false;
         let (ow, oh, os) = self.observed_window.get();
-        if (ow - self.window_size.0).abs() > 0.5
-            || (oh - self.window_size.1).abs() > 0.5
-            || (os - self.scale).abs() > 0.01
+        let next_window_size = (ow.max(320.0), oh.max(200.0));
+        let next_scale = if os.is_finite() && os > 0.0 { os } else { 1.0 };
+        if (next_window_size.0 - self.window_size.0).abs() > 0.5
+            || (next_window_size.1 - self.window_size.1).abs() > 0.5
+            || (next_scale - self.scale).abs() > 0.01
         {
-            self.window_size = (ow.max(320.0), oh.max(200.0));
-            self.scale = if os.is_finite() && os > 0.0 { os } else { 1.0 };
+            self.window_size = next_window_size;
+            self.scale = next_scale;
             self.sync_pty_dimensions();
             changed = true;
         }
