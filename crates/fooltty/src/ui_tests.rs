@@ -1191,6 +1191,10 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
         (ww, wh),
         || {
             let mut state = AppState::new_headless_session(80, 24, "test-session");
+            state.scrollback_state_home = Some(
+                std::env::temp_dir()
+                    .join(format!("fooltty-startup-test-home-{}", std::process::id())),
+            );
             state.window_size = (1000.0, 640.0);
             state.observed_window.set((1000.0, 640.0, 1.0));
             state
@@ -1261,6 +1265,9 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
     assert_eq!(
         hex, "df9c5c6d211203810eceb7bc3f0f22d3bf84a7364fb07879d06087ae385b0c58",
         "startup password must deterministically derive the v1 key"
+    );
+    let _ = std::fs::remove_dir_all(
+        std::env::temp_dir().join(format!("fooltty-startup-test-home-{}", std::process::id())),
     );
 }
 
@@ -1340,4 +1347,270 @@ fn window_app_id_combines_fooltty_and_optional_session() {
     assert_eq!(crate::app_id_for_session(None), "fooltty");
     assert_eq!(crate::app_id_for_session(Some("   ")), "fooltty");
     assert_eq!(crate::app_id_for_session(Some("work")), "fooltty.work");
+}
+
+#[test]
+fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not() {
+    use term_core::scrollback_store::{
+        chunk_aad, decrypt_and_decompress, derive_tab_key, load_chunk_file,
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-history-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let mut state = AppState::new_headless_session(80, 24, "work-1");
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("hunter2");
+    state.submit_startup_password();
+    assert!(!state.is_startup_locked());
+
+    let tab1 = state.tabs[0].id;
+    let path1 = state.tab_history_path(tab1).expect("named session tab path");
+    assert_eq!(
+        path1,
+        base.join("fooltty")
+            .join("sessions")
+            .join("work-1")
+            .join(tab1.to_string())
+            .join("1.fthy")
+    );
+    assert!(!path1.exists(), "no empty chunk is created before new scrollback arrives");
+
+    let make_history = |marker: &str| {
+        let mut input = String::new();
+        for i in 0..80 {
+            if i == 10 {
+                input.push_str(marker);
+            } else {
+                input.push_str(&format!("padding line {i}"));
+            }
+            input.push_str("\r\n");
+        }
+        input
+    };
+    let history1 = make_history("persisted line one");
+    state.feed_tab_output(tab1, history1.as_bytes());
+    state.persist_scrollback_now();
+
+    let tab2 = state.spawn_tab_below_active(None).expect("spawn second tab");
+    assert_ne!(tab2, tab1);
+    assert!(tab2 > tab1);
+    let history2 = make_history("second tab history");
+    state.feed_tab_output(tab2, history2.as_bytes());
+    state.persist_scrollback_now();
+    let path2 = state.tab_history_path(tab2).expect("second tab path");
+    assert!(path2.exists());
+    assert_ne!(path1, path2);
+
+    let master = state.master_key.as_ref().expect("master key");
+    let key1 = derive_tab_key(master, "work-1", tab1);
+    let key2 = derive_tab_key(master, "work-1", tab2);
+    assert_ne!(*key1, *key2);
+
+    let raw1 = std::fs::read(&path1).unwrap();
+    assert!(!raw1.windows(10).any(|w| w == b"persisted "));
+    let plaintext1 = load_chunk_file(&path1, &key1, "work-1", tab1, 1)
+        .expect("decrypt tab 1 history");
+    assert!(String::from_utf8_lossy(&plaintext1).contains("persisted line one"));
+    let aad1 = chunk_aad("work-1", tab1, 1);
+    assert_eq!(
+        &*decrypt_and_decompress(&key1, &aad1, &raw1).unwrap(),
+        &*plaintext1
+    );
+    assert!(
+        load_chunk_file(&path1, &key2, "work-1", tab1, 1).is_err(),
+        "a different tab key must not decrypt this tab's history"
+    );
+    assert!(
+        load_chunk_file(&path1, &key1, "work-1", tab1, 2).is_err(),
+        "a chunk id swap must not authenticate"
+    );
+
+    let plaintext2 = load_chunk_file(&path2, &key2, "work-1", tab2, 1)
+        .expect("decrypt tab 2 history");
+    assert!(
+        String::from_utf8_lossy(&plaintext2).contains("second tab history"),
+        "plaintext2={:?}",
+        String::from_utf8_lossy(&plaintext2)
+    );
+
+    // Unnamed sessions must not touch disk at all.
+    let unnamed_base = base.join("unnamed");
+    let mut unnamed = AppState::new_headless(80, 24);
+    unnamed.scrollback_state_home = Some(unnamed_base.clone());
+    unnamed.feed_tab_output(unnamed.tabs[0].id, history1.as_bytes());
+    unnamed.persist_scrollback_now();
+    assert!(!unnamed_base.exists());
+    assert!(
+        unnamed.scrollback_writer.is_none(),
+        "unnamed sessions must not start the persistence writer"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
+    use term_core::scrollback_store::{
+        derive_tab_key, load_chunk_file, max_chunk_id_in, tab_history_chunk_path_in,
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-restore-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "restore-work";
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
+    state.submit_startup_password();
+    assert_eq!(state.tabs.len(), 1);
+    let tab_id = state.tabs[0].id;
+
+    let mut old_input = String::new();
+    for i in 0..60 {
+        if i == 10 {
+            old_input.push_str("OLD SCROLLBACK MARKER");
+        } else {
+            old_input.push_str(&format!("old padding {i}"));
+        }
+        old_input.push_str("\r\n");
+    }
+    state.feed_tab_output(tab_id, old_input.as_bytes());
+    state.persist_scrollback_now();
+
+    let old_max = max_chunk_id_in(&base, session, tab_id);
+    assert!(old_max >= 1);
+    let old_key = *derive_tab_key(state.master_key.as_ref().unwrap(), session, tab_id);
+    let old_chunk_path =
+        tab_history_chunk_path_in(&base, session, tab_id, old_max);
+    assert!(old_chunk_path.exists());
+
+    // Wrong password must fail to unlock rather than silently restoring an empty tab.
+    let mut wrong = AppState::new_headless_named_empty(80, 24, session);
+    wrong.scrollback_state_home = Some(base.clone());
+    wrong.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("wrong-pw");
+    wrong.submit_startup_password();
+    assert!(wrong.is_startup_locked());
+    assert!(wrong.master_key.is_none());
+    assert!(wrong.startup_unlock.as_ref().unwrap().error.is_some());
+
+    // New process/startup in the same named session restores history after unlocking.
+    let mut restored = AppState::new_headless_named_empty(80, 24, session);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
+    restored.submit_startup_password();
+    assert_eq!(restored.tabs.len(), 1);
+    assert_eq!(restored.tabs[0].id, tab_id);
+
+    let hist = restored.tabs[0].engine.history_size();
+    let restored_rows = restored.tabs[0]
+        .engine
+        .snapshot_rows(-(hist as i32), hist);
+    let restored_text: String = restored_rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        restored_text.contains("OLD SCROLLBACK MARKER"),
+        "existing history should be restored: {restored_text:?} old_plain={:?} chunks={:?}",
+        String::from_utf8_lossy(
+            &load_chunk_file(&old_chunk_path, &old_key, session, tab_id, old_max).unwrap()
+        ),
+        term_core::scrollback_store::list_chunks_in(&base, session, tab_id)
+    );
+
+    let new_key = *derive_tab_key(restored.master_key.as_ref().unwrap(), session, tab_id);
+    assert_eq!(&new_key, &old_key);
+    assert_eq!(
+        max_chunk_id_in(&base, session, tab_id),
+        old_max,
+        "no empty chunk should be created until new scrollback arrives"
+    );
+
+    // Feed new output; only new bytes should go to a fresh chunk file.
+    let mut new_input = String::new();
+    for i in 0..80 {
+        if i == 10 {
+            new_input.push_str("NEW SCROLLBACK MARKER");
+        } else {
+            new_input.push_str(&format!("new padding {i}"));
+        }
+        new_input.push_str("\r\n");
+    }
+    restored.feed_tab_output(tab_id, new_input.as_bytes());
+    restored.persist_scrollback_now();
+    let new_max = max_chunk_id_in(&base, session, tab_id);
+    assert_eq!(new_max, old_max + 1, "new scrollback opens a fresh chunk file");
+    let new_chunk_path = tab_history_chunk_path_in(&base, session, tab_id, new_max);
+    let new_plain =
+        load_chunk_file(&new_chunk_path, &new_key, session, tab_id, new_max).unwrap();
+    let new_text = String::from_utf8_lossy(&new_plain);
+    assert!(new_text.contains("NEW SCROLLBACK MARKER"));
+    assert!(
+        !new_text.contains("OLD SCROLLBACK MARKER"),
+        "old restored scrollback must not be re-logged into the new chunk"
+    );
+    let old_plain =
+        load_chunk_file(&old_chunk_path, &old_key, session, tab_id, old_max).unwrap();
+    let old_text = String::from_utf8_lossy(&old_plain);
+    assert!(old_text.contains("OLD SCROLLBACK MARKER"));
+    assert!(!old_text.contains("NEW SCROLLBACK MARKER"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
+    use term_core::scrollback_store::{
+        list_session_tab_ids_in, tab_history_dir_in,
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-close-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "close-work";
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    state.submit_startup_password();
+    assert_eq!(state.tabs.len(), 1);
+    let tab_id = state.tabs[0].id;
+    state.feed_tab_output(tab_id, b"closed tab history\r\n");
+    state.persist_scrollback_now();
+    let dir = tab_history_dir_in(&base, session, tab_id);
+    assert!(dir.exists());
+
+    state.close_tab(tab_id);
+    state.persist_scrollback_now();
+    assert!(!dir.exists(), "closing a tab removes its history directory");
+    assert!(list_session_tab_ids_in(&base, session).is_empty());
+
+    let mut restored = AppState::new_headless_named_empty(80, 24, session);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    restored.submit_startup_password();
+    assert_eq!(restored.tabs.len(), 1);
+    assert!(
+        restored.tabs[0].engine.history_size() == 0,
+        "closed tab history must not be restored"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

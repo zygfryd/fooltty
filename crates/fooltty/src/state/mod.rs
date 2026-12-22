@@ -16,13 +16,15 @@ use term_core::askpass::{
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
+use term_core::scrollback_store::{self, tab_history_path_in, verify_session_key};
+use term_core::scrollback_writer::{ScrollbackSender, ScrollbackWriter};
 use term_core::ssh_agent::{
     BackingSshAgent, RememberDuration, SignDecision, SshAgentHub, TabSignQueue,
 };
 use term_core::terminal::{
     GridPos, SearchMatch, SearchOptions, SelectionKind, TerminalEngine,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::fonts::CellMetrics;
 pub use tab::{PtyMsg, TabState};
@@ -197,6 +199,10 @@ pub struct AppState {
 
     /// Optional `--session` name; when absent, session persistence and master-key prompt are off.
     pub session_name: Option<String>,
+    /// Optional override for the XDG state base directory (used by tests/embedding).
+    pub scrollback_state_home: Option<PathBuf>,
+    /// Background persistence writer thread (created for named unlocked sessions).
+    pub scrollback_writer: Option<ScrollbackWriter>,
     pub window_size: (f32, f32),
     pub scale: f32,
     pub observed_window: std::cell::Cell<(f32, f32, f32)>,
@@ -283,6 +289,7 @@ impl AppState {
             ssh_sign_queue: TabSignQueue::default(),
             ssh_remember: RememberDuration::Once,
             exited: false,
+            scrollback_registered: false,
         };
         s.tabs.push(tab);
         s.active_tab_id = 1;
@@ -304,12 +311,24 @@ impl AppState {
         s
     }
 
+    /// Construct an empty named-session headless `AppState` for testing session restore.
+    #[cfg(test)]
+    pub fn new_headless_named_empty(cols: u16, rows: u16, session: &str) -> Self {
+        let mut s = Self::new_headless(cols, rows);
+        s.tabs.clear();
+        s.active_tab_id = 0;
+        s.next_tab_id = 1;
+        s.set_session_name(Some(session.to_string()));
+        s
+    }
+
     fn new_empty(headless_no_pty: bool) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab_id: 0,
             next_tab_id: 1,
             session_name: None,
+            scrollback_state_home: None,
             window_size: (1160.0, 760.0),
             scale: 1.0,
             observed_window: std::cell::Cell::new((1160.0, 760.0, 1.0)),
@@ -342,6 +361,7 @@ impl AppState {
             waker: None,
             master_key: None,
             startup_unlock: None,
+            scrollback_writer: None,
             pending_live_restart: false,
             pty_drain_pending: false,
             should_close_window: false,
@@ -364,16 +384,159 @@ impl AppState {
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
         let changed = self.session_name != name;
-        self.session_name = name;
         if changed {
+            self.drain_readers_to_writer();
+            self.session_name = name;
             self.master_key = None;
             self.startup_unlock = None;
+            if let Some(mut writer) = self.scrollback_writer.take() {
+                writer.shutdown();
+            }
+            for tab in &mut self.tabs {
+                tab.scrollback_registered = false;
+            }
+        } else {
+            self.session_name = name;
         }
         if self.session_name.is_some() && self.master_key.is_none() {
             self.startup_unlock = Some(StartupUnlockState::default());
         } else if self.session_name.is_none() {
             self.master_key = None;
             self.startup_unlock = None;
+        }
+        if changed
+            && let Some(session) = self.session_name.as_deref()
+            && let Ok(state_home) = self.history_state_home()
+        {
+            match scrollback_store::next_tab_id_in(&state_home, session) {
+                Some(existing_next) => {
+                    self.next_tab_id = self.next_tab_id.max(existing_next).max(1);
+                }
+                None => self.next_tab_id = u64::MAX,
+            }
+        }
+    }
+
+    fn history_state_home(&self) -> io::Result<PathBuf> {
+        match &self.scrollback_state_home {
+            Some(path) => Ok(path.clone()),
+            None => scrollback_store::xdg_state_home(),
+        }
+    }
+
+    /// History file path for a tab in the active named session, if persistence applies.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tab_history_path(&self, tab_id: u64) -> Option<PathBuf> {
+        let session = self.session_name.as_deref()?;
+        let state_home = self.history_state_home().ok()?;
+        Some(tab_history_path_in(&state_home, session, tab_id))
+    }
+
+    fn ensure_scrollback_sender(&mut self) -> Option<ScrollbackSender> {
+        self.session_name.as_ref()?;
+        if self.scrollback_writer.is_none()
+            && let Ok(writer) = ScrollbackWriter::new()
+        {
+            self.scrollback_writer = Some(writer);
+        }
+        self.scrollback_writer.as_ref().map(ScrollbackWriter::sender)
+    }
+
+    /// Stop PTY reader threads, drain queued output into the writer if logging is active,
+    /// and otherwise zeroize the drained plaintext.
+    fn drain_readers_to_writer(&mut self) {
+        let sender = if self.session_name.is_some() && self.master_key.is_some() {
+            self.ensure_scrollback_sender()
+        } else {
+            None
+        };
+        let session = self.session_name.clone();
+        for tab in &mut self.tabs {
+            let mut chunks = tab.stop_reader_thread();
+            if let (Some(sender), Some(session)) = (&sender, &session) {
+                for chunk in chunks {
+                    sender.append_owned(session, tab.id, chunk);
+                }
+            } else {
+                for chunk in &mut chunks {
+                    chunk.zeroize();
+                }
+            }
+        }
+    }
+
+    pub(super) fn register_tab_for_persistence(
+        &mut self,
+        tab_id: u64,
+        start_chunk_id: Option<u64>,
+    ) {
+        let Some(session) = self.session_name.clone() else {
+            return;
+        };
+        let Some(master) = self.master_key.as_ref().cloned() else {
+            return;
+        };
+        let Ok(state_home) = self.history_state_home() else {
+            return;
+        };
+        let Some(sender) = self.ensure_scrollback_sender() else {
+            return;
+        };
+        sender.register(state_home, &session, tab_id, &master, start_chunk_id);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.scrollback_registered = true;
+        }
+    }
+
+    pub(super) fn attach_persistence_to_tabs(&mut self) {
+        let pending: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.scrollback_registered)
+            .map(|t| t.id)
+            .collect();
+        for tab_id in pending {
+            self.register_tab_for_persistence(tab_id, None);
+        }
+    }
+
+    /// Flush all previously queued scrollback I/O and wait for the worker to finish.
+    #[allow(dead_code)]
+    pub fn flush_scrollback(&mut self, _now_secs: f64, _force: bool) {
+        self.persist_scrollback_now();
+    }
+
+    /// Synchronously wait for all queued scrollback writes/removals to complete.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn persist_scrollback_now(&mut self) {
+        if let Some(writer) = &self.scrollback_writer {
+            let _ = writer.sender().flush_sync();
+        }
+    }
+
+    /// Latest background scrollback persistence error, if any.
+    #[allow(dead_code)]
+    pub fn scrollback_io_error(&self) -> Option<String> {
+        self.scrollback_writer
+            .as_ref()
+            .and_then(|writer| writer.sender().last_error())
+    }
+
+    /// Feed output into a tab engine and queue it for persistence when logging is active.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn feed_tab_output(&mut self, tab_id: u64, bytes: &[u8]) {
+        let log = self.session_name.is_some() && self.master_key.is_some();
+        if log {
+            let _ = self.ensure_scrollback_sender();
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let _ = tab.engine.feed(bytes);
+        }
+        if log
+            && let (Some(sender), Some(session)) =
+                (self.scrollback_writer.as_ref().map(ScrollbackWriter::sender), self.session_name.as_deref())
+        {
+            sender.append_owned(session, tab_id, bytes.to_vec());
         }
     }
 
@@ -474,7 +637,7 @@ impl AppState {
         }
         self.runtime_dir = Some(dir);
 
-        if self.tabs.is_empty() && !self.headless_no_pty {
+        if self.tabs.is_empty() && !self.headless_no_pty && self.session_name.is_none() {
             let _ = self.spawn_tab_below_active(None);
         }
     }
@@ -550,10 +713,33 @@ impl AppState {
 
     /// Spawn a new tab **directly below** the currently active tab, inheriting its CWD (Section 6).
     pub fn spawn_tab_below_active(&mut self, explicit_cwd: Option<PathBuf>) -> io::Result<u64> {
+        self.spawn_tab_inner(explicit_cwd, None, true)
+    }
+
+    pub(super) fn spawn_tab_inner(
+        &mut self,
+        explicit_cwd: Option<PathBuf>,
+        forced_id: Option<u64>,
+        register_persistence: bool,
+    ) -> io::Result<u64> {
         let cwd = explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd));
         let (cols, rows, m) = self.compute_grid_dims();
-        let tab_id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let tab_id = match forced_id {
+            Some(id) => {
+                let next = id
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("tab id space exhausted"))?;
+                self.next_tab_id = self.next_tab_id.max(next);
+                id
+            }
+            None => {
+                let id = self.next_tab_id;
+                self.next_tab_id = id
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("tab id space exhausted"))?;
+                id
+            }
+        };
         let token = generate_tab_token();
 
         let (pty, pty_rx, pty_stop, pty_thread, ssh_proxy, fallback_title) = if self.headless_no_pty
@@ -634,12 +820,16 @@ impl AppState {
             ssh_sign_queue: TabSignQueue::default(),
             ssh_remember: RememberDuration::Once,
             exited: false,
+            scrollback_registered: false,
         };
 
         let insert_idx = self.active_tab_index().map_or(self.tabs.len(), |i| i + 1);
         self.tabs.insert(insert_idx, tab);
         self.active_tab_id = tab_id;
         self.context_menu = None;
+        if register_persistence && self.session_name.is_some() && self.master_key.is_some() {
+            self.register_tab_for_persistence(tab_id, None);
+        }
         Ok(tab_id)
     }
 
@@ -651,6 +841,12 @@ impl AppState {
         };
         if let Some(askpass) = &self.askpass_server {
             askpass.unregister_tab(tab_id);
+        }
+        if let (Some(session), Ok(state_home)) =
+            (self.session_name.clone(), self.history_state_home())
+            && let Some(sender) = self.ensure_scrollback_sender()
+        {
+            sender.remove_tab(state_home, &session, tab_id);
         }
         let mut removed = self.tabs.remove(idx);
         removed.cancel_inflight_modals();
@@ -783,12 +979,19 @@ impl AppState {
         const MAX_DRAIN_BYTES_PER_TAB: usize = 2 * 1024 * 1024;
         const MAX_DRAIN_TIME_PER_TAB: std::time::Duration = std::time::Duration::from_millis(8);
         let active_id = self.active_tab_id;
+        let log_sender = if self.session_name.is_some() && self.master_key.is_some() {
+            self.ensure_scrollback_sender()
+        } else {
+            None
+        };
+        let log_session = self.session_name.clone();
         let mut exited_ids = Vec::new();
         let mut has_more_pty = false;
         for tab in &mut self.tabs {
             let mut got_output = false;
             let mut got_termios = false;
             let mut pty_writes = Vec::new();
+            let mut logged_chunks = Vec::new();
             let mut hit_budget = false;
             if let Some(rx) = &tab.pty_rx {
                 let mut drained_bytes = 0usize;
@@ -800,6 +1003,9 @@ impl AppState {
                             drained_bytes += chunk.len();
                             drained_chunks += 1;
                             let ev = tab.engine.feed(&chunk);
+                            if log_sender.is_some() {
+                                logged_chunks.push(chunk);
+                            }
                             if ev.bell && tab.id != active_id {
                                 tab.bell_unread = true;
                             }
@@ -829,6 +1035,11 @@ impl AppState {
                 }
                 if hit_budget && !tab.exited {
                     has_more_pty = true;
+                }
+            }
+            if let (Some(sender), Some(session)) = (&log_sender, &log_session) {
+                for chunk in logged_chunks {
+                    sender.append_owned(session, tab.id, chunk);
                 }
             }
             for w in pty_writes {
@@ -1019,10 +1230,22 @@ impl AppState {
         unlock.password.replace_text("");
         unlock.error = None;
         let key = MasterKey::derive(&password);
+        if let Some(session) = self.session_name.clone()
+            && let Ok(state_home) = self.history_state_home()
+            && verify_session_key(&state_home, &session, &key).is_err()
+        {
+            if let Some(unlock) = self.startup_unlock.as_mut() {
+                unlock.error = Some("Incorrect password or corrupted scrollback history");
+                unlock.focus = StartupModalFocus::Input;
+            }
+            return;
+        }
         self.master_key = Some(key);
         self.startup_unlock = None;
         self.modal_last_id = ActiveModalId::None;
         self.modal_grace_until = 0.0;
+        self.restore_named_session_tabs();
+        self.attach_persistence_to_tabs();
     }
 
     /// Dismiss the startup prompt and request window close without deriving a key.
@@ -1114,6 +1337,10 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.drain_readers_to_writer();
+        if let Some(mut writer) = self.scrollback_writer.take() {
+            writer.shutdown();
+        }
         // Wipe the in-memory key/password promptly on shutdown.
         self.master_key = None;
         self.startup_unlock = None;

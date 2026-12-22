@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rune::TextEdit;
+use zeroize::Zeroize;
 use term_core::askpass::{AskpassTabBinding, TabAskpassQueue};
 use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
 use term_core::pty::{PtySession, is_fd_termios_password_prompt};
@@ -46,6 +47,7 @@ pub struct TabState {
     pub ssh_sign_queue: TabSignQueue,
     pub ssh_remember: RememberDuration,
     pub exited: bool,
+    pub scrollback_registered: bool,
 }
 
 impl TabState {
@@ -168,14 +170,28 @@ impl TabState {
 
     /// Stop the PTY reader thread cleanly without closing the underlying PTY master FD
     /// (used prior to Linux `execve` live restart).
-    pub fn stop_reader_thread(&mut self) {
+    /// Stop the PTY reader thread, draining any already-queued output chunks into the engine.
+    pub fn stop_reader_thread(&mut self) -> Vec<Vec<u8>> {
         if let Some(stop) = self.pty_stop.take() {
             stop.store(true, Ordering::SeqCst);
         }
         if let Some(h) = self.pty_thread.take() {
             let _ = h.join();
         }
-        self.pty_rx = None;
+        let mut drained = Vec::new();
+        if let Some(rx) = self.pty_rx.take() {
+            while let Ok(msg) = rx.try_recv() {
+                if let PtyMsg::Output(chunk) = msg {
+                    let events = self.engine.feed(&chunk);
+                    for reply in events.pty_writes {
+                        self.write_pty(&reply);
+                    }
+                    drained.push(chunk);
+                }
+            }
+            self.refresh_termios_state();
+        }
+        drained
     }
 
     /// Cancel any in-flight askpass / SSH signature modals cleanly (Section 9).
@@ -189,7 +205,10 @@ impl TabState {
 impl Drop for TabState {
     fn drop(&mut self) {
         self.cancel_inflight_modals();
-        self.stop_reader_thread();
+        let mut drained = self.stop_reader_thread();
+        for chunk in &mut drained {
+            chunk.zeroize();
+        }
     }
 }
 

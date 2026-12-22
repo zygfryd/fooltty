@@ -6,9 +6,13 @@ use std::sync::Arc;
 use rune::TextEdit;
 use term_core::askpass::{AskpassServer, TabAskpassQueue, ensure_askpass_helper_script};
 use term_core::live_restart::LiveRestartState;
+use term_core::scrollback_store::{
+    SCROLLBACK_RESTORE_MAX_BYTES, list_session_tab_ids_in, load_tab_history_within_limit,
+};
 use term_core::pty::PtySession;
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
+use zeroize::Zeroize;
 
 use super::tab::{TabState, make_askpass_binding, spawn_pty_reader};
 use super::{
@@ -43,6 +47,7 @@ impl AppState {
         self.window_size = saved.window_size;
         self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         self.split_ratio = saved.split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        let saved_active_tab_id = saved.active_tab_id;
         self.active_tab_id = saved.active_tab_id;
         self.next_tab_id = saved.next_tab_id;
         self.runtime_dir = Some(saved.runtime_dir.clone());
@@ -118,12 +123,98 @@ impl AppState {
                 ssh_sign_queue: TabSignQueue::default(),
                 ssh_remember: RememberDuration::Once,
                 exited: false,
+                scrollback_registered: false,
             });
         }
 
+        if self.tabs.is_empty()
+            && (self.session_name.is_none() || self.master_key.is_some())
+        {
+            let _ = self.spawn_tab_below_active(None);
+        }
+        if self.tabs.iter().any(|t| t.id == saved_active_tab_id) {
+            self.active_tab_id = saved_active_tab_id;
+        } else if !self.tabs.is_empty() {
+            self.active_tab_id = self.tabs[0].id;
+        }
+        self.attach_persistence_to_tabs();
+    }
+
+    /// Restore named-session tabs from encrypted scrollback chunks after the master key becomes
+    /// available. Loads at most 10 MB of uncompressed history per tab and opens a fresh chunk
+    /// for new scrollback so restored history is never re-logged.
+    pub(super) fn restore_named_session_tabs(&mut self) {
+        let Some(session) = self.session_name.clone() else {
+            return;
+        };
+        if !self.tabs.is_empty() {
+            return;
+        }
+        let Ok(state_home) = self.history_state_home() else {
+            let _ = self.spawn_tab_below_active(None);
+            return;
+        };
+        let tab_ids = list_session_tab_ids_in(&state_home, &session);
+        if tab_ids.is_empty() {
+            let _ = self.spawn_tab_below_active(None);
+            return;
+        }
+        let Some(master) = self.master_key.as_ref().cloned() else {
+            return;
+        };
+        let mut registrations = Vec::new();
+        for tab_id in tab_ids {
+            let id = match self.spawn_tab_inner(None, Some(tab_id), false) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("fooltty: failed to restore tab {tab_id}: {err}");
+                    continue;
+                }
+            };
+            let loaded = load_tab_history_within_limit(
+                &state_home,
+                &session,
+                tab_id,
+                &master,
+                SCROLLBACK_RESTORE_MAX_BYTES,
+            );
+            if !loaded.failed_chunk_ids.is_empty() {
+                eprintln!(
+                    "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
+                    loaded.failed_chunk_ids
+                );
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                && !loaded.bytes.is_empty()
+            {
+                let _ = tab.engine.feed(loaded.bytes.as_slice());
+                // Reset modes/margins/origin/charset/cursor inherited from the saved stream.
+                tab.engine.feed(
+                    b"\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b(B\x1b[2 q\x1b[H",
+                );
+                // Move to the bottom row and push every visible row into scrollback.
+                let rows = tab.engine.rows();
+                let mut push = format!("\x1b[{rows};1H").into_bytes();
+                for _ in 0..rows {
+                    push.extend_from_slice(b"\r\n");
+                }
+                let _ = tab.engine.feed(&push);
+                tab.engine.set_title(None);
+                tab.engine.set_osc7_cwd(None);
+            }
+            match loaded.max_chunk_id.checked_add(1) {
+                Some(next_id) => registrations.push((tab_id, next_id)),
+                None => {
+                    eprintln!("fooltty: scrollback chunk id space exhausted for tab {tab_id}");
+                }
+            }
+        }
+        for (tab_id, next_id) in registrations {
+            self.register_tab_for_persistence(tab_id, Some(next_id));
+        }
         if self.tabs.is_empty() {
             let _ = self.spawn_tab_below_active(None);
-        } else if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+        } else {
             self.active_tab_id = self.tabs[0].id;
         }
     }
@@ -137,10 +228,33 @@ impl AppState {
             .clone()
             .ok_or_else(|| io::Error::other("runtime_dir unavailable"))?;
 
-        // 1. Cancel all in-flight askpass & SSH signature modals cleanly and stop reader threads.
+        // 1. Cancel all in-flight askpass & SSH signature modals cleanly, stop reader threads,
+        //    and drain any remaining queued PTY output into the terminal engines and writer.
+        let sender = if self.session_name.is_some() && self.master_key.is_some() {
+            self.ensure_scrollback_sender()
+        } else {
+            None
+        };
+        let session_name = self.session_name.clone();
         for tab in &mut self.tabs {
             tab.cancel_inflight_modals();
-            tab.stop_reader_thread();
+            let mut drained = tab.stop_reader_thread();
+            if let (Some(sender), Some(session)) = (&sender, &session_name) {
+                for chunk in drained {
+                    sender.append_owned(session, tab.id, chunk);
+                }
+            } else {
+                for chunk in &mut drained {
+                    chunk.zeroize();
+                }
+            }
+        }
+        if let Some(writer) = &self.scrollback_writer
+            && !writer.sender().flush_sync()
+        {
+            eprintln!(
+                "fooltty: warning: failed to flush scrollback before live restart; continuing"
+            );
         }
 
         // 2. Release askpass listener FD & backing SSH agent handoff
@@ -216,6 +330,10 @@ mod tests {
     #[test]
     fn live_restart_restores_master_key_and_skips_startup_prompt() {
         let mut state = AppState::new_headless_session(80, 24, "work");
+        state.scrollback_state_home = Some(std::env::temp_dir().join(format!(
+            "fooltty-restart-state-test-{}",
+            std::process::id()
+        )));
         assert!(state.is_startup_locked());
 
         let saved = LiveRestartState {
@@ -248,5 +366,9 @@ mod tests {
             state.master_key.as_ref().map(MasterKey::as_bytes),
             Some(&[0x42; 32])
         );
+        let _ = std::fs::remove_dir_all(format!(
+            "/tmp/fooltty-restart-state-test-{}",
+            std::process::id()
+        ));
     }
 }
