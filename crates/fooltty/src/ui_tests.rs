@@ -1706,3 +1706,73 @@ fn restore_keeps_short_and_alt_screen_content_visible() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn repeated_save_restore_does_not_expose_zsh_partial_line_marker() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-repeat-restore-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "repeat-restore";
+
+    let mut initial = AppState::new_headless_named_empty(80, 24, session);
+    initial.scrollback_state_home = Some(base.clone());
+    initial.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    initial.submit_startup_password();
+    let tab_id = initial.tabs[0].id;
+    initial.feed_tab_output(tab_id, b"OLD PROMPT> ");
+    initial.persist_scrollback_now();
+
+    let mut previous_visible = String::new();
+    for cycle in 0..3 {
+        let mut restored = AppState::new_headless_named_empty(80, 24, session);
+        restored.scrollback_state_home = Some(base.clone());
+        restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+        restored.submit_startup_password();
+        let tab = restored.tabs.iter().find(|t| t.id == tab_id).expect("tab restored");
+        let hist = tab.engine.history_size();
+        let all_rows = tab.engine.snapshot_rows(-(hist as i32), hist + usize::from(tab.engine.rows()));
+        let all_text: String = all_rows
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_text.contains('%'),
+            "cycle {cycle}: zsh PROMPT_SP marker leaked into restored terminal: {all_text:?}"
+        );
+        assert!(all_text.contains("PROMPT>"), "cycle {cycle}: prompt missing: {all_text:?}");
+        // Simulate zsh's reverse-video partial-line marker before the next prompt.
+        let prompt = format!("\x1b[7m%\x1b[0m\rCYCLE{cycle}> ");
+        restored.feed_tab_output(tab_id, prompt.as_bytes());
+        restored.persist_scrollback_now();
+        let tab = restored.tabs.iter().find(|t| t.id == tab_id).unwrap();
+        let rows = tab.engine.snapshot_rows(0, usize::from(tab.engine.rows()));
+        let visible: String = rows
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!visible.contains('%'), "cycle {cycle}: marker visible after prompt overwrite: {visible:?}");
+        assert!(visible.contains(&format!("CYCLE{cycle}>")));
+        previous_visible = visible;
+    }
+    assert!(previous_visible.contains("CYCLE2>"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

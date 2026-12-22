@@ -43,10 +43,11 @@ pub struct SavedTabState {
     pub ssh_proxy_listener_fd: Option<RawFd>,
     pub ssh_proxy_socket_path: PathBuf,
     pub bell_unread: bool,
+    pub scrollback_prefix: Vec<u8>,
     pub vt: VtSnapshot,
 }
 
-pub const LIVE_RESTART_FORMAT_VERSION: u32 = 3;
+pub const LIVE_RESTART_FORMAT_VERSION: u32 = 4;
 
 /// Parse `--restore-fd=<N>` from CLI arguments if present.
 pub fn parse_restore_fd_arg(args: &[String]) -> Option<RawFd> {
@@ -225,6 +226,7 @@ mod tests {
                 ssh_proxy_listener_fd: Some(12),
                 ssh_proxy_socket_path: PathBuf::from("/tmp/t-1000-1234/s3"),
                 bell_unread: true,
+                scrollback_prefix: b"\x1b[24;1H".to_vec(),
                 vt: engine.export_vt_snapshot(),
             }],
         };
@@ -238,6 +240,7 @@ mod tests {
         assert_eq!(restored.tabs.len(), 1);
         assert_eq!(restored.tabs[0].vt.title.as_deref(), Some("live-session"));
         assert!(restored.tabs[0].bell_unread);
+        assert_eq!(restored.tabs[0].scrollback_prefix, b"\x1b[24;1H");
         assert_eq!(
             restored.master_key.as_ref().map(MasterKey::as_bytes),
             Some(&[0x5a; 32])

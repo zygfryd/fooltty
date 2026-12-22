@@ -290,6 +290,7 @@ impl AppState {
             ssh_remember: RememberDuration::Once,
             exited: false,
             scrollback_registered: false,
+            scrollback_pending_prefix: Zeroizing::new(Vec::new()),
         };
         s.tabs.push(tab);
         s.active_tab_id = 1;
@@ -394,6 +395,8 @@ impl AppState {
             }
             for tab in &mut self.tabs {
                 tab.scrollback_registered = false;
+                tab.scrollback_pending_prefix.zeroize();
+                tab.scrollback_pending_prefix.clear();
             }
         } else {
             self.session_name = name;
@@ -455,7 +458,12 @@ impl AppState {
             let mut chunks = tab.stop_reader_thread();
             if let (Some(sender), Some(session)) = (&sender, &session) {
                 for chunk in chunks {
-                    sender.append_owned(session, tab.id, chunk);
+                    if sender.append_owned(session, tab.id, chunk)
+                        && !tab.scrollback_pending_prefix.is_empty()
+                    {
+                        tab.scrollback_pending_prefix.zeroize();
+                        tab.scrollback_pending_prefix.clear();
+                    }
                 }
             } else {
                 for chunk in &mut chunks {
@@ -469,6 +477,7 @@ impl AppState {
         &mut self,
         tab_id: u64,
         start_chunk_id: Option<u64>,
+        initial_prefix: Zeroizing<Vec<u8>>,
     ) {
         let Some(session) = self.session_name.clone() else {
             return;
@@ -482,21 +491,30 @@ impl AppState {
         let Some(sender) = self.ensure_scrollback_sender() else {
             return;
         };
-        sender.register(state_home, &session, tab_id, &master, start_chunk_id);
+        let tab_prefix = initial_prefix.clone();
+        sender.register(
+            state_home,
+            &session,
+            tab_id,
+            &master,
+            start_chunk_id,
+            initial_prefix.to_vec(),
+        );
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.scrollback_registered = true;
+            tab.scrollback_pending_prefix = tab_prefix;
         }
     }
 
     pub(super) fn attach_persistence_to_tabs(&mut self) {
-        let pending: Vec<u64> = self
+        let pending: Vec<(u64, Zeroizing<Vec<u8>>)> = self
             .tabs
             .iter()
             .filter(|t| !t.scrollback_registered)
-            .map(|t| t.id)
+            .map(|t| (t.id, t.scrollback_pending_prefix.clone()))
             .collect();
-        for tab_id in pending {
-            self.register_tab_for_persistence(tab_id, None);
+        for (tab_id, prefix) in pending {
+            self.register_tab_for_persistence(tab_id, None, prefix);
         }
     }
 
@@ -532,11 +550,21 @@ impl AppState {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             let _ = tab.engine.feed(bytes);
         }
-        if log
-            && let (Some(sender), Some(session)) =
-                (self.scrollback_writer.as_ref().map(ScrollbackWriter::sender), self.session_name.as_deref())
+        let sent = if log
+            && let (Some(sender), Some(session)) = (
+                self.scrollback_writer.as_ref().map(ScrollbackWriter::sender),
+                self.session_name.as_deref(),
+            )
         {
-            sender.append_owned(session, tab_id, bytes.to_vec());
+            sender.append_owned(session, tab_id, bytes.to_vec())
+        } else {
+            false
+        };
+        if sent
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            tab.scrollback_pending_prefix.zeroize();
+            tab.scrollback_pending_prefix.clear();
         }
     }
 
@@ -821,6 +849,7 @@ impl AppState {
             ssh_remember: RememberDuration::Once,
             exited: false,
             scrollback_registered: false,
+            scrollback_pending_prefix: Zeroizing::new(Vec::new()),
         };
 
         let insert_idx = self.active_tab_index().map_or(self.tabs.len(), |i| i + 1);
@@ -828,7 +857,7 @@ impl AppState {
         self.active_tab_id = tab_id;
         self.context_menu = None;
         if register_persistence && self.session_name.is_some() && self.master_key.is_some() {
-            self.register_tab_for_persistence(tab_id, None);
+            self.register_tab_for_persistence(tab_id, None, Zeroizing::new(Vec::new()));
         }
         Ok(tab_id)
     }
@@ -1039,7 +1068,12 @@ impl AppState {
             }
             if let (Some(sender), Some(session)) = (&log_sender, &log_session) {
                 for chunk in logged_chunks {
-                    sender.append_owned(session, tab.id, chunk);
+                    if sender.append_owned(session, tab.id, chunk)
+                        && !tab.scrollback_pending_prefix.is_empty()
+                    {
+                        tab.scrollback_pending_prefix.zeroize();
+                        tab.scrollback_pending_prefix.clear();
+                    }
                 }
             }
             for w in pty_writes {

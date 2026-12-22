@@ -36,6 +36,7 @@ enum Cmd {
         tab_id: u64,
         master: MasterKey,
         start_chunk_id: Option<u64>,
+        initial_prefix: Zeroizing<Vec<u8>>,
     },
     Append {
         session: String,
@@ -70,11 +71,13 @@ struct TabWriter {
     last_save: Option<Instant>,
     next_retry: Option<Instant>,
     retry_backoff: Duration,
+    pending_prefix: Zeroizing<Vec<u8>>,
 }
 
 impl Drop for TabWriter {
     fn drop(&mut self) {
         self.buf.zeroize();
+        self.pending_prefix.zeroize();
     }
 }
 
@@ -190,6 +193,17 @@ fn append_bytes(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
     if bytes.is_empty() {
         return;
     }
+    if !tab.pending_prefix.is_empty() {
+        let mut prefix = std::mem::take(&mut *tab.pending_prefix);
+        if tab.buf.is_empty() {
+            tab.buf = prefix;
+        } else {
+            prefix.extend_from_slice(&tab.buf);
+            let mut old_buf = std::mem::replace(&mut tab.buf, prefix);
+            old_buf.zeroize();
+        }
+        tab.dirty = true;
+    }
     if tab.buf.len() >= MAX_BUFFER_BYTES {
         bytes.zeroize();
         mark_failure(
@@ -272,6 +286,7 @@ fn process_cmd(
             tab_id,
             master,
             start_chunk_id,
+            initial_prefix,
         } => {
             let key = derive_tab_key(&master, &session, tab_id);
             let chunk_id = match start_chunk_id {
@@ -300,6 +315,7 @@ fn process_cmd(
                 last_save: None,
                 next_retry: None,
                 retry_backoff: SCROLLBACK_FLUSH_INTERVAL,
+                pending_prefix: initial_prefix,
             };
             tabs.insert((session, tab_id), tab);
         }
@@ -386,6 +402,7 @@ impl ScrollbackSender {
         tab_id: u64,
         master: &MasterKey,
         start_chunk_id: Option<u64>,
+        initial_prefix: Vec<u8>,
     ) {
         let cmd = Cmd::Register {
             state_home,
@@ -393,35 +410,35 @@ impl ScrollbackSender {
             tab_id,
             master: master.clone(),
             start_chunk_id,
+            initial_prefix: Zeroizing::new(initial_prefix),
         };
-        if let Err(err) = self.tx.try_send(cmd) {
-            match err {
-                TrySendError::Full(cmd) | TrySendError::Disconnected(cmd) => {
-                    note_error(&self.error, "scrollback command queue unavailable");
-                    drop(cmd);
-                }
-            }
+        if self.tx.send(cmd).is_err() {
+            note_error(&self.error, "scrollback writer unavailable during register");
         }
     }
 
-    pub fn append_owned(&self, session: &str, tab_id: u64, bytes: Vec<u8>) {
+    pub fn append_owned(&self, session: &str, tab_id: u64, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
-            return;
+            return true;
         }
         let cmd = Cmd::Append {
             session: session.to_string(),
             tab_id,
             bytes: Zeroizing::new(bytes),
         };
-        if let Err(err) = self.tx.try_send(cmd) {
-            match err {
-                TrySendError::Full(cmd) | TrySendError::Disconnected(cmd) => {
-                    note_error(
-                        &self.error,
-                        "scrollback write queue full/unavailable; dropping new output",
-                    );
-                    drop(cmd);
+        match self.tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(err) => {
+                match err {
+                    TrySendError::Full(cmd) | TrySendError::Disconnected(cmd) => {
+                        note_error(
+                            &self.error,
+                            "scrollback write queue full/unavailable; dropping new output",
+                        );
+                        drop(cmd);
+                    }
                 }
+                false
             }
         }
     }
@@ -432,13 +449,8 @@ impl ScrollbackSender {
             session: session.to_string(),
             tab_id,
         };
-        if let Err(err) = self.tx.try_send(cmd) {
-            match err {
-                TrySendError::Full(cmd) | TrySendError::Disconnected(cmd) => {
-                    note_error(&self.error, "scrollback command queue unavailable");
-                    drop(cmd);
-                }
-            }
+        if self.tx.send(cmd).is_err() {
+            note_error(&self.error, "scrollback writer unavailable during remove");
         }
     }
 

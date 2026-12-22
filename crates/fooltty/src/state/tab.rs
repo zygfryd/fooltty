@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rune::TextEdit;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 use term_core::askpass::{AskpassTabBinding, TabAskpassQueue};
 use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
 use term_core::pty::{PtySession, is_fd_termios_password_prompt};
@@ -48,6 +48,7 @@ pub struct TabState {
     pub ssh_remember: RememberDuration,
     pub exited: bool,
     pub scrollback_registered: bool,
+    pub scrollback_pending_prefix: Zeroizing<Vec<u8>>,
 }
 
 impl TabState {

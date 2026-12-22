@@ -13,6 +13,8 @@ use term_core::pty::PtySession;
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
 #[cfg(target_os = "linux")]
+use zeroize::Zeroizing;
+#[cfg(target_os = "linux")]
 use zeroize::Zeroize;
 
 use super::tab::{TabState, make_askpass_binding, spawn_pty_reader};
@@ -125,6 +127,7 @@ impl AppState {
                 ssh_remember: RememberDuration::Once,
                 exited: false,
                 scrollback_registered: false,
+                scrollback_pending_prefix: Zeroizing::new(st.scrollback_prefix),
             });
         }
 
@@ -185,9 +188,10 @@ impl AppState {
                     loaded.failed_chunk_ids
                 );
             }
+            let mut transition = Zeroizing::new(Vec::new());
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                 let alt_text = if !loaded.bytes.is_empty() && tab.engine.is_alt_screen() {
-                    Some(snapshot_screen_text(&tab.engine))
+                    Some(Zeroizing::new(snapshot_screen_text(&tab.engine)))
                 } else {
                     None
                 };
@@ -195,7 +199,11 @@ impl AppState {
                     let _ = tab.engine.feed(loaded.bytes.as_slice());
                 }
                 if alt_text.is_some() || !loaded.bytes.is_empty() {
-                    let alt_text = alt_text.or_else(|| tab.engine.is_alt_screen().then(|| snapshot_screen_text(&tab.engine)));
+                    let alt_text = alt_text.or_else(|| {
+                        tab.engine
+                            .is_alt_screen()
+                            .then(|| Zeroizing::new(snapshot_screen_text(&tab.engine)))
+                    });
                     tab.engine.reset_input_parser();
                     let mut reset = String::from(
                         "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
@@ -204,9 +212,12 @@ impl AppState {
                     for col in (9..=cols).step_by(8) {
                         reset.push_str(&format!("\x1b[{col}G\x1bH"));
                     }
+                    transition.extend_from_slice(reset.as_bytes());
                     let _ = tab.engine.feed(reset.as_bytes());
                     if let Some(text) = alt_text {
                         // Preserve the last visible alternate-screen frame instead of dropping it.
+                        transition.extend_from_slice(b"\x1b[2J\x1b[H");
+                        transition.extend_from_slice(text.as_bytes());
                         let _ = tab.engine.feed(b"\x1b[2J\x1b[H");
                         let _ = tab.engine.feed(text.as_bytes());
                     }
@@ -220,17 +231,18 @@ impl AppState {
                 } else {
                     format!("\x1b[{rows};1H")
                 };
+                transition.extend_from_slice(ready.as_bytes());
                 let _ = tab.engine.feed(ready.as_bytes());
             }
             match loaded.max_chunk_id.checked_add(1) {
-                Some(next_id) => registrations.push((tab_id, next_id)),
+                Some(next_id) => registrations.push((tab_id, next_id, transition)),
                 None => {
                     eprintln!("fooltty: scrollback chunk id space exhausted for tab {tab_id}");
                 }
             }
         }
-        for (tab_id, next_id) in registrations {
-            self.register_tab_for_persistence(tab_id, Some(next_id));
+        for (tab_id, next_id, transition) in registrations {
+            self.register_tab_for_persistence(tab_id, Some(next_id), transition);
         }
         if self.tabs.is_empty() {
             let _ = self.spawn_tab_below_active(None);
@@ -261,7 +273,10 @@ impl AppState {
             let mut drained = tab.stop_reader_thread();
             if let (Some(sender), Some(session)) = (&sender, &session_name) {
                 for chunk in drained {
-                    sender.append_owned(session, tab.id, chunk);
+                    if sender.append_owned(session, tab.id, chunk) {
+                        tab.scrollback_pending_prefix.zeroize();
+                        tab.scrollback_pending_prefix.clear();
+                    }
                 }
             } else {
                 for chunk in &mut drained {
@@ -315,6 +330,7 @@ impl AppState {
                 ssh_proxy_listener_fd,
                 ssh_proxy_socket_path,
                 bell_unread: tab.bell_unread,
+                scrollback_prefix: tab.scrollback_pending_prefix.to_vec(),
                 vt: tab.engine.export_vt_snapshot(),
             });
         }
