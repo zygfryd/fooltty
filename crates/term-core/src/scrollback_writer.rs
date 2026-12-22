@@ -2,7 +2,8 @@
 //!
 //! Output is compressed and AES-128-CTR encrypted incrementally on a worker thread and appended
 //! directly to the active chunk file. No chunk is rewritten from scratch and no per-flush frames
-//! are used. Chunks rotate at 10 MB of uncompressed input. The command queue is bounded and
+//! are used. Chunks rotate at 10 MB of uncompressed input. Appends are batched (~1 s or 256 KiB)
+//! before flushing/syncing data and publishing a MAC sidecar. The command queue is bounded and
 //! failures back off instead of spinning.
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,8 @@ const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const BATCH_COMMIT_INTERVAL: Duration = Duration::from_secs(1);
+const BATCH_COMMIT_BYTES: usize = 256 * 1024;
 const ZSTD_LEVEL: i32 = 3;
 const GAP_RESET: &[u8] =
     b"\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?25h\x1b[H";
@@ -72,6 +75,8 @@ struct TabWriter {
     chunk_uncompressed: usize,
     encoder: Option<zstd::stream::write::Encoder<'static, ChunkEncryptWriter>>,
     pending_prefix: Zeroizing<Vec<u8>>,
+    batch_buf: Zeroizing<Vec<u8>>,
+    batch_due: Option<Instant>,
     retry_buf: Zeroizing<Vec<u8>>,
     next_retry: Option<Instant>,
     retry_backoff: Duration,
@@ -80,6 +85,7 @@ struct TabWriter {
 impl Drop for TabWriter {
     fn drop(&mut self) {
         self.pending_prefix.zeroize();
+        self.batch_buf.zeroize();
         self.retry_buf.zeroize();
     }
 }
@@ -195,14 +201,15 @@ fn write_stream(tab: &mut TabWriter, data: &[u8]) -> Result<(), (usize, String)>
                 encoder.write_all(slice)?;
                 encoder.flush()?;
             }
-            let (ct_len, tag) = {
-                let writer = tab
-                    .encoder
-                    .as_ref()
-                    .expect("encoder opened above")
-                    .get_ref();
-                (writer.ciphertext_len(), writer.mac_tag())
-            };
+            let writer = tab
+                .encoder
+                .as_ref()
+                .expect("encoder opened above")
+                .get_ref();
+            // Make the ciphertext durable before publishing a MAC that covers it; otherwise
+            // a crash could leave a MAC claiming more bytes than reached disk.
+            writer.sync_data()?;
+            let (ct_len, tag) = (writer.ciphertext_len(), writer.mac_tag());
             let path = tab_history_chunk_path_in(
                 &tab.state_home,
                 &tab.session,
@@ -228,9 +235,59 @@ fn write_stream(tab: &mut TabWriter, data: &[u8]) -> Result<(), (usize, String)>
 
 fn keep_tail(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     if bytes.len() > MAX_PENDING_BYTES {
-        Zeroizing::new(bytes[bytes.len() - MAX_PENDING_BYTES..].to_vec())
+        let keep_len = MAX_PENDING_BYTES.saturating_sub(GAP_RESET.len());
+        let tail = &bytes[bytes.len() - keep_len..];
+        let mut out = Vec::with_capacity(GAP_RESET.len() + tail.len());
+        out.extend_from_slice(GAP_RESET);
+        out.extend_from_slice(tail);
+        Zeroizing::new(out)
     } else {
         Zeroizing::new(bytes.to_vec())
+    }
+}
+
+fn append_bounded(target: &mut Zeroizing<Vec<u8>>, bytes: &[u8], slot: &ErrorSlot) {
+    if target.len() + bytes.len() <= MAX_PENDING_BYTES {
+        target.extend_from_slice(bytes);
+        return;
+    }
+    note_error(
+        slot,
+        "scrollback pending buffer exceeded limit; dropping oldest output and inserting a parser reset gap",
+    );
+    let keep_len = MAX_PENDING_BYTES.saturating_sub(GAP_RESET.len());
+    let mut replacement = Vec::with_capacity(MAX_PENDING_BYTES);
+    replacement.extend_from_slice(GAP_RESET);
+    if bytes.len() >= keep_len {
+        replacement.extend_from_slice(&bytes[bytes.len() - keep_len..]);
+    } else {
+        let take_old = keep_len - bytes.len();
+        let old_tail = &target[target.len().saturating_sub(take_old)..];
+        replacement.extend_from_slice(old_tail);
+        replacement.extend_from_slice(bytes);
+    }
+    let mut old = std::mem::take(&mut **target);
+    old.zeroize();
+    *target = Zeroizing::new(replacement);
+}
+
+fn write_batch(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
+    if tab.batch_buf.is_empty() {
+        return true;
+    }
+    let combined = Zeroizing::new(std::mem::take(&mut *tab.batch_buf));
+    tab.batch_due = None;
+    match write_stream(tab, combined.as_slice()) {
+        Ok(()) => {
+            tab.next_retry = None;
+            tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+            true
+        }
+        Err((committed, message)) => {
+            mark_failure(tab, slot, message);
+            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+            false
+        }
     }
 }
 
@@ -244,41 +301,51 @@ fn queue_or_write(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
         bytes.zeroize();
         bytes = prefix;
     }
-    let mut combined = Zeroizing::new(bytes);
     if !tab.retry_buf.is_empty() {
-        let mut merged = std::mem::take(&mut *tab.retry_buf);
-        merged.extend_from_slice(&combined);
-        combined.zeroize();
-        combined = Zeroizing::new(merged);
-    }
-    if combined.len() > MAX_PENDING_BYTES {
-        let keep_from = combined.len() - MAX_PENDING_BYTES;
-        let trimmed = combined.split_off(keep_from);
-        combined.zeroize();
-        combined = Zeroizing::new(trimmed);
-        note_error(slot, "scrollback pending buffer exceeded limit; dropping oldest output");
-    }
-    if tab.next_retry.is_some_and(|retry| Instant::now() < retry) {
-        tab.retry_buf = combined;
+        append_bounded(&mut tab.retry_buf, &bytes, slot);
+        bytes.zeroize();
+        if tab.next_retry.is_some_and(|retry| Instant::now() < retry) {
+            return;
+        }
+        let combined = Zeroizing::new(std::mem::take(&mut *tab.retry_buf));
+        match write_stream(tab, combined.as_slice()) {
+            Ok(()) => {
+                tab.next_retry = None;
+                tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+            }
+            Err((committed, message)) => {
+                mark_failure(tab, slot, message);
+                tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+            }
+        }
         return;
     }
-    match write_stream(tab, combined.as_slice()) {
-        Ok(()) => {
-            combined.zeroize();
-            tab.next_retry = None;
-            tab.retry_backoff = INITIAL_RETRY_BACKOFF;
-        }
-        Err((committed, message)) => {
-            mark_failure(tab, slot, message);
-            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
-        }
+    append_bounded(&mut tab.batch_buf, &bytes, slot);
+    bytes.zeroize();
+    let now = Instant::now();
+    if tab.batch_due.is_none() {
+        tab.batch_due = Some(now + BATCH_COMMIT_INTERVAL);
+    }
+    if tab.batch_buf.len() >= BATCH_COMMIT_BYTES
+        || tab.batch_due.is_some_and(|due| now >= due)
+    {
+        write_batch(tab, slot);
     }
 }
 
-fn retry_due(tabs: &mut HashMap<TabKey, TabWriter>, force: bool, slot: &ErrorSlot) -> bool {
-    let mut ok = true;
+fn flush_due(tabs: &mut HashMap<TabKey, TabWriter>, force: bool, slot: &ErrorSlot) -> bool {
     let now = Instant::now();
+    let mut ok = true;
     for tab in tabs.values_mut() {
+        if !tab.batch_buf.is_empty() {
+            let due = force
+                || tab.batch_buf.len() >= BATCH_COMMIT_BYTES
+                || tab.batch_due.is_none_or(|due| now >= due);
+            if due {
+                ok &= write_batch(tab, slot);
+            }
+            continue;
+        }
         if tab.retry_buf.is_empty() {
             continue;
         }
@@ -305,10 +372,17 @@ fn next_timeout(tabs: &HashMap<TabKey, TabWriter>) -> Duration {
     let now = Instant::now();
     let mut timeout = Duration::from_secs(60);
     for tab in tabs.values() {
-        if !tab.retry_buf.is_empty()
-            && let Some(retry) = tab.next_retry
-        {
-            timeout = timeout.min(retry.saturating_duration_since(now));
+        if !tab.batch_buf.is_empty() {
+            timeout = timeout.min(
+                tab.batch_due
+                    .map_or(Duration::ZERO, |due| due.saturating_duration_since(now)),
+            );
+        }
+        if !tab.retry_buf.is_empty() {
+            timeout = timeout.min(
+                tab.next_retry
+                    .map_or(Duration::ZERO, |retry| retry.saturating_duration_since(now)),
+            );
         }
     }
     timeout
@@ -361,6 +435,8 @@ fn process_cmd(
                 chunk_uncompressed: 0,
                 encoder: None,
                 pending_prefix: initial_prefix,
+                batch_buf: Zeroizing::new(Vec::new()),
+                batch_due: None,
                 retry_buf: Zeroizing::new(Vec::new()),
                 next_retry: None,
                 retry_backoff: INITIAL_RETRY_BACKOFF,
@@ -373,7 +449,19 @@ fn process_cmd(
             mut bytes,
             accounted_bytes,
         } => {
-            queued_bytes.fetch_sub(accounted_bytes.min(queued_bytes.load(Ordering::Acquire)), Ordering::AcqRel);
+            let mut current = queued_bytes.load(Ordering::Acquire);
+            loop {
+                let next = current.saturating_sub(accounted_bytes);
+                match queued_bytes.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
             let raw = std::mem::take(&mut *bytes);
             if let Some(tab) = tabs.get_mut(&(session, tab_id)) {
                 queue_or_write(tab, raw, slot);
@@ -392,11 +480,11 @@ fn process_cmd(
             remove_tab_history_in(&state_home, &session, tab_id);
         }
         Cmd::Flush { ack } => {
-            ok = retry_due(tabs, true, slot);
+            ok = flush_due(tabs, true, slot);
             let _ = ack.send(ok);
         }
         Cmd::Shutdown { ack } => {
-            ok = retry_due(tabs, true, slot);
+            ok = flush_due(tabs, true, slot);
             for tab in tabs.values_mut() {
                 if tab.encoder.is_some()
                     && let Err(err) = finish_encoder(tab)
@@ -440,7 +528,7 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot, queued_bytes: Arc<AtomicUsize
             let _ = ok;
         }
         if !should_stop {
-            let _ = retry_due(&mut tabs, false, &slot);
+            let _ = flush_due(&mut tabs, false, &slot);
         }
     }
     tabs.clear();
@@ -612,21 +700,194 @@ impl Drop for ScrollbackWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    use crate::scrollback_store::load_chunk_plaintext;
+
+    const TEST_MASTER: [u8; 32] = [0x42; 32];
+
+    fn test_tab(state_home: &Path, session: &str, tab_id: u64) -> TabWriter {
+        let master = MasterKey::from_bytes(TEST_MASTER);
+        let key = derive_tab_key(&master, session, tab_id);
+        let mac_key = crate::scrollback_store::derive_tab_mac_key_for_worker(
+            &master, session, tab_id,
+        );
+        TabWriter {
+            state_home: state_home.to_path_buf(),
+            session: session.to_string(),
+            tab_id,
+            key,
+            mac_key,
+            chunk_id: 1,
+            chunk_uncompressed: 0,
+            encoder: None,
+            pending_prefix: Zeroizing::new(Vec::new()),
+            batch_buf: Zeroizing::new(Vec::new()),
+            batch_due: None,
+            retry_buf: Zeroizing::new(Vec::new()),
+            next_retry: None,
+            retry_backoff: INITIAL_RETRY_BACKOFF,
+        }
+    }
 
     #[test]
     fn choose_write_len_prefers_newline_boundaries() {
         let data = b"aaaa\nbbbbbbbbbb";
         assert_eq!(choose_write_len(data, 8), 5);
-        let data = b"aaaaaaaaaaaaaaaaaaaa";
-        assert_eq!(choose_write_len(data, 8), 8);
+        assert_eq!(choose_write_len(b"aaaaaaaaaaaaaaaaaaaa", 8), 8);
         assert_eq!(choose_write_len(b"short", 100), 5);
     }
 
     #[test]
-    fn keep_tail_is_bounded() {
+    fn keep_tail_is_bounded_and_inserts_reset_gap() {
         let huge = vec![7u8; MAX_PENDING_BYTES + 10];
         let kept = keep_tail(&huge);
         assert_eq!(kept.len(), MAX_PENDING_BYTES);
-        assert!(kept.iter().all(|&b| b == 7));
+        assert!(kept.starts_with(GAP_RESET));
+        assert!(kept[GAP_RESET.len()..].iter().all(|&b| b == 7));
+    }
+
+    #[test]
+    fn append_bounded_trims_with_gap() {
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut buf = Zeroizing::new(vec![b'a'; MAX_PENDING_BYTES - 4]);
+        append_bounded(&mut buf, b"bbbbbbbb", &slot);
+        assert_eq!(buf.len(), MAX_PENDING_BYTES);
+        assert!(buf.starts_with(GAP_RESET));
+        assert!(buf.ends_with(b"bbbbbbbb"));
+        assert!(slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn queue_or_write_batches_until_forced_flush() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-batch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&base, "work", 1);
+        queue_or_write(&mut tab, b"first ".to_vec(), &slot);
+        queue_or_write(&mut tab, b"second".to_vec(), &slot);
+        assert_eq!(&**tab.batch_buf, b"first second");
+        assert!(tab.encoder.is_none());
+        let mut tabs = HashMap::new();
+        tabs.insert(("work".to_string(), 1), tab);
+        assert!(flush_due(&mut tabs, true, &slot));
+        let tab = tabs.get(&("work".to_string(), 1)).unwrap();
+        assert!(tab.batch_buf.is_empty());
+        let path = tab_history_chunk_path_in(&base, "work", 1, 1);
+        let plain =
+            load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+                .unwrap();
+        assert_eq!(&**plain, b"first second");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queue_or_write_flushes_when_batch_deadline_is_due() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-deadline-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&base, "work", 1);
+        queue_or_write(&mut tab, b"early".to_vec(), &slot);
+        assert!(!tab.batch_buf.is_empty());
+        tab.batch_due = Some(Instant::now() - Duration::from_secs(1));
+        queue_or_write(&mut tab, b"late".to_vec(), &slot);
+        assert!(tab.batch_buf.is_empty());
+        let path = tab_history_chunk_path_in(&base, "work", 1, 1);
+        let plain =
+            load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+                .unwrap();
+        assert_eq!(&**plain, b"earlylate");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn flush_due_commits_expired_batch_without_new_append() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-timer-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&base, "work", 1);
+        queue_or_write(&mut tab, b"timer data".to_vec(), &slot);
+        assert!(!tab.batch_buf.is_empty());
+        tab.batch_due = Some(Instant::now() - Duration::from_secs(1));
+        let mut tabs = HashMap::new();
+        tabs.insert(("work".to_string(), 1), tab);
+        assert!(flush_due(&mut tabs, false, &slot));
+        let tab = tabs.get(&("work".to_string(), 1)).unwrap();
+        assert!(tab.batch_buf.is_empty());
+        let path = tab_history_chunk_path_in(&base, "work", 1, 1);
+        let plain =
+            load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+                .unwrap();
+        assert_eq!(&**plain, b"timer data");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queue_or_write_flushes_at_batch_threshold() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-threshold-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&base, "work", 1);
+        let payload = vec![b'z'; BATCH_COMMIT_BYTES];
+        queue_or_write(&mut tab, payload.clone(), &slot);
+        assert!(tab.batch_buf.is_empty());
+        let path = tab_history_chunk_path_in(&base, "work", 1, 1);
+        let plain =
+            load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+                .unwrap();
+        assert_eq!(&**plain, payload.as_slice());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_batch_preserves_retry_data_and_recovers() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-retry-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let blocked = base.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&blocked, "work", 1);
+        queue_or_write(&mut tab, b"kept data".to_vec(), &slot);
+        assert!(!write_batch(&mut tab, &slot));
+        assert!(tab.batch_buf.is_empty());
+        assert_eq!(&**tab.retry_buf, b"kept data");
+        assert!(tab.next_retry.is_some());
+        assert!(slot.lock().unwrap().is_some());
+
+        // New output during backoff joins the retry buffer without being dropped or written.
+        queue_or_write(&mut tab, b" more".to_vec(), &slot);
+        assert_eq!(&**tab.retry_buf, b"kept data more");
+        assert!(tab.next_retry.is_some());
+
+        tab.state_home = base.clone();
+        tab.next_retry = Some(Instant::now() - Duration::from_secs(1));
+        let mut tabs = HashMap::new();
+        tabs.insert(("work".to_string(), 1), tab);
+        assert!(flush_due(&mut tabs, false, &slot));
+        let tab = tabs.get(&("work".to_string(), 1)).unwrap();
+        assert!(tab.retry_buf.is_empty());
+        let path = tab_history_chunk_path_in(&base, "work", 1, tab.chunk_id);
+        let plain =
+            load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, tab.chunk_id)
+                .unwrap();
+        assert_eq!(&**plain, b"kept data more");
+        let _ = fs::remove_dir_all(&base);
     }
 }

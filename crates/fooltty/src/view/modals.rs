@@ -555,7 +555,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
                 .password
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
-            s.submit_startup_password();
+            s.submit_startup_password_from_input();
             sync_focus_for_active_tab(s, tx);
         })
         .secure()

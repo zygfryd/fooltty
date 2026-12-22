@@ -9,7 +9,8 @@
 //! A chunk file is `[version][magic][random 128-bit IV][ciphertext...]` where the ciphertext
 //! is a continuous AES-128-CTR encrypted zstd stream of raw terminal output. New output is
 //! compressed/encrypted and appended directly; chunks are finalized and rotated at 10 MB of
-//! uncompressed input.
+//! uncompressed input. MAC sidecars authenticate the prefix they cover, but do not prevent an
+//! attacker with write access to the state directory from rolling back to an older valid MAC.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -140,11 +141,14 @@ fn read_bounded_file(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+fn verifier_format_valid(data: &[u8]) -> bool {
+    data.len() == 1 + VERIFIER_MAGIC.len() + 32
+        && data[0] == VERIFIER_VERSION
+        && &data[1..1 + VERIFIER_MAGIC.len()] == VERIFIER_MAGIC
+}
+
 fn verify_verifier_contents(master: &MasterKey, session: &str, data: &[u8]) -> Result<(), String> {
-    if data.len() != 1 + VERIFIER_MAGIC.len() + 32
-        || data[0] != VERIFIER_VERSION
-        || &data[1..1 + VERIFIER_MAGIC.len()] != VERIFIER_MAGIC
-    {
+    if !verifier_format_valid(data) {
         return Err("corrupted session verifier".into());
     }
     let key = derive_verifier_key(master, session);
@@ -156,37 +160,27 @@ fn verify_verifier_contents(master: &MasterKey, session: &str, data: &[u8]) -> R
         .map_err(|_| "incorrect password or corrupted session verifier".to_string())
 }
 
-fn create_verifier_file(path: &Path, master: &MasterKey, session: &str) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid verifier path"));
-    };
-    create_private_dir_all(parent)?;
+fn verifier_payload(master: &MasterKey, session: &str) -> Zeroizing<Vec<u8>> {
     let expected = verifier_mac(master, session);
-    let mut payload = Vec::with_capacity(1 + VERIFIER_MAGIC.len() + 32);
+    let mut payload = Zeroizing::new(Vec::with_capacity(1 + VERIFIER_MAGIC.len() + 32));
     payload.push(VERIFIER_VERSION);
     payload.extend_from_slice(VERIFIER_MAGIC);
     payload.extend_from_slice(&expected[..]);
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(mut file) => {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            file.write_all(&payload)?;
-            file.flush()?;
-            file.sync_all()?;
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let data = read_bounded_file(path, 1 + VERIFIER_MAGIC.len() + 32)?;
-            verify_verifier_contents(master, session, &data)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
-        }
-        Err(err) => Err(err),
+    payload
+}
+
+fn replace_verifier_file(path: &Path, master: &MasterKey, session: &str) -> io::Result<()> {
+    write_private_atomic(path, &verifier_payload(master, session))
+}
+
+fn create_verifier_file(path: &Path, master: &MasterKey, session: &str) -> io::Result<()> {
+    let payload = verifier_payload(master, session);
+    if write_private_atomic_create_new(path, &payload)? {
+        return Ok(());
     }
+    let data = read_bounded_file(path, 1 + VERIFIER_MAGIC.len() + 32)?;
+    verify_verifier_contents(master, session, &data)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
 /// Return true if any existing chunk in the session decrypts and decompresses with `master`.
@@ -219,9 +213,29 @@ fn existing_chunks_match_key(
 }
 
 /// True when this named session has no verifier and no existing chunks (new session setup).
+/// A present but malformed verifier is NOT a new session; it fails closed during unlock.
 pub fn session_requires_new_password_confirmation(state_home: &Path, session: &str) -> bool {
-    !verifier_path_in(state_home, session).exists()
+    fs::symlink_metadata(verifier_path_in(state_home, session)).is_err()
         && list_session_tab_ids_in(state_home, session).is_empty()
+}
+
+fn recover_malformed_verifier(
+    path: &Path,
+    state_home: &Path,
+    session: &str,
+    master: &MasterKey,
+) -> Result<(), String> {
+    // Only repair a corrupt verifier when an existing chunk actually proves the entered key.
+    if !existing_chunks_match_key(state_home, session, master)? {
+        return Err("corrupted session verifier".into());
+    }
+    eprintln!(
+        "fooltty: warning: corrupted session verifier; verified against scrollback history"
+    );
+    if let Err(err) = replace_verifier_file(path, master, session) {
+        eprintln!("fooltty: warning: could not repair session verifier: {err}");
+    }
+    Ok(())
 }
 
 /// Create the session password verifier on first unlock, or verify it on later unlocks.
@@ -232,13 +246,21 @@ pub fn ensure_or_verify_session_verifier(
 ) -> Result<(), String> {
     let path = verifier_path_in(state_home, session);
     match read_bounded_file(&path, 1 + VERIFIER_MAGIC.len() + 32) {
-        Ok(data) => verify_verifier_contents(master, session, &data),
+        // A well-formed verifier with a wrong MAC is rejected as a wrong password rather than
+        // falling back to expensive chunk probing; only structurally malformed files use fallback.
+        Ok(data) if verifier_format_valid(&data) => verify_verifier_contents(master, session, &data),
+        Ok(_) => recover_malformed_verifier(&path, state_home, session, master),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // Never bind a fresh verifier to a mistyped password when history already exists.
             existing_chunks_match_key(state_home, session, master)?;
             // Best-effort creation: a read-only state dir must not block an otherwise valid unlock.
-            let _ = create_verifier_file(&path, master, session);
+            if let Err(err) = create_verifier_file(&path, master, session) {
+                eprintln!("fooltty: warning: could not create session verifier: {err}");
+            }
             Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            recover_malformed_verifier(&path, state_home, session, master)
         }
         Err(err) => Err(format!("failed to read session verifier: {err}")),
     }
@@ -493,6 +515,11 @@ impl ChunkEncryptWriter {
 
     pub fn ciphertext_len(&self) -> u64 {
         self.ciphertext_len
+    }
+
+    /// Flush chunk data to stable storage without closing the writer.
+    pub fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     /// Flush and fsync the current chunk, finishing it permanently.
@@ -761,12 +788,8 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid history path"));
-    };
-    create_private_dir_all(parent)?;
-    let tmp_path = loop {
+fn write_private_temp(parent: &Path, data: &[u8]) -> io::Result<PathBuf> {
+    loop {
         let mut rand = [0u8; 8];
         getrandom::getrandom(&mut rand)
             .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
@@ -795,18 +818,109 @@ fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
                     return Err(err);
                 }
                 drop(file);
-                break candidate;
+                return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
+    }
+}
+
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    match fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        Ok(()) => Ok(()),
+        // Some platforms/filesystems do not permit fsync on a directory handle.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn sync_parent_dir_or_warn(parent: &Path, path: &Path) {
+    if let Err(err) = sync_parent_dir(parent) {
+        eprintln!(
+            "fooltty: warning: published {} but failed to sync parent directory: {err}",
+            path.display()
+        );
+    }
+}
+
+fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid history path"));
     };
+    create_private_dir_all(parent)?;
+    let tmp_path = write_private_temp(parent, data)?;
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+    // The rename has already published the file; reporting an error here would make callers
+    // retry a committed write (duplicating scrollback), so only warn about directory sync.
+    sync_parent_dir_or_warn(parent, path);
     Ok(())
+}
+
+fn write_private_create_new_fallback(path: &Path, parent: &Path, data: &[u8]) -> io::Result<bool> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if let Err(err) = (|| -> io::Result<()> {
+                file.write_all(data)?;
+                file.flush()?;
+                file.sync_all()?;
+                Ok(())
+            })() {
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+            drop(file);
+            sync_parent_dir_or_warn(parent, path);
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically publish `data` at `path`, returning `false` if an entry already exists.
+fn write_private_atomic_create_new(path: &Path, data: &[u8]) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid history path"));
+    };
+    create_private_dir_all(parent)?;
+    let tmp_path = write_private_temp(parent, data)?;
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            sync_parent_dir_or_warn(parent, path);
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!(
+                "fooltty: warning: hard links unavailable for {} ({err}); falling back to exclusive create",
+                path.display()
+            );
+            write_private_create_new_fallback(path, parent, data)
+        }
+    }
 }
 
 /// Remove chunks older than the newest chunks needed for the restore byte budget.
@@ -1040,6 +1154,55 @@ mod tests {
     }
 
     #[test]
+    fn malformed_verifier_falls_back_to_chunk_validation_and_repairs() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-verifier-repair-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let master = MasterKey::from_bytes([0x24; 32]);
+        let wrong = MasterKey::from_bytes([0x25; 32]);
+        let session = "work";
+        let dir = tab_history_dir_in(&base, session, 1);
+        fs::create_dir_all(&dir).unwrap();
+        write_chunk(&dir.join("1.fthy"), &master, session, 1, 1, &[b"secret"]);
+        let verifier = verifier_path_in(&base, session);
+        fs::write(&verifier, b"garbage").unwrap();
+        assert!(!session_requires_new_password_confirmation(&base, session));
+        assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+        assert_eq!(fs::read(&verifier).unwrap(), b"garbage");
+        assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+        assert!(verifier_format_valid(&fs::read(&verifier).unwrap()));
+        assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+        assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+        // Oversized verifier with valid chunks also recovers only after proving the key.
+        let oversized = vec![0u8; 100];
+        fs::write(&verifier, &oversized).unwrap();
+        assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+        assert_eq!(fs::read(&verifier).unwrap(), oversized);
+        assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+        assert!(verifier_format_valid(&fs::read(&verifier).unwrap()));
+        let _ = fs::remove_dir_all(&base);
+
+        // With no chunks there is no way to prove any key, so a malformed/oversized verifier
+        // fails closed instead of being treated as a new session or silently rebound.
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-verifier-corrupt-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(session_history_dir_in(&base, session)).unwrap();
+        let verifier = verifier_path_in(&base, session);
+        let corrupt = vec![0u8; 100];
+        fs::write(&verifier, &corrupt).unwrap();
+        assert!(!session_requires_new_password_confirmation(&base, session));
+        assert!(ensure_or_verify_session_verifier(&base, session, &master).is_err());
+        assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+        assert_eq!(fs::read(&verifier).unwrap(), corrupt);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn missing_verifier_with_existing_chunk_rejects_mistyped_password() {
         let base = std::env::temp_dir().join(format!(
             "fooltty-verifier-existing-test-{}",
@@ -1143,6 +1306,25 @@ mod tests {
         assert!(dir.join("2.fthy").exists());
         assert!(dir.join("3.fthy").exists());
         assert!(dir.join("4.fthy").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusive_create_fallback_writes_once_and_rejects_existing() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-verifier-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("verifier");
+        assert!(write_private_create_new_fallback(&path, &base, b"first").unwrap());
+        assert!(!write_private_create_new_fallback(&path, &base, b"second").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

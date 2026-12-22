@@ -1277,12 +1277,13 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
         password
     );
 
-    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.startup_unlock.as_ref().unwrap().focus,
         crate::state::StartupModalFocus::ConfirmInput
     );
+    assert!(rt.find("startup-password-error").is_none());
     rt.key(KeyEvent { key: Key::Text(password.into()), mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert_eq!(

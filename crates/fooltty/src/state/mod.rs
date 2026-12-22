@@ -1355,6 +1355,25 @@ impl AppState {
         }
     }
 
+    /// Submit from the primary password field. For a new session whose confirmation field is
+    /// still empty, move focus to the confirmation field instead of reporting a mismatch.
+    pub fn submit_startup_password_from_input(&mut self) {
+        let advance = self.startup_unlock.as_ref().is_some_and(|unlock| {
+            unlock.restore_stage.is_none()
+                && unlock.requires_confirmation
+                && !unlock.password.text.is_empty()
+                && unlock.confirm_password.text.is_empty()
+        });
+        if advance {
+            if let Some(unlock) = self.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::ConfirmInput;
+                unlock.error = None;
+            }
+            return;
+        }
+        self.submit_startup_password();
+    }
+
     /// Dismiss the startup prompt and request window close without deriving a key.
     pub fn quit_from_startup_prompt(&mut self) {
         self.session_restore = None;

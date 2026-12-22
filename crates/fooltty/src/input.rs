@@ -504,10 +504,12 @@ fn handle_ssh_modal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
 }
 
 /// Keyboard navigation & activation inside the startup password prompt:
-/// - `Tab` / `Shift+Tab`: cycles Input -> Show/Hide -> Quit -> Unlock
+/// - `Tab` / `Shift+Tab`: cycles Input (-> Confirm for new sessions) -> Show/Hide -> Quit -> Unlock
 /// - `Esc`: quits without deriving a key
-/// - `Enter`: submits when focused on Input/Unlock; activates other focused buttons
-/// - While Input is focused, all other keys pass through so Rune's text_input handles typing.
+/// - `Enter`: submits from Confirm/Unlock; advances Input to Confirm for new sessions, or
+///   submits existing sessions directly; activates other focused buttons
+/// - While Input or Confirm is focused, all other keys pass through so Rune's text_input
+///   handles typing.
 fn handle_startup_password_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if state
         .startup_unlock
@@ -555,9 +557,8 @@ fn handle_startup_password_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx)
                     state.quit_from_startup_prompt();
                     tx.close_window();
                 }
-                StartupModalFocus::Input
-                | StartupModalFocus::ConfirmInput
-                | StartupModalFocus::UnlockButton => {
+                StartupModalFocus::Input => state.submit_startup_password_from_input(),
+                StartupModalFocus::ConfirmInput | StartupModalFocus::UnlockButton => {
                     state.submit_startup_password();
                 }
             }
