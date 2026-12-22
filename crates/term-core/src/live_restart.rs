@@ -81,6 +81,7 @@ pub mod linux {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
     use crate::pty::set_cloexec;
+    use zeroize::Zeroizing;
 
     /// Serialize `state` into a brand-new anonymous RAM `memfd_create` descriptor with
     /// `FD_CLOEXEC` cleared so it survives `execve`.
@@ -95,24 +96,22 @@ pub mod linux {
         // Keep FD_CLOEXEC cleared so the child image receives it on execve.
         set_cloexec(raw_fd, false)?;
 
-        let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-        let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
-        let meta = serde_json::to_vec(state)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let meta = Zeroizing::new(
+            serde_json::to_vec(state)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        );
         let meta_len = u32::try_from(meta.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metadata too large"))?;
-        writer.write_all(&meta_len.to_le_bytes())?;
-        writer.write_all(&meta)?;
+        file.write_all(&meta_len.to_le_bytes())?;
+        file.write_all(meta.as_slice())?;
         for tab in &state.tabs {
             let len = u32::try_from(tab.vt.vt_replay.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vt replay too large"))?;
-            writer.write_all(&len.to_le_bytes())?;
-            writer.write_all(&tab.vt.vt_replay)?;
+            file.write_all(&len.to_le_bytes())?;
+            file.write_all(&tab.vt.vt_replay)?;
         }
-        writer.flush()?;
-        let mut file = writer
-            .into_inner()
-            .map_err(|e| e.into_error())?;
+        file.flush()?;
         file.seek(SeekFrom::Start(0))?;
 
         Ok(file.into_raw_fd())
@@ -126,13 +125,12 @@ pub mod linux {
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let mut file = std::fs::File::from(owned);
         file.seek(SeekFrom::Start(0))?;
-        let mut reader = io::BufReader::with_capacity(64 * 1024, file);
         let mut len_buf = [0u8; 4];
-        reader.read_exact(&mut len_buf)?;
+        file.read_exact(&mut len_buf)?;
         let meta_len = u32::from_le_bytes(len_buf) as usize;
-        let mut meta = vec![0u8; meta_len];
-        reader.read_exact(&mut meta)?;
-        let mut state: LiveRestartState = serde_json::from_slice(&meta)
+        let mut meta = Zeroizing::new(vec![0u8; meta_len]);
+        file.read_exact(&mut meta)?;
+        let mut state: LiveRestartState = serde_json::from_slice(meta.as_slice())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if state.version != LIVE_RESTART_FORMAT_VERSION {
             return Err(io::Error::new(
@@ -141,10 +139,10 @@ pub mod linux {
             ));
         }
         for tab in &mut state.tabs {
-            reader.read_exact(&mut len_buf)?;
+            file.read_exact(&mut len_buf)?;
             let replay_len = u32::from_le_bytes(len_buf) as usize;
             let mut replay = vec![0u8; replay_len];
-            reader.read_exact(&mut replay)?;
+            file.read_exact(&mut replay)?;
             tab.vt.vt_replay = replay;
         }
         // `reader` closes the memfd automatically on drop.
