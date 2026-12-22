@@ -12,7 +12,6 @@ use term_core::scrollback_store::{
 use term_core::pty::PtySession;
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
-#[cfg(target_os = "linux")]
 use zeroize::Zeroizing;
 #[cfg(target_os = "linux")]
 use zeroize::Zeroize;
