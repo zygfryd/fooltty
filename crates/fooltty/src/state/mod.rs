@@ -17,7 +17,7 @@ use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
 use term_core::scrollback_store::{
-    self, ensure_or_verify_session_verifier, tab_history_path_in,
+    self, acquire_session_lock, ensure_or_verify_session_verifier, tab_history_path_in,
 };
 use term_core::scrollback_writer::{ScrollbackSender, ScrollbackWriter};
 use term_core::ssh_agent::{
@@ -64,29 +64,30 @@ pub enum ActiveModalId {
 pub enum StartupModalFocus {
     #[default]
     Input,
+    ConfirmInput,
     ToggleVisibility,
     QuitButton,
     UnlockButton,
 }
 
 impl StartupModalFocus {
-    const ORDER: [Self; 4] = [
-        Self::Input,
-        Self::ToggleVisibility,
-        Self::QuitButton,
-        Self::UnlockButton,
-    ];
-
-    pub fn cycle(self, delta: isize) -> Self {
-        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
-        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
-        Self::ORDER[next]
+    pub fn cycle(self, delta: isize, confirm_required: bool) -> Self {
+        let mut order = vec![Self::Input];
+        if confirm_required {
+            order.push(Self::ConfirmInput);
+        }
+        order.extend([Self::ToggleVisibility, Self::QuitButton, Self::UnlockButton]);
+        let idx = order.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(order.len() as isize) as usize;
+        order[next]
     }
 }
 
 /// Startup password modal state; present until the master key has been derived.
 pub struct StartupUnlockState {
     pub password: TextEdit,
+    pub confirm_password: TextEdit,
+    pub requires_confirmation: bool,
     pub show_plain: bool,
     pub focus: StartupModalFocus,
     pub error: Option<&'static str>,
@@ -96,6 +97,8 @@ impl Default for StartupUnlockState {
     fn default() -> Self {
         Self {
             password: TextEdit::new(""),
+            confirm_password: TextEdit::new(""),
+            requires_confirmation: false,
             show_plain: false,
             focus: StartupModalFocus::Input,
             error: None,
@@ -205,6 +208,8 @@ pub struct AppState {
     pub scrollback_state_home: Option<PathBuf>,
     /// Background persistence writer thread (created for named unlocked sessions).
     pub scrollback_writer: Option<ScrollbackWriter>,
+    /// Exclusive per-session lock held while this process owns a named session.
+    pub session_lock: Option<std::fs::File>,
     pub window_size: (f32, f32),
     pub scale: f32,
     pub observed_window: std::cell::Cell<(f32, f32, f32)>,
@@ -365,6 +370,7 @@ impl AppState {
             master_key: None,
             startup_unlock: None,
             scrollback_writer: None,
+            session_lock: None,
             pending_live_restart: false,
             pty_drain_pending: false,
             should_close_window: false,
@@ -395,6 +401,7 @@ impl AppState {
             if let Some(mut writer) = self.scrollback_writer.take() {
                 writer.shutdown();
             }
+            self.session_lock = None;
             for tab in &mut self.tabs {
                 tab.scrollback_registered = false;
                 tab.scrollback_pending_prefix.zeroize();
@@ -404,7 +411,17 @@ impl AppState {
             self.session_name = name;
         }
         if self.session_name.is_some() && self.master_key.is_none() {
-            self.startup_unlock = Some(StartupUnlockState::default());
+            let requires_confirmation = self
+                .session_name
+                .as_deref()
+                .zip(self.history_state_home().ok())
+                .is_some_and(|(session, home)| {
+                    scrollback_store::session_requires_new_password_confirmation(&home, session)
+                });
+            self.startup_unlock = Some(StartupUnlockState {
+                requires_confirmation,
+                ..StartupUnlockState::default()
+            });
         } else if self.session_name.is_none() {
             self.master_key = None;
             self.startup_unlock = None;
@@ -458,14 +475,20 @@ impl AppState {
         let session = self.session_name.clone();
         for tab in &mut self.tabs {
             let mut chunks = tab.stop_reader_thread();
-            if let (Some(sender), Some(session)) = (&sender, &session) {
-                for chunk in chunks {
-                    if sender.append_owned(session, tab.id, chunk)
-                        && !tab.scrollback_pending_prefix.is_empty()
-                    {
-                        tab.scrollback_pending_prefix.zeroize();
-                        tab.scrollback_pending_prefix.clear();
-                    }
+            if let (Some(sender), Some(session)) = (&sender, &session)
+                && !chunks.is_empty()
+            {
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                let mut combined = Vec::with_capacity(total);
+                for mut chunk in chunks {
+                    combined.extend_from_slice(&chunk);
+                    chunk.zeroize();
+                }
+                if sender.append_owned(session, tab.id, combined)
+                    && !tab.scrollback_pending_prefix.is_empty()
+                {
+                    tab.scrollback_pending_prefix.zeroize();
+                    tab.scrollback_pending_prefix.clear();
                 }
             } else {
                 for chunk in &mut chunks {
@@ -1068,14 +1091,20 @@ impl AppState {
                     has_more_pty = true;
                 }
             }
-            if let (Some(sender), Some(session)) = (&log_sender, &log_session) {
-                for chunk in logged_chunks {
-                    if sender.append_owned(session, tab.id, chunk)
-                        && !tab.scrollback_pending_prefix.is_empty()
-                    {
-                        tab.scrollback_pending_prefix.zeroize();
-                        tab.scrollback_pending_prefix.clear();
-                    }
+            if let (Some(sender), Some(session)) = (&log_sender, &log_session)
+                && !logged_chunks.is_empty()
+            {
+                let total: usize = logged_chunks.iter().map(Vec::len).sum();
+                let mut combined = Vec::with_capacity(total);
+                for mut chunk in logged_chunks {
+                    combined.extend_from_slice(&chunk);
+                    chunk.zeroize();
+                }
+                if sender.append_owned(session, tab.id, combined)
+                    && !tab.scrollback_pending_prefix.is_empty()
+                {
+                    tab.scrollback_pending_prefix.zeroize();
+                    tab.scrollback_pending_prefix.clear();
                 }
             }
             for w in pty_writes {
@@ -1262,21 +1291,44 @@ impl AppState {
             unlock.focus = StartupModalFocus::Input;
             return;
         }
+        if unlock.requires_confirmation && unlock.confirm_password.text != unlock.password.text {
+            unlock.error = Some("Passwords do not match");
+            unlock.focus = StartupModalFocus::ConfirmInput;
+            return;
+        }
         let password = Zeroizing::new(unlock.password.text.clone());
         unlock.password.replace_text("");
+        unlock.confirm_password.replace_text("");
         unlock.error = None;
         let key = MasterKey::derive(&password);
-        if let Some(session) = self.session_name.clone()
-            && let Ok(state_home) = self.history_state_home()
-            && let Err(err) =
-                ensure_or_verify_session_verifier(&state_home, &session, &key)
-        {
-            eprintln!("fooltty: {err}");
-            if let Some(unlock) = self.startup_unlock.as_mut() {
-                unlock.error = Some("Incorrect password or corrupted scrollback history");
-                unlock.focus = StartupModalFocus::Input;
+        let session_state = self
+            .session_name
+            .clone()
+            .zip(self.history_state_home().ok());
+        if let Some((session, state_home)) = &session_state {
+            match acquire_session_lock(state_home, session) {
+                Ok(lock) => self.session_lock = Some(lock),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    eprintln!("fooltty: {err}");
+                    if let Some(unlock) = self.startup_unlock.as_mut() {
+                        unlock.error = Some("Session is already open in another window");
+                        unlock.focus = StartupModalFocus::Input;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("fooltty: warning: could not acquire session lock: {err}");
+                }
             }
-            return;
+            if let Err(err) = ensure_or_verify_session_verifier(state_home, session, &key) {
+                self.session_lock = None;
+                eprintln!("fooltty: {err}");
+                if let Some(unlock) = self.startup_unlock.as_mut() {
+                    unlock.error = Some("Incorrect password or corrupted scrollback history");
+                    unlock.focus = StartupModalFocus::Input;
+                }
+                return;
+            }
         }
         self.master_key = Some(key);
         self.startup_unlock = None;
@@ -1379,6 +1431,7 @@ impl Drop for AppState {
         if let Some(mut writer) = self.scrollback_writer.take() {
             writer.shutdown();
         }
+        self.session_lock = None;
         // Wipe the in-memory key/password promptly on shutdown.
         self.master_key = None;
         self.startup_unlock = None;

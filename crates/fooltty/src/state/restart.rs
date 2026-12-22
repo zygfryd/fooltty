@@ -34,13 +34,46 @@ impl AppState {
     ) {
         self.session_name = saved.session_name.clone();
         if self.session_name.is_some() {
+            let requires_confirmation = self
+                .session_name
+                .as_deref()
+                .zip(self.history_state_home().ok())
+                .is_some_and(|(session, home)| {
+                    term_core::scrollback_store::session_requires_new_password_confirmation(
+                        &home, session,
+                    )
+                });
             if let Some(key) = saved.master_key.take() {
-                self.master_key = Some(key);
-                self.startup_unlock = None;
-                self.modal_last_id = super::ActiveModalId::None;
+                let mut locked = true;
+                if let Some(session) = self.session_name.clone()
+                    && let Ok(state_home) = self.history_state_home()
+                {
+                    match term_core::scrollback_store::acquire_session_lock(&state_home, &session) {
+                        Ok(lock) => self.session_lock = Some(lock),
+                        Err(err) => {
+                            eprintln!("fooltty: failed to lock session: {err}");
+                            locked = false;
+                        }
+                    }
+                }
+                if locked {
+                    self.master_key = Some(key);
+                    self.startup_unlock = None;
+                    self.modal_last_id = super::ActiveModalId::None;
+                } else {
+                    self.master_key = None;
+                    self.startup_unlock = Some(super::StartupUnlockState {
+                        requires_confirmation,
+                        error: Some("Session is already open in another window"),
+                        ..super::StartupUnlockState::default()
+                    });
+                }
             } else {
                 self.master_key = None;
-                self.startup_unlock = Some(super::StartupUnlockState::default());
+                self.startup_unlock = Some(super::StartupUnlockState {
+                    requires_confirmation,
+                    ..super::StartupUnlockState::default()
+                });
             }
         } else {
             self.master_key = None;
@@ -189,20 +222,14 @@ impl AppState {
             }
             let mut transition = Zeroizing::new(Vec::new());
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                let alt_text = if !loaded.bytes.is_empty() && tab.engine.is_alt_screen() {
-                    Some(Zeroizing::new(snapshot_screen_text(&tab.engine)))
-                } else {
-                    None
-                };
                 if !loaded.bytes.is_empty() {
                     let _ = tab.engine.feed(loaded.bytes.as_slice());
                 }
+                let alt_text = tab
+                    .engine
+                    .is_alt_screen()
+                    .then(|| Zeroizing::new(snapshot_screen_text(&tab.engine)));
                 if alt_text.is_some() || !loaded.bytes.is_empty() {
-                    let alt_text = alt_text.or_else(|| {
-                        tab.engine
-                            .is_alt_screen()
-                            .then(|| Zeroizing::new(snapshot_screen_text(&tab.engine)))
-                    });
                     tab.engine.reset_input_parser();
                     let mut reset = String::from(
                         "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
@@ -270,12 +297,18 @@ impl AppState {
         for tab in &mut self.tabs {
             tab.cancel_inflight_modals();
             let mut drained = tab.stop_reader_thread();
-            if let (Some(sender), Some(session)) = (&sender, &session_name) {
-                for chunk in drained {
-                    if sender.append_owned(session, tab.id, chunk) {
-                        tab.scrollback_pending_prefix.zeroize();
-                        tab.scrollback_pending_prefix.clear();
-                    }
+            if let (Some(sender), Some(session)) = (&sender, &session_name)
+                && !drained.is_empty()
+            {
+                let total: usize = drained.iter().map(Vec::len).sum();
+                let mut combined = Vec::with_capacity(total);
+                for mut chunk in drained {
+                    combined.extend_from_slice(&chunk);
+                    chunk.zeroize();
+                }
+                if sender.append_owned(session, tab.id, combined) {
+                    tab.scrollback_pending_prefix.zeroize();
+                    tab.scrollback_pending_prefix.clear();
                 }
             } else {
                 for chunk in &mut drained {
@@ -359,12 +392,17 @@ fn snapshot_screen_text(engine: &TerminalEngine) -> String {
         .snapshot_rows(0, usize::from(rows))
         .into_iter()
         .map(|row| {
-            row.cells
-                .iter()
-                .map(|c| c.ch)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
+            let mut line = String::new();
+            for cell in &row.cells {
+                if cell.wide_spacer || cell.leading_wide_spacer {
+                    continue;
+                }
+                line.push(cell.ch);
+                for &zw in &cell.zerowidth {
+                    line.push(zw);
+                }
+            }
+            line.trim_end().to_string()
         })
         .collect();
     while lines.last().is_some_and(String::is_empty) {

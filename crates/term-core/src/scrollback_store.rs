@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,7 @@ const CHUNK_HEADER_LEN: usize = 1 + SCROLLBACK_FILE_MAGIC.len() + CHUNK_IV_LEN;
 const CHUNK_EXTENSION: &str = "fthy";
 const MAX_ENVELOPE_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
 const VERIFIER_FILE: &str = ".verifier";
+const SESSION_LOCK_FILE: &str = ".lock";
 const VERIFIER_VERSION: u8 = 1;
 const VERIFIER_MAGIC: &[u8; 8] = b"FTTYVERF";
 const MAC_MAGIC: &[u8; 8] = b"FTTYMAC2";
@@ -178,7 +180,11 @@ fn create_verifier_file(path: &Path, master: &MasterKey, session: &str) -> io::R
             file.sync_all()?;
             Ok(())
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let data = read_bounded_file(path, 1 + VERIFIER_MAGIC.len() + 32)?;
+            verify_verifier_contents(master, session, &data)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+        }
         Err(err) => Err(err),
     }
 }
@@ -193,25 +199,29 @@ fn existing_chunks_match_key(
     let tab_ids = list_session_tab_ids_in(state_home, session);
     let mut any_chunks = false;
     for tab_id in tab_ids {
-        let chunks = list_chunks_in(state_home, session, tab_id);
+        let chunks = list_chunks_checked(state_home, session, tab_id)
+            .map_err(|err| format!("failed to read scrollback history for tab {tab_id}: {err}"))?;
         if chunks.is_empty() {
             continue;
         }
         any_chunks = true;
-        let mut any_ok = false;
-        for (chunk_id, path) in chunks.into_iter().rev() {
+        for (chunk_id, path) in chunks {
             if load_chunk_plaintext(&path, master, session, tab_id, chunk_id).is_ok() {
-                any_ok = true;
-                break;
+                return Ok(true);
             }
         }
-        if !any_ok {
-            return Err(format!(
-                "incorrect password or corrupted scrollback history for tab {tab_id}"
-            ));
-        }
     }
-    Ok(any_chunks)
+    if any_chunks {
+        Err("incorrect password or unreadable scrollback history".into())
+    } else {
+        Ok(false)
+    }
+}
+
+/// True when this named session has no verifier and no existing chunks (new session setup).
+pub fn session_requires_new_password_confirmation(state_home: &Path, session: &str) -> bool {
+    !verifier_path_in(state_home, session).exists()
+        && list_session_tab_ids_in(state_home, session).is_empty()
 }
 
 /// Create the session password verifier on first unlock, or verify it on later unlocks.
@@ -232,6 +242,41 @@ pub fn ensure_or_verify_session_verifier(
         }
         Err(err) => Err(format!("failed to read session verifier: {err}")),
     }
+}
+
+/// Acquire an exclusive non-blocking flock for a named session; held for process lifetime.
+pub fn acquire_session_lock(state_home: &Path, session: &str) -> io::Result<std::fs::File> {
+    let dir = session_history_dir_in(state_home, session);
+    create_private_dir_all(&dir)?;
+    let path = dir.join(SESSION_LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "session is already open in another fooltty instance",
+            ));
+        }
+        return Err(err);
+    }
+    Ok(file)
 }
 
 /// Resolve the XDG state home (`$XDG_STATE_HOME` if absolute, else `$HOME/.local/state`).
@@ -330,15 +375,20 @@ pub fn list_session_tab_ids_in(state_home: &Path, session: &str) -> Vec<u64> {
     ids.into_iter().collect()
 }
 
-/// List canonical chunk files for a tab in ascending chunk-id order.
-pub fn list_chunks_in(state_home: &Path, session: &str, tab_id: u64) -> Vec<(u64, PathBuf)> {
+fn list_chunks_checked(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+) -> io::Result<Vec<(u64, PathBuf)>> {
     let dir = tab_history_dir_in(state_home, session, tab_id);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     let mut chunks = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some(CHUNK_EXTENSION) {
             continue;
         }
@@ -350,7 +400,12 @@ pub fn list_chunks_in(state_home: &Path, session: &str, tab_id: u64) -> Vec<(u64
     }
     chunks.sort_unstable_by_key(|(id, _)| *id);
     chunks.dedup_by_key(|(id, _)| *id);
-    chunks
+    Ok(chunks)
+}
+
+/// List canonical chunk files for a tab in ascending chunk-id order.
+pub fn list_chunks_in(state_home: &Path, session: &str, tab_id: u64) -> Vec<(u64, PathBuf)> {
+    list_chunks_checked(state_home, session, tab_id).unwrap_or_default()
 }
 
 /// Maximum chunk id used for a tab, or 0 if none exist.
@@ -663,12 +718,20 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "scrollback state leaf must not be a symlink",
+        ));
+    }
     let mut missing = Vec::new();
     let mut cur = path;
     loop {
-        match fs::symlink_metadata(cur) {
+        match fs::metadata(cur) {
             Ok(meta) => {
-                if !meta.is_dir() || meta.file_type().is_symlink() {
+                if !meta.is_dir() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "non-directory in scrollback state path",

@@ -1195,6 +1195,7 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
                 std::env::temp_dir()
                     .join(format!("fooltty-startup-test-home-{}", std::process::id())),
             );
+            state.startup_unlock.as_mut().unwrap().requires_confirmation = true;
             state.window_size = (1000.0, 640.0);
             state.observed_window.set((1000.0, 640.0, 1.0));
             state
@@ -1233,6 +1234,12 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.startup_unlock.as_ref().unwrap().focus,
+        crate::state::StartupModalFocus::ConfirmInput
+    );
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.startup_unlock.as_ref().unwrap().focus,
         crate::state::StartupModalFocus::ToggleVisibility
     );
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
@@ -1251,6 +1258,18 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
         password
     );
 
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.startup_unlock.as_ref().unwrap().focus,
+        crate::state::StartupModalFocus::ConfirmInput
+    );
+    rt.key(KeyEvent { key: Key::Text(password.into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.startup_unlock.as_ref().unwrap().confirm_password.text,
+        password
+    );
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.is_startup_locked());
@@ -1362,6 +1381,7 @@ fn named_session_persists_encrypted_zstd_scrollback_per_tab_and_unnamed_does_not
     let mut state = AppState::new_headless_session(80, 24, "work-1");
     state.scrollback_state_home = Some(base.clone());
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("hunter2");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("hunter2");
     state.submit_startup_password();
     assert!(!state.is_startup_locked());
 
@@ -1459,6 +1479,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     let mut state = AppState::new_headless_named_empty(80, 24, session);
     state.scrollback_state_home = Some(base.clone());
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("restore-pw");
     state.submit_startup_password();
     assert_eq!(state.tabs.len(), 1);
     let tab_id = state.tabs[0].id;
@@ -1478,14 +1499,17 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     let old_max = max_chunk_id_in(&base, session, tab_id);
     assert!(old_max >= 1);
     let old_key = *derive_tab_key(state.master_key.as_ref().unwrap(), session, tab_id);
+    let old_master = state.master_key.as_ref().unwrap().clone();
     let old_chunk_path =
         tab_history_chunk_path_in(&base, session, tab_id, old_max);
     assert!(old_chunk_path.exists());
+    drop(state);
 
     // Wrong password must fail to unlock rather than silently restoring an empty tab.
     let mut wrong = AppState::new_headless_named_empty(80, 24, session);
     wrong.scrollback_state_home = Some(base.clone());
     wrong.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("wrong-pw");
+    wrong.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("wrong-pw");
     wrong.submit_startup_password();
     assert!(wrong.is_startup_locked());
     assert!(wrong.master_key.is_none());
@@ -1495,6 +1519,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     let mut restored = AppState::new_headless_named_empty(80, 24, session);
     restored.scrollback_state_home = Some(base.clone());
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("restore-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("restore-pw");
     restored.submit_startup_password();
     assert_eq!(restored.tabs.len(), 1);
     assert_eq!(restored.tabs[0].id, tab_id);
@@ -1519,7 +1544,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
         restored_text.contains("OLD SCROLLBACK MARKER"),
         "existing history should be restored: {restored_text:?} old_plain={:?} chunks={:?}",
         String::from_utf8_lossy(
-            &load_chunk_plaintext(&old_chunk_path, state.master_key.as_ref().unwrap(), session, tab_id, old_max).unwrap()
+            &load_chunk_plaintext(&old_chunk_path, &old_master, session, tab_id, old_max).unwrap()
         ),
         term_core::scrollback_store::list_chunks_in(&base, session, tab_id)
     );
@@ -1577,7 +1602,7 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
         !new_text.contains("OLD SCROLLBACK MARKER"),
         "old restored scrollback must not be re-logged into the new chunk"
     );
-    let old_plain = load_chunk_plaintext(&old_chunk_path, state.master_key.as_ref().unwrap(), session, tab_id, old_max).unwrap();
+    let old_plain = load_chunk_plaintext(&old_chunk_path, &old_master, session, tab_id, old_max).unwrap();
     let old_text = String::from_utf8_lossy(&old_plain);
     assert!(old_text.contains("OLD SCROLLBACK MARKER"));
     assert!(!old_text.contains("NEW SCROLLBACK MARKER"));
@@ -1601,6 +1626,7 @@ fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
     let mut state = AppState::new_headless_named_empty(80, 24, session);
     state.scrollback_state_home = Some(base.clone());
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     state.submit_startup_password();
     assert_eq!(state.tabs.len(), 1);
     let tab_id = state.tabs[0].id;
@@ -1613,10 +1639,12 @@ fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
     state.persist_scrollback_now();
     assert!(!dir.exists(), "closing a tab removes its history directory");
     assert!(list_session_tab_ids_in(&base, session).is_empty());
+    drop(state);
 
     let mut restored = AppState::new_headless_named_empty(80, 24, session);
     restored.scrollback_state_home = Some(base.clone());
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     restored.submit_startup_password();
     assert_eq!(restored.tabs.len(), 1);
     assert!(
@@ -1639,16 +1667,19 @@ fn restore_keeps_short_and_alt_screen_content_visible() {
     let mut state = AppState::new_headless_named_empty(80, 24, session);
     state.scrollback_state_home = Some(base.clone());
     state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("edge-pw");
     state.submit_startup_password();
     let tab1 = state.tabs[0].id;
     state.feed_tab_output(tab1, b"ONLY VISIBLE LINE\r\n");
     let tab2 = state.spawn_tab_below_active(None).expect("second tab");
     state.feed_tab_output(tab2, b"\x1b[?1049hALT FRAME MARKER");
     state.persist_scrollback_now();
+    drop(state);
 
     let mut restored = AppState::new_headless_named_empty(80, 24, session);
     restored.scrollback_state_home = Some(base.clone());
     restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("edge-pw");
     restored.submit_startup_password();
     assert_eq!(restored.tabs.len(), 2);
 
@@ -1708,16 +1739,19 @@ fn repeated_save_restore_does_not_expose_zsh_partial_line_marker() {
     let mut initial = AppState::new_headless_named_empty(80, 24, session);
     initial.scrollback_state_home = Some(base.clone());
     initial.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    initial.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
     initial.submit_startup_password();
     let tab_id = initial.tabs[0].id;
     initial.feed_tab_output(tab_id, b"OLD PROMPT> ");
     initial.persist_scrollback_now();
+    drop(initial);
 
     let mut previous_visible = String::new();
     for cycle in 0..3 {
         let mut restored = AppState::new_headless_named_empty(80, 24, session);
         restored.scrollback_state_home = Some(base.clone());
         restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+        restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
         restored.submit_startup_password();
         let tab = restored.tabs.iter().find(|t| t.id == tab_id).expect("tab restored");
         let hist = tab.engine.history_size();
@@ -1763,5 +1797,62 @@ fn repeated_save_restore_does_not_expose_zsh_partial_line_marker() {
     }
     assert!(previous_visible.contains("CYCLE2>"));
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_rejects() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-lock-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "locked-session";
+
+    let mut first = AppState::new_headless_named_empty(80, 24, session);
+    first.scrollback_state_home = Some(base.clone());
+    {
+        let u = first.startup_unlock.as_mut().unwrap();
+        u.password = rune::TextEdit::new("one");
+        u.confirm_password = rune::TextEdit::new("different");
+    }
+    first.submit_startup_password();
+    assert!(first.is_startup_locked());
+    assert_eq!(
+        first.startup_unlock.as_ref().unwrap().error,
+        Some("Passwords do not match")
+    );
+    {
+        let u = first.startup_unlock.as_mut().unwrap();
+        u.password = rune::TextEdit::new("one");
+        u.confirm_password = rune::TextEdit::new("one");
+    }
+    first.submit_startup_password();
+    assert!(!first.is_startup_locked());
+
+    let mut second = AppState::new_headless_named_empty(80, 24, session);
+    second.scrollback_state_home = Some(base.clone());
+    {
+        let u = second.startup_unlock.as_mut().unwrap();
+        u.password = rune::TextEdit::new("one");
+        u.confirm_password = rune::TextEdit::new("one");
+    }
+    second.submit_startup_password();
+    assert!(second.is_startup_locked());
+    assert_eq!(
+        second.startup_unlock.as_ref().unwrap().error,
+        Some("Session is already open in another window")
+    );
+
+    drop(first);
+    {
+        let u = second.startup_unlock.as_mut().unwrap();
+        u.password = rune::TextEdit::new("one");
+        u.confirm_password = rune::TextEdit::new("one");
+    }
+    second.submit_startup_password();
+    assert!(!second.is_startup_locked());
+
+    drop(second);
     let _ = std::fs::remove_dir_all(&base);
 }

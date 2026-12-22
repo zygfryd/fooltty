@@ -9,7 +9,10 @@
 use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
 use term_core::ssh_agent::RememberDuration;
 
-use crate::input::{SECURE_INPUT_KEY, STARTUP_PASSWORD_KEY, sync_focus_for_active_tab};
+use crate::input::{
+    SECURE_INPUT_KEY, STARTUP_CONFIRM_PASSWORD_KEY, STARTUP_PASSWORD_KEY,
+    sync_focus_for_active_tab,
+};
 use crate::state::{AppState, SecureModalFocus, SshModalFocus, StartupModalFocus};
 use crate::view::{chrome, ui_font, ui_font_bold};
 
@@ -476,7 +479,6 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let c = chrome();
     let focus = unlock.focus;
     let input_focused = focus == StartupModalFocus::Input;
-    let controls_opacity = 1.0;
 
     let input_el = text_input(&unlock.password, ui_font(13.5))
         .key(STARTUP_PASSWORD_KEY)
@@ -497,6 +499,11 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             if unlock.show_plain { "Type password…" } else { "Enter password…" },
             c.text_muted,
         )
+        .on_focus_change(|s: &mut AppState, focused, _tx: &mut Tx| {
+            if focused && let Some(unlock) = s.startup_unlock.as_mut() {
+                unlock.focus = StartupModalFocus::Input;
+            }
+        })
         .on_edit(|s: &mut AppState| {
             &mut s
                 .startup_unlock
@@ -511,6 +518,43 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
         .secure()
         .revealed(unlock.show_plain);
 
+    let confirm_el = unlock.requires_confirmation.then(|| {
+        let confirm_focused = focus == StartupModalFocus::ConfirmInput;
+        text_input(&unlock.confirm_password, ui_font(13.5))
+            .key(STARTUP_CONFIRM_PASSWORD_KEY)
+            .label("Confirm master password")
+            .single_line()
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .radius(5.0)
+            .fill(c.input_bg)
+            .border(
+                if confirm_focused { 2.0 } else { 1.0 },
+                if confirm_focused { c.key_cyan } else { c.panel_border },
+            )
+            .color(c.text_primary)
+            .placeholder("Confirm password…", c.text_muted)
+            .on_focus_change(|s: &mut AppState, focused, _tx: &mut Tx| {
+                if focused && let Some(unlock) = s.startup_unlock.as_mut() {
+                    unlock.focus = StartupModalFocus::ConfirmInput;
+                }
+            })
+            .on_edit(|s: &mut AppState| {
+                &mut s
+                    .startup_unlock
+                    .as_mut()
+                    .expect("startup password modal present")
+                    .confirm_password
+            })
+            .on_submit(|s: &mut AppState, tx: &mut Tx| {
+                s.submit_startup_password();
+                sync_focus_for_active_tab(s, tx);
+            })
+            .secure()
+            .revealed(unlock.show_plain)
+    });
+
     let toggle_focused = focus == StartupModalFocus::ToggleVisibility;
     let toggle_btn = el()
         .key("startup-toggle-vis")
@@ -524,7 +568,6 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             if toggle_focused { 2.0 } else { 1.0 },
             if toggle_focused { c.accent } else { c.panel_border },
         )
-        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             if let Some(unlock) = s.startup_unlock.as_mut() {
                 unlock.focus = StartupModalFocus::ToggleVisibility;
@@ -551,7 +594,6 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             if quit_focused { 2.0 } else { 1.0 },
             if quit_focused { c.text_primary } else { c.danger },
         )
-        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             s.quit_from_startup_prompt();
             tx.close_window();
@@ -571,7 +613,6 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             if unlock_focused { 2.0 } else { 1.0 },
             if unlock_focused { c.text_primary } else { c.accent },
         )
-        .opacity(controls_opacity)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             if let Some(unlock) = s.startup_unlock.as_mut() {
                 unlock.focus = StartupModalFocus::UnlockButton;
@@ -604,6 +645,10 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
             .wrap(),
         )
         .child(row().w_full().gap(6.0).items_center().child(input_el).child(toggle_btn));
+
+    if let Some(confirm) = confirm_el {
+        card = card.child(confirm);
+    }
 
     if let Some(err) = unlock.error {
         card = card.child(

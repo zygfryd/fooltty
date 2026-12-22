@@ -5,10 +5,11 @@
 //! are used. Chunks rotate at 10 MB of uncompressed input. The command queue is bounded and
 //! failures back off instead of spinning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,11 +23,13 @@ use crate::scrollback_store::{
     remove_tab_history_in, tab_history_chunk_path_in, write_chunk_mac,
 };
 
-const SCROLLBACK_QUEUE_DEPTH: usize = 256;
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = SCROLLBACK_CHUNK_MAX_BYTES * 2;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const ZSTD_LEVEL: i32 = 3;
+const GAP_RESET: &[u8] =
+    b"\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?25h\x1b[H";
 
 type ErrorSlot = Arc<Mutex<Option<String>>>;
 type TabKey = (String, u64);
@@ -44,6 +47,7 @@ enum Cmd {
         session: String,
         tab_id: u64,
         bytes: Zeroizing<Vec<u8>>,
+        accounted_bytes: usize,
     },
     RemoveTab {
         state_home: PathBuf,
@@ -315,6 +319,7 @@ fn process_cmd(
     tabs: &mut HashMap<TabKey, TabWriter>,
     should_stop: &mut bool,
     slot: &ErrorSlot,
+    queued_bytes: &AtomicUsize,
 ) -> bool {
     let mut ok = true;
     match cmd {
@@ -366,7 +371,9 @@ fn process_cmd(
             session,
             tab_id,
             mut bytes,
+            accounted_bytes,
         } => {
+            queued_bytes.fetch_sub(accounted_bytes.min(queued_bytes.load(Ordering::Acquire)), Ordering::AcqRel);
             let raw = std::mem::take(&mut *bytes);
             if let Some(tab) = tabs.get_mut(&(session, tab_id)) {
                 queue_or_write(tab, raw, slot);
@@ -408,7 +415,7 @@ fn process_cmd(
     ok
 }
 
-fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot) {
+fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot, queued_bytes: Arc<AtomicUsize>) {
     let mut tabs: HashMap<TabKey, TabWriter> = HashMap::new();
     let mut should_stop = false;
     while !should_stop {
@@ -419,13 +426,13 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot) {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if let Some(cmd) = first {
-            let mut ok = process_cmd(cmd, &mut tabs, &mut should_stop, &slot);
+            let mut ok = process_cmd(cmd, &mut tabs, &mut should_stop, &slot, &queued_bytes);
             if should_stop {
                 let _ = ok;
                 break;
             }
             while let Ok(cmd) = rx.try_recv() {
-                ok &= process_cmd(cmd, &mut tabs, &mut should_stop, &slot);
+                ok &= process_cmd(cmd, &mut tabs, &mut should_stop, &slot, &queued_bytes);
                 if should_stop {
                     break;
                 }
@@ -442,8 +449,10 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot) {
 /// Cloneable handle for submitting persistence commands to the worker thread.
 #[derive(Clone)]
 pub struct ScrollbackSender {
-    tx: SyncSender<Cmd>,
+    tx: Sender<Cmd>,
     error: ErrorSlot,
+    queued_bytes: Arc<AtomicUsize>,
+    need_gap: Arc<Mutex<HashSet<(String, u64)>>>,
 }
 
 impl ScrollbackSender {
@@ -469,30 +478,61 @@ impl ScrollbackSender {
         }
     }
 
-    pub fn append_owned(&self, session: &str, tab_id: u64, bytes: Vec<u8>) -> bool {
+    pub fn append_owned(&self, session: &str, tab_id: u64, mut bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
             return true;
+        }
+        if bytes.len() > MAX_QUEUED_BYTES / 2 {
+            let step = MAX_QUEUED_BYTES / 2;
+            let mut ok = true;
+            for part in bytes.chunks(step) {
+                ok &= self.append_owned(session, tab_id, part.to_vec());
+            }
+            bytes.zeroize();
+            return ok;
+        }
+        let key = (session.to_string(), tab_id);
+        let gap = {
+            let mut guards = self.need_gap.lock().unwrap_or_else(|e| e.into_inner());
+            if guards.contains(&key) {
+                guards.remove(&key);
+                true
+            } else {
+                false
+            }
+        };
+        let accounted = bytes.len() + if gap { GAP_RESET.len() } else { 0 };
+        let previous = self.queued_bytes.fetch_add(accounted, Ordering::AcqRel);
+        if previous.saturating_add(accounted) > MAX_QUEUED_BYTES {
+            self.queued_bytes.fetch_sub(accounted, Ordering::AcqRel);
+            bytes.zeroize();
+            self.need_gap.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            note_error(
+                &self.error,
+                "scrollback write queue full; dropping output and marking a parser reset gap",
+            );
+            return false;
+        }
+        if gap {
+            let mut with_gap = Vec::with_capacity(accounted);
+            with_gap.extend_from_slice(GAP_RESET);
+            with_gap.extend_from_slice(&bytes);
+            bytes.zeroize();
+            bytes = with_gap;
         }
         let cmd = Cmd::Append {
             session: session.to_string(),
             tab_id,
             bytes: Zeroizing::new(bytes),
+            accounted_bytes: accounted,
         };
-        match self.tx.try_send(cmd) {
-            Ok(()) => true,
-            Err(err) => {
-                match err {
-                    TrySendError::Full(cmd) | TrySendError::Disconnected(cmd) => {
-                        note_error(
-                            &self.error,
-                            "scrollback write queue full/unavailable; dropping new output",
-                        );
-                        drop(cmd);
-                    }
-                }
-                false
-            }
+        if self.tx.send(cmd).is_err() {
+            self.queued_bytes.fetch_sub(accounted, Ordering::AcqRel);
+            self.need_gap.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            note_error(&self.error, "scrollback writer unavailable during append");
+            return false;
         }
+        true
     }
 
     pub fn remove_tab(&self, state_home: PathBuf, session: &str, tab_id: u64) {
@@ -532,15 +572,18 @@ pub struct ScrollbackWriter {
 
 impl ScrollbackWriter {
     pub fn new() -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel(SCROLLBACK_QUEUE_DEPTH);
+        let (tx, rx) = mpsc::channel();
         let error = Arc::new(Mutex::new(None));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let need_gap = Arc::new(Mutex::new(HashSet::new()));
         let worker_error = Arc::clone(&error);
+        let worker_bytes = Arc::clone(&queued_bytes);
         let join = thread::Builder::new()
             .name("fooltty-scrollback-io".into())
-            .spawn(move || worker_loop(rx, worker_error))
+            .spawn(move || worker_loop(rx, worker_error, worker_bytes))
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Self {
-            sender: ScrollbackSender { tx, error },
+            sender: ScrollbackSender { tx, error, queued_bytes, need_gap },
             join: Some(join),
         })
     }
