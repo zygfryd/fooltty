@@ -185,23 +185,42 @@ impl AppState {
                     loaded.failed_chunk_ids
                 );
             }
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
-                && !loaded.bytes.is_empty()
-            {
-                let _ = tab.engine.feed(loaded.bytes.as_slice());
-                // Reset modes/margins/origin/charset/cursor inherited from the saved stream.
-                tab.engine.feed(
-                    b"\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b(B\x1b[2 q\x1b[H",
-                );
-                // Move to the bottom row and push every visible row into scrollback.
-                let rows = tab.engine.rows();
-                let mut push = format!("\x1b[{rows};1H").into_bytes();
-                for _ in 0..rows {
-                    push.extend_from_slice(b"\r\n");
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                let alt_text = if !loaded.bytes.is_empty() && tab.engine.is_alt_screen() {
+                    Some(snapshot_screen_text(&tab.engine))
+                } else {
+                    None
+                };
+                if !loaded.bytes.is_empty() {
+                    let _ = tab.engine.feed(loaded.bytes.as_slice());
                 }
-                let _ = tab.engine.feed(&push);
-                tab.engine.set_title(None);
-                tab.engine.set_osc7_cwd(None);
+                if alt_text.is_some() || !loaded.bytes.is_empty() {
+                    let alt_text = alt_text.or_else(|| tab.engine.is_alt_screen().then(|| snapshot_screen_text(&tab.engine)));
+                    tab.engine.reset_input_parser();
+                    let mut reset = String::from(
+                        "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
+                    );
+                    let cols = tab.engine.cols();
+                    for col in (9..=cols).step_by(8) {
+                        reset.push_str(&format!("\x1b[{col}G\x1bH"));
+                    }
+                    let _ = tab.engine.feed(reset.as_bytes());
+                    if let Some(text) = alt_text {
+                        // Preserve the last visible alternate-screen frame instead of dropping it.
+                        let _ = tab.engine.feed(b"\x1b[2J\x1b[H");
+                        let _ = tab.engine.feed(text.as_bytes());
+                    }
+                    tab.engine.set_title(None);
+                    tab.engine.set_osc7_cwd(None);
+                }
+                // Leave restored content visible; start the new shell on a fresh bottom line.
+                let rows = tab.engine.rows();
+                let ready = if bottom_row_has_content(&tab.engine, rows) {
+                    format!("\x1b[{rows};1H\r\n")
+                } else {
+                    format!("\x1b[{rows};1H")
+                };
+                let _ = tab.engine.feed(ready.as_bytes());
             }
             match loaded.max_chunk_id.checked_add(1) {
                 Some(next_id) => registrations.push((tab_id, next_id)),
@@ -317,6 +336,35 @@ impl AppState {
             tabs: saved_tabs,
         })
     }
+}
+
+fn snapshot_screen_text(engine: &TerminalEngine) -> String {
+    let rows = engine.rows();
+    let mut lines: Vec<String> = engine
+        .snapshot_rows(0, usize::from(rows))
+        .into_iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\r\n")
+}
+
+fn bottom_row_has_content(engine: &TerminalEngine, rows: u16) -> bool {
+    let last_line = i32::from(rows.saturating_sub(1));
+    engine.snapshot_rows(last_line, 1).first().is_some_and(|row| {
+        row.cells
+            .iter()
+            .any(|c| c.ch != ' ' || !c.zerowidth.is_empty())
+    })
 }
 
 #[cfg(test)]

@@ -1532,6 +1532,29 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
         ),
         term_core::scrollback_store::list_chunks_in(&base, session, tab_id)
     );
+    let visible_rows = restored.tabs[0]
+        .engine
+        .snapshot_rows(0, usize::from(restored.tabs[0].engine.rows()));
+    let visible_text: String = visible_rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        visible_text.contains("old padding 59"),
+        "restored content must remain visible on the first page: {visible_text:?}"
+    );
+    assert_eq!(restored.tabs[0].engine.display_offset(), 0);
+    let (cx, cy, _, _) = restored.tabs[0].engine.cursor();
+    assert_eq!(cx, 0);
+    assert_eq!(cy, restored.tabs[0].engine.rows() - 1);
 
     let new_key = *derive_tab_key(restored.master_key.as_ref().unwrap(), session, tab_id);
     assert_eq!(&new_key, &old_key);
@@ -1611,6 +1634,75 @@ fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
         restored.tabs[0].engine.history_size() == 0,
         "closed tab history must not be restored"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn restore_keeps_short_and_alt_screen_content_visible() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-restore-edge-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "restore-edge";
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
+    state.submit_startup_password();
+    let tab1 = state.tabs[0].id;
+    state.feed_tab_output(tab1, b"ONLY VISIBLE LINE\r\n");
+    let tab2 = state.spawn_tab_below_active(None).expect("second tab");
+    state.feed_tab_output(tab2, b"\x1b[?1049hALT FRAME MARKER");
+    state.persist_scrollback_now();
+
+    let mut restored = AppState::new_headless_named_empty(80, 24, session);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("edge-pw");
+    restored.submit_startup_password();
+    assert_eq!(restored.tabs.len(), 2);
+
+    let visible_text = |engine: &term_core::terminal::TerminalEngine| -> String {
+        engine
+            .snapshot_rows(0, usize::from(engine.rows()))
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rtab1 = restored.tabs.iter().find(|t| t.id == tab1).expect("tab1 restored");
+    let rtab2 = restored.tabs.iter().find(|t| t.id == tab2).expect("tab2 restored");
+    assert!(
+        visible_text(&rtab1.engine).contains("ONLY VISIBLE LINE"),
+        "single-line restored content must stay visible: {:?}",
+        visible_text(&rtab1.engine)
+    );
+    assert!(
+        visible_text(&rtab2.engine).contains("ALT FRAME MARKER"),
+        "alternate-screen restored content must stay visible: {:?}",
+        visible_text(&rtab2.engine)
+    );
+    for tab in [rtab1, rtab2] {
+        assert_eq!(tab.engine.display_offset(), 0);
+        let (cx, cy, _, _) = tab.engine.cursor();
+        assert_eq!(cx, 0);
+        assert_eq!(cy, tab.engine.rows() - 1);
+        let last = tab
+            .engine
+            .snapshot_rows(i32::from(tab.engine.rows() - 1), 1);
+        assert!(
+            last[0].cells.iter().all(|c| c.ch == ' '),
+            "bottom prompt line should be blank"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

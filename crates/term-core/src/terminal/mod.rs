@@ -293,6 +293,11 @@ impl TerminalEngine {
         self.generation
     }
 
+    /// Discard any partial escape/UTF-8 parser state (used when a restored replay is cut off).
+    pub fn reset_input_parser(&mut self) {
+        self.processor = Processor::new();
+    }
+
     #[inline]
     pub fn cols(&self) -> u16 {
         self.term.columns() as u16
