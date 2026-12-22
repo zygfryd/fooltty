@@ -370,7 +370,7 @@ struct WireAskpassResp {
 /// Per-window askpass listener owning `.../a` (`0600`) and routing verified requests to UI.
 pub struct AskpassServer {
     socket_path: PathBuf,
-    listener_fd: RawFd,
+    listener: Arc<UnixListener>,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -410,24 +410,25 @@ impl AskpassServer {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let listener_fd = listener.as_raw_fd();
+        let listener = Arc::new(listener);
         let bindings = Arc::new(Mutex::new(HashMap::<u64, AskpassTabBinding>::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let limit = ConnectionLimit::new();
 
+        let listener_clone = Arc::clone(&listener);
         let b_clone = Arc::clone(&bindings);
         let stop_clone = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("fooltty-askpass".into())
             .spawn(move || {
-                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id, limit);
+                accept_loop(listener_clone, b_clone, tx, wake, stop_clone, next_id, limit);
             })?;
 
         Ok(Self {
             socket_path,
-            listener_fd,
+            listener,
             bindings,
             stop,
             accept_thread: Some(handle),
@@ -455,12 +456,14 @@ impl AskpassServer {
     /// so it survives Linux `execve` live restart without removing the socket file.
     pub fn release_for_exec(mut self) -> io::Result<(RawFd, PathBuf)> {
         self.stop.store(true, Ordering::SeqCst);
-        // Duplicate listener FD BEFORE joining so accept_loop dropping its listener doesn't close it!
-        let dup_fd = unsafe { libc::fcntl(self.listener_fd, libc::F_DUPFD, 0) };
+        let dup_fd = unsafe { libc::fcntl(self.listener.as_raw_fd(), libc::F_DUPFD, 0) };
         if dup_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        set_cloexec(dup_fd, false)?;
+        if let Err(err) = set_cloexec(dup_fd, false) {
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
@@ -484,7 +487,7 @@ impl Drop for AskpassServer {
 }
 
 fn accept_loop(
-    listener: UnixListener,
+    listener: Arc<UnixListener>,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
     ui_tx: mpsc::Sender<PendingAskpass>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -496,7 +499,19 @@ fn accept_loop(
     while !stop.load(Ordering::SeqCst) {
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 80) };
-        if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) == 0 {
             continue;
         }
         match listener.accept() {
@@ -515,7 +530,12 @@ fn accept_loop(
                         handle_askpass_conn(stream, req_id, b, tx, w);
                     });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
             Err(_) => break,
         }
     }
@@ -1021,6 +1041,25 @@ mod tests {
         assert!(server.try_recv().is_none());
 
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_for_exec_dups_listener_after_accept_thread_stops() {
+        let dir = private_test_dir("fooltty-askpass-release-test");
+        let mut server = AskpassServer::bind(&dir, Arc::new(|| {})).expect("bind askpass");
+        server.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = server.accept_thread.take() {
+            thread.join().unwrap();
+        }
+
+        let (fd, path) = server.release_for_exec().unwrap();
+        assert_eq!(path, dir.join("a"));
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        unsafe { libc::close(fd) };
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

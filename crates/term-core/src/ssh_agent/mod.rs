@@ -172,7 +172,7 @@ impl SignPolicyCache {
 pub struct TabSshAgentProxy {
     tab_id: u64,
     socket_path: PathBuf,
-    listener_fd: RawFd,
+    listener: Arc<UnixListener>,
     shell_pid: Arc<Mutex<i32>>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -249,7 +249,7 @@ impl SshAgentHub {
         skip_ancestry_check: bool,
     ) -> io::Result<TabSshAgentProxy> {
         listener.set_nonblocking(true)?;
-        let listener_fd = listener.as_raw_fd();
+        let listener = Arc::new(listener);
         let stop = Arc::new(AtomicBool::new(false));
         let shell_pid_arc = Arc::new(Mutex::new(shell_pid));
 
@@ -261,19 +261,32 @@ impl SshAgentHub {
         let next_id = Arc::clone(&self.next_req_id);
         let stop_c = Arc::clone(&stop);
         let spid_c = Arc::clone(&shell_pid_arc);
+        let listener_c = Arc::clone(&listener);
         let limit = ConnectionLimit::new();
 
         let handle = thread::Builder::new()
             .name(format!("fooltty-ssh-tab-{tab_id}"))
             .spawn(move || {
-                let fd = listener.as_raw_fd();
+                let fd = listener_c.as_raw_fd();
                 while !stop_c.load(Ordering::SeqCst) {
                     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                     let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-                    if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if rc == 0 {
                         continue;
                     }
-                    match listener.accept() {
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                    if (pfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    match listener_c.accept() {
                         Ok((stream, _)) => {
                             let Some(slot) = limit.try_acquire() else {
                                 continue;
@@ -303,7 +316,12 @@ impl SshAgentHub {
                                     );
                                 });
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -312,7 +330,7 @@ impl SshAgentHub {
         Ok(TabSshAgentProxy {
             tab_id,
             socket_path,
-            listener_fd,
+            listener,
             shell_pid: shell_pid_arc,
             stop,
             accept_thread: Some(handle),
@@ -347,11 +365,14 @@ impl TabSshAgentProxy {
 
     pub fn release_for_exec(mut self) -> io::Result<(RawFd, PathBuf)> {
         self.stop.store(true, Ordering::SeqCst);
-        let dup_fd = unsafe { libc::fcntl(self.listener_fd, libc::F_DUPFD, 0) };
+        let dup_fd = unsafe { libc::fcntl(self.listener.as_raw_fd(), libc::F_DUPFD, 0) };
         if dup_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        set_cloexec(dup_fd, false)?;
+        if let Err(err) = set_cloexec(dup_fd, false) {
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
