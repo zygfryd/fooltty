@@ -339,11 +339,20 @@ impl Drop for PtySession {
 
 /// Toggle `FD_CLOEXEC` on a file descriptor.
 pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
-    let flags = fcntl(fd, FcntlArg::F_GETFD).map_err(io::Error::from)?;
-    let mut fd_flags = FdFlag::from_bits_truncate(flags);
-    fd_flags.set(FdFlag::FD_CLOEXEC, cloexec);
-    fcntl(fd, FcntlArg::F_SETFD(fd_flags)).map_err(io::Error::from)?;
-    Ok(())
+    loop {
+        let flags = match fcntl(fd, FcntlArg::F_GETFD) {
+            Ok(flags) => flags,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let mut fd_flags = FdFlag::from_bits_truncate(flags);
+        fd_flags.set(FdFlag::FD_CLOEXEC, cloexec);
+        match fcntl(fd, FcntlArg::F_SETFD(fd_flags)) {
+            Ok(_) => return Ok(()),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 /// Resolve the user's preferred shell.

@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -298,6 +298,27 @@ pub fn acquire_session_lock(state_home: &Path, session: &str) -> io::Result<std:
         }
         return Err(err);
     }
+    Ok(file)
+}
+
+/// Clear `FD_CLOEXEC` and hand the session lock FD off across `execve`.
+pub fn release_session_lock_for_exec(
+    lock: &mut Option<std::fs::File>,
+) -> io::Result<Option<RawFd>> {
+    let Some(file) = lock.as_ref() else {
+        return Ok(None);
+    };
+    crate::pty::set_cloexec(file.as_raw_fd(), false)?;
+    Ok(lock.take().map(IntoRawFd::into_raw_fd))
+}
+
+/// Take ownership of a session lock FD inherited across `execve` and restore `FD_CLOEXEC`.
+///
+/// # Safety
+/// `raw_fd` must be a valid, open file descriptor inherited from this process's live restart.
+pub unsafe fn adopt_inherited_session_lock(raw_fd: RawFd) -> io::Result<std::fs::File> {
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    crate::pty::set_cloexec(file.as_raw_fd(), true)?;
     Ok(file)
 }
 
@@ -1348,6 +1369,37 @@ mod tests {
         assert_eq!(max_chunk_id_in(&base, "work", 4), 2);
         assert_eq!(next_chunk_id_in(&base, "work", 4), Some(3));
         assert_eq!(list_session_tab_ids_in(&base, "work"), vec![4]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_lock_stays_held_across_release_and_adopt_for_exec() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-session-lock-exec-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let lock = acquire_session_lock(&base, "work").unwrap();
+        let mut slot = Some(lock);
+        let fd = release_session_lock_for_exec(&mut slot).unwrap().expect("lock fd");
+        assert!(slot.is_none());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "exec handoff must clear CLOEXEC");
+
+        let err = acquire_session_lock(&base, "work").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        let adopted = unsafe { adopt_inherited_session_lock(fd) }.unwrap();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "adopted lock must restore CLOEXEC");
+        let err = acquire_session_lock(&base, "work").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        drop(adopted);
+        let reacquired = acquire_session_lock(&base, "work").unwrap();
+        drop(reacquired);
         let _ = fs::remove_dir_all(&base);
     }
 }

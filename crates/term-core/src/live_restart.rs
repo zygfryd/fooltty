@@ -28,6 +28,10 @@ pub struct LiveRestartState {
     pub managed_agent_pid: Option<i32>,
     pub askpass_listener_fd: Option<RawFd>,
     pub askpass_socket_path: PathBuf,
+    /// Session lock FD kept open across `execve`; passed via `--restore-lock-fd=<N>` rather
+    /// than the memfd metadata so even a failed state read can close it cleanly.
+    #[serde(skip)]
+    pub session_lock_fd: Option<RawFd>,
     /// Derived in-memory master key carried across the RAM-only memfd live restart.
     pub master_key: Option<MasterKey>,
     pub tabs: Vec<SavedTabState>,
@@ -49,16 +53,25 @@ pub struct SavedTabState {
 
 pub const LIVE_RESTART_FORMAT_VERSION: u32 = 4;
 
-/// Parse `--restore-fd=<N>` from CLI arguments if present.
-pub fn parse_restore_fd_arg(args: &[String]) -> Option<RawFd> {
+fn parse_fd_arg(args: &[String], prefix: &str) -> Option<RawFd> {
     for arg in args {
-        if let Some(val) = arg.strip_prefix("--restore-fd=")
+        if let Some(val) = arg.strip_prefix(prefix)
             && let Ok(fd) = val.parse::<RawFd>()
                 && fd >= 0 {
                     return Some(fd);
                 }
     }
     None
+}
+
+/// Parse `--restore-fd=<N>` from CLI arguments if present.
+pub fn parse_restore_fd_arg(args: &[String]) -> Option<RawFd> {
+    parse_fd_arg(args, "--restore-fd=")
+}
+
+/// Parse `--restore-lock-fd=<N>` from CLI arguments if present.
+pub fn parse_restore_lock_fd_arg(args: &[String]) -> Option<RawFd> {
+    parse_fd_arg(args, "--restore-lock-fd=")
 }
 
 /// Resolve the executable path to `execve`, stripping Linux's `" (deleted)"` suffix
@@ -150,9 +163,10 @@ pub mod linux {
         Ok(state)
     }
 
-    /// Replace the current process image in-place via `execve(exe, [exe, "--restore-fd=<N>"], environ)`.
-    /// Returns only on error, allowing the caller to stay alive without losing sessions.
-    pub fn exec_in_place(memfd: RawFd) -> io::Error {
+    /// Replace the current process image in-place via `execve(exe, [exe, "--restore-fd=<N>",
+    /// "--restore-lock-fd=<N>"], environ)`. Returns only on error, allowing the caller to stay
+    /// alive without losing sessions.
+    pub fn exec_in_place(memfd: RawFd, session_lock_fd: Option<RawFd>) -> io::Error {
         let exe = match std::env::current_exe() {
             Ok(p) => resolve_upgrade_exe_path(p),
             Err(e) => return e,
@@ -163,8 +177,26 @@ pub mod linux {
         let Ok(c_arg) = CString::new(format!("--restore-fd={memfd}")) else {
             return io::Error::new(io::ErrorKind::InvalidInput, "invalid restore-fd arg");
         };
+        let c_lock_arg = match session_lock_fd {
+            Some(fd) => match CString::new(format!("--restore-lock-fd={fd}")) {
+                Ok(arg) => Some(arg),
+                Err(_) => {
+                    return io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid restore-lock-fd arg",
+                    );
+                }
+            },
+            None => None,
+        };
 
-        let argv: [*const libc::c_char; 3] = [c_exe.as_ptr(), c_arg.as_ptr(), std::ptr::null()];
+        let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(4);
+        argv.push(c_exe.as_ptr());
+        argv.push(c_arg.as_ptr());
+        if let Some(arg) = &c_lock_arg {
+            argv.push(arg.as_ptr());
+        }
+        argv.push(std::ptr::null());
         let env_cstrings: Vec<CString> = std::env::vars_os()
             .filter_map(|(k, v)| {
                 let mut bytes = k.into_encoded_bytes();
@@ -193,6 +225,11 @@ mod tests {
         let args = vec!["fooltty".into(), "--restore-fd=17".into()];
         assert_eq!(parse_restore_fd_arg(&args), Some(17));
         assert_eq!(parse_restore_fd_arg(&["fooltty".into()]), None);
+        assert_eq!(
+            parse_restore_lock_fd_arg(&["fooltty".into(), "--restore-lock-fd=23".into()]),
+            Some(23)
+        );
+        assert_eq!(parse_restore_lock_fd_arg(&["fooltty".into()]), None);
 
         let existing = std::env::current_exe().unwrap();
         let deleted_form = PathBuf::from(format!("{} (deleted)", existing.display()));
@@ -217,6 +254,7 @@ mod tests {
             managed_agent_pid: Some(5555),
             askpass_listener_fd: Some(9),
             askpass_socket_path: PathBuf::from("/tmp/t-1000-1234/a"),
+            session_lock_fd: None,
             master_key: Some(MasterKey::from_bytes([0x5a; 32])),
             tabs: vec![SavedTabState {
                 tab_id: 3,
@@ -236,6 +274,7 @@ mod tests {
         let restored = unsafe { linux::read_state_from_memfd(fd) }.expect("read memfd");
         assert_eq!(restored.active_tab_id, 3);
         assert_eq!(restored.session_name.as_deref(), Some("work"));
+        assert_eq!(restored.session_lock_fd, None);
         assert_eq!(restored.sidebar_width, 240.0);
         assert_eq!(restored.tabs.len(), 1);
         assert_eq!(restored.tabs[0].vt.title.as_deref(), Some("live-session"));

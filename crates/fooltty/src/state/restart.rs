@@ -13,9 +13,11 @@ use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::PtySession;
 use term_core::scrollback_store::{
-    SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, ensure_or_verify_session_verifier,
-    list_session_tab_ids_in, load_tab_history_within_limit,
+    SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, adopt_inherited_session_lock,
+    ensure_or_verify_session_verifier, list_session_tab_ids_in, load_tab_history_within_limit,
 };
+#[cfg(target_os = "linux")]
+use term_core::scrollback_store::release_session_lock_for_exec;
 use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
@@ -240,6 +242,16 @@ impl AppState {
         wake_fn: Arc<dyn Fn() + Send + Sync>,
     ) {
         self.session_name = saved.session_name.clone();
+        let mut inherited_lock = match saved.session_lock_fd.take() {
+            Some(fd) => match unsafe { adopt_inherited_session_lock(fd) } {
+                Ok(lock) => Some(lock),
+                Err(err) => {
+                    eprintln!("fooltty: failed to adopt inherited session lock: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
         if self.session_name.is_some() {
             let requires_confirmation = self
                 .session_name
@@ -252,7 +264,9 @@ impl AppState {
                 });
             if let Some(key) = saved.master_key.take() {
                 let mut locked = true;
-                if let Some(session) = self.session_name.clone()
+                if let Some(lock) = inherited_lock.take() {
+                    self.session_lock = Some(lock);
+                } else if let Some(session) = self.session_name.clone()
                     && let Ok(state_home) = self.history_state_home()
                 {
                     match term_core::scrollback_store::acquire_session_lock(&state_home, &session) {
@@ -620,6 +634,7 @@ impl AppState {
             });
         }
 
+        let session_lock_fd = release_session_lock_for_exec(&mut self.session_lock)?;
         Ok(LiveRestartState {
             version: LIVE_RESTART_FORMAT_VERSION,
             window_size: self.window_size,
@@ -633,6 +648,7 @@ impl AppState {
             managed_agent_pid,
             askpass_listener_fd,
             askpass_socket_path,
+            session_lock_fd,
             master_key: self.master_key.as_ref().cloned(),
             tabs: saved_tabs,
         })
@@ -707,6 +723,7 @@ mod tests {
             managed_agent_pid: None,
             askpass_listener_fd: None,
             askpass_socket_path: PathBuf::from("/tmp/fooltty-restart-test-askpass"),
+            session_lock_fd: None,
             master_key: Some(MasterKey::from_bytes([0x42; 32])),
             tabs: Vec::new(),
         };
@@ -725,5 +742,54 @@ mod tests {
             "/tmp/fooltty-restart-state-test-{}",
             std::process::id()
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_restart_hands_off_session_lock_fd_without_a_gap() {
+        use std::os::fd::AsRawFd;
+
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-restart-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut state = AppState::new_headless_named_empty(80, 24, "work");
+        state.scrollback_state_home = Some(base.clone());
+        state.master_key = Some(MasterKey::from_bytes([0x42; 32]));
+        state.runtime_dir = Some(base.join("runtime"));
+        state.session_lock = Some(acquire_session_lock(&base, "work").unwrap());
+        state.pending_live_restart = true;
+
+        let saved = state.prepare_live_restart_state().unwrap();
+        let lock_fd = saved.session_lock_fd.expect("lock fd transferred");
+        assert!(state.session_lock.is_none());
+        let flags = unsafe { libc::fcntl(lock_fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        let err = acquire_session_lock(&base, "work").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        drop(state);
+        let err = acquire_session_lock(&base, "work").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        let mut restored = AppState::new_headless_named_empty(80, 24, "work");
+        restored.scrollback_state_home = Some(base.clone());
+        restored.restore_from_live_restart(saved, Arc::new(|| {}));
+        assert!(restored.session_lock.is_some());
+        assert!(restored.startup_unlock.is_none());
+        let adopted_fd = restored.session_lock.as_ref().unwrap().as_raw_fd();
+        let flags = unsafe { libc::fcntl(adopted_fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let err = acquire_session_lock(&base, "work").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        restored.session_lock = None;
+        drop(restored);
+        let reacquired = acquire_session_lock(&base, "work").unwrap();
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

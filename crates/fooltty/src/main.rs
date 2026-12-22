@@ -16,6 +16,8 @@ use std::sync::Mutex;
 use rune::{App, AppSpec, Tx, Waker};
 use term_core::askpass::run_askpass_helper;
 use term_core::live_restart::{LiveRestartState, parse_restore_fd_arg};
+#[cfg(target_os = "linux")]
+use term_core::live_restart::parse_restore_lock_fd_arg;
 
 use fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
 use input::{on_ime, on_key_capture, on_modifier_key, sync_focus_for_active_tab};
@@ -251,9 +253,19 @@ fn main() {
 
     // Section 9: Linux live restart restore via `--restore-fd=<N>`.
     #[cfg(target_os = "linux")]
-    let mut restored: Option<LiveRestartState> = parse_restore_fd_arg(&args).and_then(|fd| {
-        unsafe { term_core::live_restart::linux::read_state_from_memfd(fd) }.ok()
-    });
+    let mut restored: Option<LiveRestartState> = {
+        let mut inherited_lock_fd = parse_restore_lock_fd_arg(&args);
+        let mut restored = parse_restore_fd_arg(&args).and_then(|fd| {
+            unsafe { term_core::live_restart::linux::read_state_from_memfd(fd) }.ok()
+        });
+        if let Some(state) = restored.as_mut() {
+            state.session_lock_fd = inherited_lock_fd.take();
+        } else if let Some(fd) = inherited_lock_fd {
+            // Restore-state parsing failed; do not leave the inherited lock FD open/inheritable.
+            unsafe { libc::close(fd) };
+        }
+        restored
+    };
     #[cfg(not(target_os = "linux"))]
     let restored: Option<LiveRestartState> = {
         let _ = parse_restore_fd_arg(&args);
@@ -274,7 +286,10 @@ fn main() {
         if let Some(restart_state) = PENDING_RESTART_PAYLOAD.lock().unwrap().take() {
             match term_core::live_restart::linux::write_state_to_memfd(&restart_state) {
                 Ok(memfd) => {
-                    let err = term_core::live_restart::linux::exec_in_place(memfd);
+                    let err = term_core::live_restart::linux::exec_in_place(
+                        memfd,
+                        restart_state.session_lock_fd,
+                    );
                     eprintln!("fooltty: live restart execve failed, keeping sessions alive: {err}");
                     unsafe { libc::close(memfd) };
                     restored = Some(restart_state);
