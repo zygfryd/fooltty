@@ -9,6 +9,7 @@
 mod palette;
 mod snapshot;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -192,6 +193,11 @@ impl Dimensions for TermDimensions {
     }
 }
 
+struct SearchCache {
+    options: SearchOptions,
+    regex: Result<RegexSearch, String>,
+}
+
 /// Complete UI-independent terminal emulator state for a single tab.
 pub struct TerminalEngine {
     term: Term<ProxyListener>,
@@ -204,6 +210,7 @@ pub struct TerminalEngine {
     selection: Option<TextSelection>,
     was_alt_screen: bool,
     generation: u64,
+    search_cache: RefCell<Option<SearchCache>>,
 }
 
 impl TerminalEngine {
@@ -238,6 +245,7 @@ impl TerminalEngine {
             selection: None,
             was_alt_screen: false,
             generation: 1,
+            search_cache: RefCell::new(None),
         }
     }
 
@@ -288,6 +296,7 @@ impl TerminalEngine {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Increments only when terminal content or layout changes, to invalidate scrollback search.
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -323,7 +332,6 @@ impl TerminalEngine {
             return;
         }
         self.term.scroll_display(Scroll::Delta(delta));
-        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn scroll_to_offset(&mut self, offset: usize) {
@@ -335,14 +343,12 @@ impl TerminalEngine {
         let delta = target as i32 - cur as i32;
         if delta != 0 {
             self.term.scroll_display(Scroll::Delta(delta));
-            self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub fn scroll_to_bottom(&mut self) {
         if self.term.grid().display_offset() != 0 {
             self.term.scroll_display(Scroll::Bottom);
-            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -490,23 +496,22 @@ impl TerminalEngine {
         if opts.query.is_empty() {
             return SearchResult::default();
         }
-        let core_pat = if opts.regex { opts.query.clone() } else { regex::escape(&opts.query) };
-        let pattern = if opts.match_case {
-            format!("(?-i:{core_pat})")
-        } else {
-            format!("(?i:{core_pat})")
-        };
-
-        if opts.regex
-            && let Err(e) = regex::Regex::new(&pattern) {
-                return SearchResult { matches: Vec::new(), error: Some(e.to_string()) };
-            }
-
-        let mut dfa = match RegexSearch::new(&pattern) {
-            Ok(d) => d,
-            Err(e) => {
-                return SearchResult { matches: Vec::new(), error: Some(format!("{e:?}")) };
-            }
+        let mut cache = self.search_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|entry| &entry.options != opts) {
+            let core_pat =
+                if opts.regex { opts.query.clone() } else { regex::escape(&opts.query) };
+            let pattern = if opts.match_case {
+                format!("(?-i:{core_pat})")
+            } else {
+                format!("(?i:{core_pat})")
+            };
+            let regex = RegexSearch::new(&pattern).map_err(|e| e.to_string());
+            *cache = Some(SearchCache { options: opts.clone(), regex });
+        }
+        let entry = cache.as_mut().expect("search cache populated");
+        let dfa = match &mut entry.regex {
+            Ok(dfa) => dfa,
+            Err(err) => return SearchResult { matches: Vec::new(), error: Some(err.clone()) },
         };
 
         let grid = self.term.grid();
@@ -518,7 +523,7 @@ impl TerminalEngine {
         let end = Point::new(Line(bottom_line), Column(last_col));
 
         let mut matches = Vec::new();
-        for m in RegexIter::new(start, end, Direction::Right, &self.term, &mut dfa) {
+        for m in RegexIter::new(start, end, Direction::Right, &self.term, dfa) {
             let s = *m.start();
             let e = *m.end();
             matches.push(SearchMatch {
@@ -551,9 +556,7 @@ impl TerminalEngine {
     }
 
     pub fn clear_selection(&mut self) {
-        if self.selection.take().is_some() {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        self.selection = None;
     }
 
     pub fn start_selection(&mut self, pos: GridPos, kind: SelectionKind) {
@@ -564,7 +567,6 @@ impl TerminalEngine {
             SelectionKind::Line => self.expand_logical_line(clamped),
         };
         self.selection = Some(TextSelection::from_span(start, end, kind));
-        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn update_selection(&mut self, pos: GridPos) {
@@ -580,7 +582,6 @@ impl TerminalEngine {
         sel.focus_start = fs;
         sel.focus_end = fe;
         self.selection = Some(sel);
-        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Extract the currently selected text (joining soft-wrapped lines without artificial newlines).
@@ -942,6 +943,25 @@ mod tests {
         engine.feed(b"\x1b[?1049l");
         assert!(!engine.is_alt_screen());
         assert_eq!(engine.display_offset(), 0);
+    }
+
+    #[test]
+    fn scroll_and_selection_do_not_bump_content_generation() {
+        let mut engine = TerminalEngine::new(20, 4);
+        for i in 0..10 {
+            engine.feed(format!("line{i}\r\n").as_bytes());
+        }
+        let before = engine.generation();
+        engine.scroll_delta(3);
+        engine.scroll_to_offset(1);
+        engine.start_selection(GridPos::new(0, 0), SelectionKind::Simple);
+        engine.update_selection(GridPos::new(0, 2));
+        engine.clear_selection();
+        engine.scroll_to_bottom();
+        assert_eq!(engine.generation(), before);
+
+        engine.feed(b"x");
+        assert_eq!(engine.generation(), before.wrapping_add(1));
     }
 
     #[test]

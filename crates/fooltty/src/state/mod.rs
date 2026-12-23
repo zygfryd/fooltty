@@ -42,6 +42,8 @@ pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
 pub const SCROLLBAR_FADE_SECS: f64 = 0.125;
 pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
 pub const PTY_DRAIN_WAKE_KEY: WakeKey = WakeKey::new(2);
+pub const SEARCH_REFRESH_WAKE_KEY: WakeKey = WakeKey::new(3);
+const SEARCH_REFRESH_DEBOUNCE_SECS: f64 = 0.1;
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
@@ -191,6 +193,7 @@ pub struct SearchUi {
     pub last_match_case: bool,
     pub last_term_gen: u64,
     pub last_tab_id: u64,
+    pub last_refresh_secs: Option<f64>,
 }
 
 impl Default for SearchUi {
@@ -208,6 +211,7 @@ impl Default for SearchUi {
             last_match_case: false,
             last_term_gen: 0,
             last_tab_id: 0,
+            last_refresh_secs: None,
         }
     }
 }
@@ -1216,27 +1220,58 @@ impl AppState {
             }
         }
 
-        // 4. Refresh search results if active tab content changed while search bar is open
-        if self.search.open
-            && let Some(tab) = self.active_tab() {
-                let term_gen = tab.engine.generation();
-                let q = self.search.edit.text.clone();
-                if term_gen != self.search.last_term_gen
-                    || tab.id != self.search.last_tab_id
-                    || q != self.search.last_query
-                    || self.search.regex != self.search.last_regex
-                    || self.search.match_case != self.search.last_match_case
-                {
-                    self.refresh_search(false);
-                    changed = true;
-                }
-            }
+        // 4. Refresh search results when active tab content or search parameters changed.
+        let search_due = self.search_refresh_pending()
+            && !self.pty_drain_pending
+            && self.search.last_refresh_secs.is_none_or(|last| {
+                self.clock_secs <= last
+                    || self.clock_secs - last >= SEARCH_REFRESH_DEBOUNCE_SECS
+            });
+        if search_due {
+            self.refresh_search(false);
+            changed = true;
+        }
 
         if self.sync_modal_transition() {
             changed = true;
         }
 
         changed
+    }
+
+    /// True when the open search bar's results are stale relative to the active tab/content.
+    pub fn search_refresh_pending(&self) -> bool {
+        if !self.search.open {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        tab.engine.generation() != self.search.last_term_gen
+            || tab.id != self.search.last_tab_id
+            || self.search.edit.text != self.search.last_query
+            || self.search.regex != self.search.last_regex
+            || self.search.match_case != self.search.last_match_case
+    }
+
+    /// Schedule a wake when a debounced search refresh is still pending.
+    pub fn schedule_search_wake(&self, tx: &mut Tx) {
+        if !self.search_refresh_pending() || self.pty_drain_pending {
+            tx.cancel_wake(SEARCH_REFRESH_WAKE_KEY);
+            return;
+        }
+        let delay = match self.search.last_refresh_secs {
+            Some(last) if self.clock_secs > last => {
+                let remaining = SEARCH_REFRESH_DEBOUNCE_SECS - (self.clock_secs - last);
+                if remaining > 0.0 {
+                    std::time::Duration::from_secs_f64(remaining)
+                } else {
+                    std::time::Duration::from_millis(1)
+                }
+            }
+            _ => std::time::Duration::from_millis(1),
+        };
+        tx.wake_after_key(SEARCH_REFRESH_WAKE_KEY, delay);
     }
 
     /// Re-run full scrollback search for the active tab and optionally scroll to the active match.
@@ -1256,6 +1291,7 @@ impl AppState {
         self.search.last_match_case = self.search.match_case;
         self.search.last_term_gen = term_gen;
         self.search.last_tab_id = tab_id;
+        self.search.last_refresh_secs = Some(self.clock_secs);
         self.search.error = res.error;
         self.search.matches = res.matches;
 

@@ -109,9 +109,25 @@ pub fn build_grid_rows(
     let mut out = Vec::with_capacity(rows.len());
 
     for row in rows {
-        out.push(Rc::new(build_single_row(row, metrics, scale, base_style, default_fg, overlay)));
+        let row_matches = matches_for_line(overlay.search_matches, row.grid_line);
+        out.push(Rc::new(build_single_row(
+            row,
+            metrics,
+            scale,
+            base_style,
+            default_fg,
+            overlay,
+            row_matches,
+        )));
     }
     out
+}
+
+/// Search results are non-overlapping and ordered, so both start and end lines are monotonic.
+fn matches_for_line(matches: &[SearchMatch], line: i32) -> &[SearchMatch] {
+    let lo = matches.partition_point(|m| m.end.line < line);
+    let hi = matches.partition_point(|m| m.start.line <= line);
+    if lo < hi { &matches[lo..hi] } else { &[] }
 }
 
 fn build_single_row(
@@ -121,6 +137,7 @@ fn build_single_row(
     base_style: TextStyle,
     default_fg: Color,
     overlay: &GridOverlay<'_>,
+    row_matches: &[SearchMatch],
 ) -> GridRow {
     let cols = row.cells.len();
     let mut line_text = String::with_capacity(cols + 16);
@@ -137,16 +154,19 @@ fn build_single_row(
         .active_match
         .and_then(|idx| overlay.search_matches.get(idx))
         .copied();
-
-    let row_matches: Vec<SearchMatch> = if overlay.search_matches.is_empty() {
-        Vec::new()
+    let matched_cols = if row_matches.is_empty() || cols == 0 {
+        None
     } else {
-        overlay
-            .search_matches
-            .iter()
-            .copied()
-            .filter(|m| row.grid_line >= m.start.line && row.grid_line <= m.end.line)
-            .collect()
+        let mut matched = vec![false; cols];
+        let last_col = cols - 1;
+        for m in row_matches {
+            let start = if row.grid_line == m.start.line { m.start.col } else { 0 };
+            let end = if row.grid_line == m.end.line { m.end.col } else { last_col };
+            if start <= end && start < cols {
+                matched[start..=end.min(last_col)].fill(true);
+            }
+        }
+        Some(matched)
     };
 
     let mut cur_fill: Option<(u16, Color)> = None;
@@ -158,7 +178,8 @@ fn build_single_row(
 
         let is_selected = overlay.selection.is_some_and(|s| s.contains(pos));
         let is_active_match = active_match_span.is_some_and(|m| m.contains(pos));
-        let is_search_match = !is_active_match && row_matches.iter().any(|m| m.contains(pos));
+        let is_search_match =
+            !is_active_match && matched_cols.as_ref().is_some_and(|matched| matched[col_idx]);
 
         let mut fg = rgb_to_color(cell.fg);
         let (bg, bg_rgb) = if is_active_match {
@@ -392,6 +413,29 @@ mod tests {
         col().w_full().h_full().fill(BG_BLACK).child(
             grid(s.engine.cols(), m.cell_w, m.cell_h, rows).key("grid"),
         )
+    }
+
+    #[test]
+    fn matches_for_line_indexes_multiline_and_single_line_matches() {
+        let m = |sl, sc, el, ec| SearchMatch {
+            start: GridPos::new(sl, sc),
+            end: GridPos::new(el, ec),
+        };
+        let matches = vec![
+            m(-2, 1, -1, 3),
+            m(0, 0, 0, 4),
+            m(2, 1, 4, 2),
+            m(5, 0, 5, 0),
+        ];
+        assert!(matches_for_line(&matches, -3).is_empty());
+        assert_eq!(matches_for_line(&matches, -2), &matches[0..1]);
+        assert_eq!(matches_for_line(&matches, -1), &matches[0..1]);
+        assert_eq!(matches_for_line(&matches, 0), &matches[1..2]);
+        assert_eq!(matches_for_line(&matches, 2), &matches[2..3]);
+        assert_eq!(matches_for_line(&matches, 3), &matches[2..3]);
+        assert_eq!(matches_for_line(&matches, 4), &matches[2..3]);
+        assert_eq!(matches_for_line(&matches, 5), &matches[3..4]);
+        assert!(matches_for_line(&matches, 6).is_empty());
     }
 
     #[test]

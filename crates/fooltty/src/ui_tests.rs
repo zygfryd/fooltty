@@ -611,6 +611,23 @@ fn poll_background_normalizes_out_of_range_window_once_without_looping() {
 }
 
 #[test]
+fn search_refresh_is_debounced_across_content_changes() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.search.open = true;
+    state.search.edit = rune::TextEdit::new("needle");
+    state.clock_secs = 0.0;
+    state.refresh_search(false);
+    assert_eq!(state.search.matches.len(), 0);
+
+    state.tabs[0].engine.feed(b"needle\r\n");
+    state.poll_background(0.02);
+    assert_eq!(state.search.matches.len(), 0, "search refresh should be coalesced");
+
+    state.poll_background(0.12);
+    assert_eq!(state.search.matches.len(), 1);
+}
+
+#[test]
 fn tab_shortcuts_use_ctrl_shift_and_ignore_cmd_t_and_cmd_w() {
     let mut rt = make_headless_app();
     assert_eq!(rt.state.tabs.len(), 1);
