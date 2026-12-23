@@ -13,7 +13,7 @@ mod ui_tests;
 
 use std::sync::Mutex;
 
-use rune::{App, AppSpec, Tx, Waker};
+use rune::{AppSpec, Tx, Waker};
 use term_core::askpass::run_askpass_helper;
 use term_core::live_restart::{LiveRestartState, parse_restore_fd_arg};
 #[cfg(target_os = "linux")]
@@ -123,12 +123,9 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
 
     #[cfg(target_os = "linux")]
     if state.pending_live_restart {
-        if let Ok(saved) = state.prepare_live_restart_state() {
-            *PENDING_RESTART_PAYLOAD.lock().unwrap() = Some(saved);
-            tx.close_window();
-            return true;
-        }
-        state.pending_live_restart = false;
+        *PENDING_RESTART_PAYLOAD.lock().unwrap() = Some(state.prepare_live_restart_state());
+        tx.close_window();
+        return true;
     }
 
     let changed = state.poll_background(now_secs);
@@ -188,11 +185,21 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
         .clone()
         .or_else(|| restored.as_ref().and_then(|r| r.session_name.clone()));
     let app_id = app_id_for_session(effective_session.as_deref());
+    let runtime_dir = match restored.as_ref() {
+        Some(restored) => restored.runtime_dir.clone(),
+        None => match term_core::askpass::window_runtime_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                eprintln!("fooltty: failed to create runtime directory: {err}");
+                std::process::exit(1);
+            }
+        },
+    };
     rune::set_app_id("fooltty");
     *INITIAL_RESTORE.lock().unwrap() = restored;
     *INITIAL_SESSION.lock().unwrap() = session;
 
-    let mut spec = AppSpec::new("fooltty", initial_size, AppState::new_live, root_view);
+    let mut spec = AppSpec::without_init("fooltty", initial_size, root_view);
     spec.min_size = Some((480.0, 300.0));
     spec.fonts = BUNDLED_FONTS;
     spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
@@ -200,7 +207,7 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
     spec.poll = Some(poll);
     spec.on_key = Some(on_modifier_key);
 
-    App::new(spec)
+    spec.with_init(move || AppState::new_live(runtime_dir))
         .app_id(app_id)
         .modifier_keys()
         .on_key_capture(on_key_capture)

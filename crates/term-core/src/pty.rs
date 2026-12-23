@@ -196,16 +196,16 @@ impl PtySession {
     }
 
     /// Release ownership of the master FD (with `FD_CLOEXEC` cleared) for `execve` live restart.
-    pub fn release_for_exec(self) -> io::Result<RawFd> {
+    pub fn release_for_exec(self) -> RawFd {
         let mut this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is wrapped in `ManuallyDrop`, so `this.master` is read exactly once
         // and never dropped here; `this.child` is intentionally forgotten for exec handoff.
         let master = unsafe { std::ptr::read(&this.master) };
         let fd = master.into_raw_fd();
-        set_cloexec(fd, false)?;
+        clear_cloexec_for_exec(fd);
         let _ = this.child.take();
         let _ = this.slave_path.take();
-        Ok(fd)
+        fd
     }
 
     #[inline]
@@ -365,6 +365,15 @@ impl Drop for PtySession {
                     let _ = child.wait();
                 });
         }
+    }
+}
+
+/// Clear `FD_CLOEXEC` in place so an owned FD survives `execve` during live restart.
+/// Live restart is unstoppable, so an unexpected `fcntl` failure is logged rather than aborting
+/// the handoff; valid owned FDs cannot fail here apart from transient `EINTR` (handled below).
+pub fn clear_cloexec_for_exec(fd: RawFd) {
+    if let Err(err) = set_cloexec(fd, false) {
+        eprintln!("fooltty: warning: could not clear FD_CLOEXEC for live restart: {err}");
     }
 }
 

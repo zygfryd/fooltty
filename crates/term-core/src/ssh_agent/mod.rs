@@ -6,7 +6,7 @@ mod protocol;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -172,10 +172,9 @@ impl SignPolicyCache {
 pub struct TabSshAgentProxy {
     tab_id: u64,
     socket_path: PathBuf,
-    listener: Arc<UnixListener>,
     shell_pid: Arc<Mutex<i32>>,
     stop: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    accept_thread: Option<JoinHandle<UnixListener>>,
 }
 
 /// Shared state across all per-tab SSH agent proxies in one window.
@@ -249,7 +248,6 @@ impl SshAgentHub {
         skip_ancestry_check: bool,
     ) -> io::Result<TabSshAgentProxy> {
         listener.set_nonblocking(true)?;
-        let listener = Arc::new(listener);
         let stop = Arc::new(AtomicBool::new(false));
         let shell_pid_arc = Arc::new(Mutex::new(shell_pid));
 
@@ -261,13 +259,12 @@ impl SshAgentHub {
         let next_id = Arc::clone(&self.next_req_id);
         let stop_c = Arc::clone(&stop);
         let spid_c = Arc::clone(&shell_pid_arc);
-        let listener_c = Arc::clone(&listener);
         let limit = ConnectionLimit::new();
 
         let handle = thread::Builder::new()
             .name(format!("fooltty-ssh-tab-{tab_id}"))
             .spawn(move || {
-                let fd = listener_c.as_raw_fd();
+                let fd = listener.as_raw_fd();
                 while !stop_c.load(Ordering::SeqCst) {
                     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                     let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
@@ -286,7 +283,7 @@ impl SshAgentHub {
                     if (pfd.revents & libc::POLLIN) == 0 {
                         continue;
                     }
-                    match listener_c.accept() {
+                    match listener.accept() {
                         Ok((stream, _)) => {
                             let Some(slot) = limit.try_acquire() else {
                                 continue;
@@ -325,12 +322,12 @@ impl SshAgentHub {
                         Err(_) => break,
                     }
                 }
+                listener
             })?;
 
         Ok(TabSshAgentProxy {
             tab_id,
             socket_path,
-            listener,
             shell_pid: shell_pid_arc,
             stop,
             accept_thread: Some(handle),
@@ -363,22 +360,25 @@ impl TabSshAgentProxy {
         *self.shell_pid.lock().unwrap() = pid;
     }
 
-    pub fn release_for_exec(mut self) -> io::Result<(RawFd, PathBuf)> {
+    /// Stop the accept thread and transfer the owned listener FD for Linux `execve` live restart.
+    /// Returns `None` when the accept thread is unavailable so restore can rebind cleanly.
+    pub fn release_for_exec(mut self) -> (Option<RawFd>, PathBuf) {
         self.stop.store(true, Ordering::SeqCst);
-        let dup_fd = unsafe { libc::fcntl(self.listener.as_raw_fd(), libc::F_DUPFD, 0) };
-        if dup_fd < 0 {
-            return Err(io::Error::last_os_error());
+        let listener = self.accept_thread.take().and_then(|h| h.join().ok());
+        let path = std::mem::take(&mut self.socket_path);
+        match listener {
+            Some(listener) => {
+                let fd = listener.into_raw_fd();
+                crate::pty::clear_cloexec_for_exec(fd);
+                (Some(fd), path)
+            }
+            None => {
+                eprintln!(
+                    "fooltty: warning: SSH proxy accept thread unavailable during live restart"
+                );
+                (None, path)
+            }
         }
-        if let Err(err) = set_cloexec(dup_fd, false) {
-            unsafe { libc::close(dup_fd) };
-            return Err(err);
-        }
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-        let path = self.socket_path.clone();
-        self.socket_path = PathBuf::new();
-        Ok((dup_fd, path))
     }
 }
 

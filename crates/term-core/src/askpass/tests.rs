@@ -251,15 +251,12 @@ fn askpass_rejects_oversized_request_line_without_queueing() {
 }
 
 #[test]
-fn release_for_exec_dups_listener_after_accept_thread_stops() {
+fn release_for_exec_transfers_listener_after_accept_thread_stops() {
     let dir = private_test_dir("fooltty-askpass-release-test");
-    let mut server = AskpassServer::bind(&dir, Arc::new(|| {})).expect("bind askpass");
-    server.stop.store(true, Ordering::SeqCst);
-    if let Some(thread) = server.accept_thread.take() {
-        thread.join().unwrap();
-    }
+    let server = AskpassServer::bind(&dir, Arc::new(|| {})).expect("bind askpass");
 
-    let (fd, path) = server.release_for_exec().unwrap();
+    let (fd, path) = server.release_for_exec();
+    let fd = fd.expect("listener fd transferred");
     assert_eq!(path, dir.join("a"));
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(flags >= 0);

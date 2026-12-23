@@ -53,6 +53,27 @@ fn strips_confirm_constraint_and_downgrades_or_preserves_lifetime() {
 }
 
 #[test]
+fn ssh_proxy_release_for_exec_transfers_listener() {
+    let dir = std::env::temp_dir().join(format!(
+        "fooltty-ssh-release-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let backing = BackingSshAgent::from_inherited(dir.join("agent"), None);
+    let hub = SshAgentHub::new(backing, Arc::new(|| {}));
+    let proxy = hub.spawn_tab_proxy(&dir, 7, 0, false).expect("spawn proxy");
+    let namespace = proxy.socket_path().to_path_buf();
+    let (fd, path) = proxy.release_for_exec();
+    let fd = fd.expect("listener fd transferred");
+    assert_eq!(path, namespace);
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0);
+    assert_eq!(flags & libc::FD_CLOEXEC, 0);
+    unsafe { libc::close(fd) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn remember_policy_cache_handles_accept_and_deny() {
     let mut cache = SignPolicyCache::default();
     let k1 = b"key-1".to_vec();

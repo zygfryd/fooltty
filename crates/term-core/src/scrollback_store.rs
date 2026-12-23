@@ -303,14 +303,11 @@ pub fn acquire_session_lock(state_home: &Path, session: &str) -> io::Result<std:
 }
 
 /// Clear `FD_CLOEXEC` and hand the session lock FD off across `execve`.
-pub fn release_session_lock_for_exec(
-    lock: &mut Option<std::fs::File>,
-) -> io::Result<Option<RawFd>> {
-    let Some(file) = lock.as_ref() else {
-        return Ok(None);
-    };
-    crate::pty::set_cloexec(file.as_raw_fd(), false)?;
-    Ok(lock.take().map(IntoRawFd::into_raw_fd))
+pub fn release_session_lock_for_exec(lock: &mut Option<std::fs::File>) -> Option<RawFd> {
+    let file = lock.take()?;
+    let fd = file.into_raw_fd();
+    crate::pty::clear_cloexec_for_exec(fd);
+    Some(fd)
 }
 
 /// Take ownership of a session lock FD inherited across `execve` and restore `FD_CLOEXEC`.

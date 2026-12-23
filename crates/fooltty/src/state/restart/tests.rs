@@ -64,11 +64,12 @@ fn live_restart_hands_off_session_lock_fd_without_a_gap() {
     let mut state = AppState::new_headless_named_empty(80, 24, "work");
     state.scrollback_state_home = Some(base.clone());
     state.master_key = Some(MasterKey::from_bytes([0x42; 32]));
-    state.runtime_dir = Some(base.join("runtime"));
+    let old_runtime_dir = std::mem::replace(&mut state.runtime_dir, base.join("runtime"));
+    let _ = std::fs::remove_dir_all(old_runtime_dir);
     state.session_lock = Some(acquire_session_lock(&base, "work").unwrap());
     state.pending_live_restart = true;
 
-    let saved = state.prepare_live_restart_state().unwrap();
+    let saved = state.prepare_live_restart_state();
     let lock_fd = saved.session_lock_fd.expect("lock fd transferred");
     assert!(state.session_lock.is_none());
     let flags = unsafe { libc::fcntl(lock_fd, libc::F_GETFD) };

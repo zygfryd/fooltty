@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use rune::{TextEdit, Tx, WakeKey, Waker};
 use term_core::askpass::{
     AskpassServer, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN, TabAskpassQueue,
-    ensure_askpass_helper_script, generate_tab_token, window_runtime_dir,
+    ensure_askpass_helper_script, generate_tab_token,
 };
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
@@ -275,7 +275,7 @@ pub struct AppState {
     pub context_menu: Option<ContextMenuState>,
 
     // Per-window background services
-    pub runtime_dir: Option<PathBuf>,
+    pub runtime_dir: PathBuf,
     pub askpass_helper_path: Option<PathBuf>,
     pub askpass_server: Option<AskpassServer>,
     pub ssh_hub: Option<SshAgentHub>,
@@ -293,15 +293,17 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Construct a fresh production `AppState` (called by `AppSpec::init`).
-    pub fn new_live() -> Self {
-        Self::new_empty(false)
+    /// Construct a fresh production `AppState` using the validated startup runtime directory.
+    pub fn new_live(runtime_dir: PathBuf) -> Self {
+        Self::new_empty(false, runtime_dir)
     }
 
     /// Construct a headless/test `AppState` with no OS PTYs or Unix sockets.
     #[cfg(test)]
     pub fn new_headless(cols: u16, rows: u16) -> Self {
-        let mut s = Self::new_empty(true);
+        let runtime_dir = term_core::askpass::window_runtime_dir()
+            .expect("create headless test runtime directory");
+        let mut s = Self::new_empty(true, runtime_dir);
         let tab = TabState {
             id: 1,
             engine: TerminalEngine::new(cols, rows),
@@ -358,7 +360,7 @@ impl AppState {
         s
     }
 
-    fn new_empty(headless_no_pty: bool) -> Self {
+    fn new_empty(headless_no_pty: bool, runtime_dir: PathBuf) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab_id: 0,
@@ -390,7 +392,7 @@ impl AppState {
             left_alt_held: false,
             right_alt_held: false,
             context_menu: None,
-            runtime_dir: None,
+            runtime_dir,
             askpass_helper_path: None,
             askpass_server: None,
             ssh_hub: None,
@@ -717,18 +719,11 @@ impl AppState {
             return;
         }
 
-        match window_runtime_dir() {
-            Ok(dir) => {
-                self.askpass_helper_path = ensure_askpass_helper_script(&dir).ok();
-                self.askpass_server = AskpassServer::bind(&dir, Arc::clone(&wake_fn)).ok();
-                if let Ok(backing) = BackingSshAgent::discover_or_spawn(&dir) {
-                    self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
-                }
-                self.runtime_dir = Some(dir);
-            }
-            Err(err) => {
-                eprintln!("fooltty: warning: background services unavailable: {err}");
-            }
+        let dir = self.runtime_dir.clone();
+        self.askpass_helper_path = ensure_askpass_helper_script(&dir).ok();
+        self.askpass_server = AskpassServer::bind(&dir, Arc::clone(&wake_fn)).ok();
+        if let Ok(backing) = BackingSshAgent::discover_or_spawn(&dir) {
+            self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
         }
 
         if self.tabs.is_empty() && !self.headless_no_pty && self.session_name.is_none() {
@@ -855,10 +850,10 @@ impl AppState {
                 env.insert(ENV_ASKPASS_TOKEN.into(), token.clone());
             }
 
-            let proxy = match (&self.ssh_hub, &self.runtime_dir) {
-                (Some(hub), Some(dir)) => hub.spawn_tab_proxy(dir, tab_id, 0, false).ok(),
-                _ => None,
-            };
+            let proxy = self
+                .ssh_hub
+                .as_ref()
+                .and_then(|hub| hub.spawn_tab_proxy(&self.runtime_dir, tab_id, 0, false).ok());
             if let Some(ref p) = proxy {
                 env.insert(
                     "SSH_AUTH_SOCK".into(),
@@ -1564,10 +1559,9 @@ impl Drop for AppState {
         self.tabs.clear();
         self.askpass_server = None;
         self.ssh_hub = None;
-        if let Some(dir) = self.runtime_dir.take()
-            && !self.pending_live_restart {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        if !self.pending_live_restart {
+            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
     }
 }
 

@@ -315,8 +315,12 @@ impl AppState {
         let saved_active_tab_id = saved.active_tab_id;
         self.active_tab_id = saved.active_tab_id;
         self.next_tab_id = saved.next_tab_id;
-        self.runtime_dir = Some(saved.runtime_dir.clone());
-        self.askpass_helper_path = ensure_askpass_helper_script(&saved.runtime_dir).ok();
+        if self.runtime_dir != saved.runtime_dir {
+            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
+        let saved_runtime_dir = saved.runtime_dir.clone();
+        self.runtime_dir = saved_runtime_dir.clone();
+        self.askpass_helper_path = ensure_askpass_helper_script(&saved_runtime_dir).ok();
 
         if let Some(fd) = saved.askpass_listener_fd {
             self.askpass_server = unsafe {
@@ -328,7 +332,7 @@ impl AppState {
             }
             .ok();
         } else {
-            self.askpass_server = AskpassServer::bind(&saved.runtime_dir, Arc::clone(&wake_fn)).ok();
+            self.askpass_server = AskpassServer::bind(&saved_runtime_dir, Arc::clone(&wake_fn)).ok();
         }
 
         let backing =
@@ -345,7 +349,7 @@ impl AppState {
                 }
                 .ok(),
                 (Some(hub), None) => hub
-                    .spawn_tab_proxy(&saved.runtime_dir, st.tab_id, st.shell_pid, false)
+                    .spawn_tab_proxy(&saved_runtime_dir, st.tab_id, st.shell_pid, false)
                     .ok(),
                 _ => None,
             };
@@ -564,12 +568,12 @@ impl AppState {
 
     /// Serialize living sessions into a Linux `memfd_create` state snapshot and prepare FDs
     /// for in-place `execve` (Section 9).
+    ///
+    /// Live restart is unstoppable: this handoff is infallible and always produces a state
+    /// snapshot for either `execve` or the in-process window-reopen fallback.
     #[cfg(target_os = "linux")]
-    pub fn prepare_live_restart_state(&mut self) -> io::Result<LiveRestartState> {
-        let runtime_dir = self
-            .runtime_dir
-            .clone()
-            .ok_or_else(|| io::Error::other("runtime_dir unavailable"))?;
+    pub fn prepare_live_restart_state(&mut self) -> LiveRestartState {
+        let runtime_dir = self.runtime_dir.clone();
 
         // 1. Cancel all in-flight askpass & SSH signature modals cleanly, stop reader threads,
         //    and drain any remaining queued PTY output into the terminal engines and writer.
@@ -611,10 +615,7 @@ impl AppState {
 
         // 2. Release askpass listener FD & backing SSH agent handoff
         let (askpass_listener_fd, askpass_socket_path) = match self.askpass_server.take() {
-            Some(srv) => {
-                let (fd, p) = srv.release_for_exec()?;
-                (Some(fd), p)
-            }
+            Some(srv) => srv.release_for_exec(),
             None => (None, runtime_dir.join("a")),
         };
 
@@ -632,12 +633,9 @@ impl AppState {
                 continue;
             };
             let shell_pid = pty.child_pid();
-            let pty_master_fd = pty.release_for_exec()?;
+            let pty_master_fd = pty.release_for_exec();
             let (ssh_proxy_listener_fd, ssh_proxy_socket_path) = match tab.ssh_proxy.take() {
-                Some(pr) => {
-                    let (fd, p) = pr.release_for_exec()?;
-                    (Some(fd), p)
-                }
+                Some(pr) => pr.release_for_exec(),
                 None => (None, runtime_dir.join(format!("s{}", tab.id))),
             };
             saved_tabs.push(SavedTabState {
@@ -654,8 +652,8 @@ impl AppState {
             });
         }
 
-        let session_lock_fd = release_session_lock_for_exec(&mut self.session_lock)?;
-        Ok(LiveRestartState {
+        let session_lock_fd = release_session_lock_for_exec(&mut self.session_lock);
+        LiveRestartState {
             version: LIVE_RESTART_FORMAT_VERSION,
             window_size: self.window_size,
             sidebar_width: self.sidebar_width,
@@ -671,7 +669,7 @@ impl AppState {
             session_lock_fd,
             master_key: self.master_key.as_ref().cloned(),
             tabs: saved_tabs,
-        })
+        }
     }
 }
 

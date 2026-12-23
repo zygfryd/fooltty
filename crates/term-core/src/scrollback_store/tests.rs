@@ -320,7 +320,7 @@ fn session_lock_stays_held_across_release_and_adopt_for_exec() {
     let _ = fs::remove_dir_all(&base);
     let lock = acquire_session_lock(&base, "work").unwrap();
     let mut slot = Some(lock);
-    let fd = release_session_lock_for_exec(&mut slot).unwrap().expect("lock fd");
+    let fd = release_session_lock_for_exec(&mut slot).expect("lock fd");
     assert!(slot.is_none());
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(flags >= 0);

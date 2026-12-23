@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -370,10 +370,9 @@ struct WireAskpassResp {
 /// Per-window askpass listener owning `.../a` (`0600`) and routing verified requests to UI.
 pub struct AskpassServer {
     socket_path: PathBuf,
-    listener: Arc<UnixListener>,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
     stop: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    accept_thread: Option<JoinHandle<UnixListener>>,
     rx: mpsc::Receiver<PendingAskpass>,
 }
 
@@ -410,25 +409,22 @@ impl AskpassServer {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let listener = Arc::new(listener);
         let bindings = Arc::new(Mutex::new(HashMap::<u64, AskpassTabBinding>::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let limit = ConnectionLimit::new();
 
-        let listener_clone = Arc::clone(&listener);
         let b_clone = Arc::clone(&bindings);
         let stop_clone = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("fooltty-askpass".into())
             .spawn(move || {
-                accept_loop(listener_clone, b_clone, tx, wake, stop_clone, next_id, limit);
+                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id, limit)
             })?;
 
         Ok(Self {
             socket_path,
-            listener,
             bindings,
             stop,
             accept_thread: Some(handle),
@@ -452,25 +448,26 @@ impl AskpassServer {
         self.rx.try_recv().ok()
     }
 
-    /// Stop the accept thread and keep the raw listener FD open (clearing `FD_CLOEXEC`)
-    /// so it survives Linux `execve` live restart without removing the socket file.
-    pub fn release_for_exec(mut self) -> io::Result<(RawFd, PathBuf)> {
+    /// Stop the accept thread and transfer the owned listener FD for Linux `execve` live restart.
+    /// Returns `None` when the accept thread is unavailable so restore can rebind cleanly.
+    pub fn release_for_exec(mut self) -> (Option<RawFd>, PathBuf) {
         self.stop.store(true, Ordering::SeqCst);
-        let dup_fd = unsafe { libc::fcntl(self.listener.as_raw_fd(), libc::F_DUPFD, 0) };
-        if dup_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if let Err(err) = set_cloexec(dup_fd, false) {
-            unsafe { libc::close(dup_fd) };
-            return Err(err);
-        }
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-        let path = self.socket_path.clone();
+        let listener = self.accept_thread.take().and_then(|h| h.join().ok());
         // Prevent Drop from unlinking the socket path.
-        self.socket_path = PathBuf::new();
-        Ok((dup_fd, path))
+        let path = std::mem::take(&mut self.socket_path);
+        match listener {
+            Some(listener) => {
+                let fd = listener.into_raw_fd();
+                crate::pty::clear_cloexec_for_exec(fd);
+                (Some(fd), path)
+            }
+            None => {
+                eprintln!(
+                    "fooltty: warning: askpass accept thread unavailable during live restart"
+                );
+                (None, path)
+            }
+        }
     }
 }
 
@@ -487,14 +484,14 @@ impl Drop for AskpassServer {
 }
 
 fn accept_loop(
-    listener: Arc<UnixListener>,
+    listener: UnixListener,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
     ui_tx: mpsc::Sender<PendingAskpass>,
     wake: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     limit: ConnectionLimit,
-) {
+) -> UnixListener {
     let fd = listener.as_raw_fd();
     while !stop.load(Ordering::SeqCst) {
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -539,6 +536,7 @@ fn accept_loop(
             Err(_) => break,
         }
     }
+    listener
 }
 
 fn handle_askpass_conn(
