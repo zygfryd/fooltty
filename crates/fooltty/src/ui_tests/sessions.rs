@@ -252,6 +252,58 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
 }
 
 #[test]
+fn unreadable_scrollback_history_logs_warning_and_starts_session() {
+    use term_core::scrollback_store::tab_history_dir_in;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-unreadable-history-start-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "unreadable-start";
+    let master = term_core::master_key::MasterKey::derive("pw");
+    term_core::scrollback_store::ensure_or_verify_session_verifier(&base, session, &master)
+        .unwrap();
+    let dir = tab_history_dir_in(&base, session, 1);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut raw = vec![0u8; 25];
+    raw[0] = term_core::scrollback_store::SCROLLBACK_FILE_VERSION.wrapping_sub(1);
+    raw[1..9].copy_from_slice(term_core::scrollback_store::SCROLLBACK_FILE_MAGIC);
+    std::fs::write(dir.join("1.fthy"), raw).unwrap();
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw");
+    state.submit_startup_password();
+    wait_for_session_restore(&mut state);
+
+    assert!(!state.is_startup_locked(), "app must start despite unreadable history");
+    assert!(state.master_key.is_some());
+    assert_eq!(state.tabs.len(), 1);
+    let rows = state.tabs[0]
+        .engine
+        .snapshot_rows(0, usize::from(state.tabs[0].engine.rows()));
+    let text: String = rows
+        .iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("unreadable scrollback chunk"),
+        "expected warning in new scrollback: {text:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn closing_named_session_tab_removes_its_history_and_does_not_resurrect_it() {
     use term_core::scrollback_store::{
         list_session_tab_ids_in, tab_history_dir_in,

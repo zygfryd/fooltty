@@ -7,11 +7,17 @@ use super::*;
 
 #[test]
 fn live_restart_restores_master_key_and_skips_startup_prompt() {
-    let mut state = AppState::new_headless_session(80, 24, "work");
-    state.scrollback_state_home = Some(std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir().join(format!(
         "fooltty-restart-state-test-{}",
         std::process::id()
-    )));
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut lock = Some(acquire_session_lock(&base, "work").unwrap());
+    let lock_fd = term_core::scrollback_store::release_session_lock_for_exec(&mut lock)
+        .expect("lock fd");
+
+    let mut state = AppState::new_headless_session(80, 24, "work");
+    state.scrollback_state_home = Some(base.clone());
     assert!(state.is_startup_locked());
 
     let saved = LiveRestartState {
@@ -30,7 +36,7 @@ fn live_restart_restores_master_key_and_skips_startup_prompt() {
         managed_agent_pid: None,
         askpass_listener_fd: None,
         askpass_socket_path: PathBuf::from("/tmp/fooltty-restart-test-askpass"),
-        session_lock_fd: None,
+        session_lock_fd: Some(lock_fd),
         master_key: Some(MasterKey::from_bytes([0x42; 32])),
         tabs: Vec::new(),
     };
@@ -38,6 +44,7 @@ fn live_restart_restores_master_key_and_skips_startup_prompt() {
 
     assert!(!state.is_startup_locked());
     assert!(state.startup_unlock.is_none());
+    assert!(state.session_lock.is_some());
     assert_eq!(state.session_name.as_deref(), Some("work"));
     assert_eq!(state.window_app_name(), "work");
     assert_eq!(state.window_title("bash"), "bash — work");
@@ -45,10 +52,7 @@ fn live_restart_restores_master_key_and_skips_startup_prompt() {
         state.master_key.as_ref().map(MasterKey::as_bytes),
         Some(&[0x42; 32])
     );
-    let _ = std::fs::remove_dir_all(format!(
-        "/tmp/fooltty-restart-state-test-{}",
-        std::process::id()
-    ));
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(target_os = "linux")]
@@ -118,7 +122,7 @@ fn named_session_unlock_fails_when_state_home_unavailable() {
 }
 
 #[test]
-fn live_restart_fails_closed_when_state_home_unavailable() {
+fn live_restart_fails_closed_without_inherited_session_lock() {
     let mut state = AppState::new_headless_named_empty(80, 24, "work");
     state.scrollback_state_home = Some(PathBuf::new());
     let saved = LiveRestartState {
@@ -146,5 +150,8 @@ fn live_restart_fails_closed_when_state_home_unavailable() {
     assert!(state.master_key.is_none());
     assert!(state.session_lock.is_none());
     let unlock = state.startup_unlock.as_ref().expect("startup prompt shown");
-    assert_eq!(unlock.error, Some("Session storage directory unavailable"));
+    assert_eq!(
+        unlock.error,
+        Some("Session lock was not inherited from the previous process")
+    );
 }

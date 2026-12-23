@@ -120,17 +120,17 @@ fn perform_session_restore(
         return Err("Session restore cancelled");
     }
 
-    let mut session_lock = None;
     let mut tabs = Vec::new();
-    match acquire_session_lock(&state_home, session) {
-        Ok(lock) => session_lock = Some(lock),
+    let session_lock = match acquire_session_lock(&state_home, session) {
+        Ok(lock) => Some(lock),
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
             return Err("Session is already open in another window");
         }
         Err(err) => {
-            eprintln!("fooltty: warning: could not acquire session lock: {err}");
+            eprintln!("fooltty: could not acquire session lock: {err}");
+            return Err("Could not lock named session");
         }
-    }
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err("Session restore cancelled");
     }
@@ -163,7 +163,9 @@ fn perform_session_restore(
             if cancel.load(Ordering::Relaxed) {
                 return Err("Session restore cancelled");
             }
-            if !loaded.failed_chunk_ids.is_empty() {
+            if loaded.listing_failed {
+                eprintln!("fooltty: skipped unreadable scrollback directory for tab {tab_id}");
+            } else if !loaded.failed_chunk_ids.is_empty() {
                 eprintln!(
                     "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
                     loaded.failed_chunk_ids
@@ -207,6 +209,20 @@ fn perform_session_restore(
             };
             transition.extend_from_slice(ready.as_bytes());
             let _ = engine.feed(ready.as_bytes());
+            if loaded.listing_failed || !loaded.failed_chunk_ids.is_empty() {
+                // Show the diagnostic in the restored terminal without persisting it into the
+                // scrollback stream, so repeated restores don't accumulate warning copies.
+                let warning = if loaded.listing_failed {
+                    "\x1b[0m\x1b[33mfooltty: warning: scrollback history for this tab could not be read\x1b[0m\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "\x1b[0m\x1b[33mfooltty: warning: skipped {} unreadable scrollback chunk(s)\x1b[0m\r\n",
+                        loaded.failed_chunk_ids.len()
+                    )
+                };
+                let _ = engine.feed(warning.as_bytes());
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err("Session restore cancelled");
             }
@@ -262,39 +278,19 @@ impl AppState {
                     )
                 });
             if let Some(key) = saved.master_key.take() {
-                let mut locked = true;
-                let mut lock_error = "Session is already open in another window";
                 if let Some(lock) = inherited_lock.take() {
                     self.session_lock = Some(lock);
-                } else if let Some(session) = self.session_name.clone() {
-                    match self.history_state_home() {
-                        Ok(state_home) => {
-                            match term_core::scrollback_store::acquire_session_lock(
-                                &state_home, &session,
-                            ) {
-                                Ok(lock) => self.session_lock = Some(lock),
-                                Err(err) => {
-                                    eprintln!("fooltty: failed to lock session: {err}");
-                                    locked = false;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("fooltty: failed to resolve session state home: {err}");
-                            locked = false;
-                            lock_error = "Session storage directory unavailable";
-                        }
-                    }
-                }
-                if locked {
                     self.master_key = Some(key);
                     self.startup_unlock = None;
                     self.modal_last_id = super::ActiveModalId::None;
                 } else {
+                    eprintln!(
+                        "fooltty: live restart did not inherit the session lock; keeping session locked"
+                    );
                     self.master_key = None;
                     self.startup_unlock = Some(super::StartupUnlockState {
                         requires_confirmation,
-                        error: Some(lock_error),
+                        error: Some("Session lock was not inherited from the previous process"),
                         ..super::StartupUnlockState::default()
                     });
                 }

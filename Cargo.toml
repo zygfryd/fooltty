@@ -11,7 +11,6 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-aes-gcm = "0.10"
 aes = "0.8"
 ctr = "0.9"
 hmac = "0.12"

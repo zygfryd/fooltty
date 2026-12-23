@@ -305,7 +305,9 @@ fn main() {
                     continue;
                 }
                 Err(err) => {
-                    eprintln!("fooltty: memfd_create failed, keeping sessions alive: {err}");
+                    eprintln!(
+                        "fooltty: failed to prepare live restart state, keeping sessions alive: {err}"
+                    );
                     restored = Some(restart_state);
                     continue;
                 }

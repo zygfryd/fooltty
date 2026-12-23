@@ -76,7 +76,7 @@ fn session_verifier_accepts_correct_password_and_rejects_wrong() {
 }
 
 #[test]
-fn malformed_verifier_falls_back_to_chunk_validation_and_repairs() {
+fn malformed_verifier_is_replaced() {
     let base = std::env::temp_dir().join(format!(
         "fooltty-verifier-repair-test-{}",
         std::process::id()
@@ -91,23 +91,20 @@ fn malformed_verifier_falls_back_to_chunk_validation_and_repairs() {
     let verifier = verifier_path_in(&base, session);
     fs::write(&verifier, b"garbage").unwrap();
     assert!(!session_requires_new_password_confirmation(&base, session));
-    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
-    assert_eq!(fs::read(&verifier).unwrap(), b"garbage");
     assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
     assert!(verifier_format_valid(&fs::read(&verifier).unwrap()));
     assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
     assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
-    // Oversized verifier with valid chunks also recovers only after proving the key.
+
+    // Oversized verifier is treated the same way.
     let oversized = vec![0u8; 100];
     fs::write(&verifier, &oversized).unwrap();
-    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
-    assert_eq!(fs::read(&verifier).unwrap(), oversized);
     assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
     assert!(verifier_format_valid(&fs::read(&verifier).unwrap()));
+    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
     let _ = fs::remove_dir_all(&base);
 
-    // With no chunks there is no way to prove any key, so a malformed/oversized verifier
-    // fails closed instead of being treated as a new session or silently rebound.
+    // A malformed verifier is replaced even when there is no history yet.
     let base = std::env::temp_dir().join(format!(
         "fooltty-verifier-corrupt-empty-test-{}",
         std::process::id()
@@ -115,17 +112,16 @@ fn malformed_verifier_falls_back_to_chunk_validation_and_repairs() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(session_history_dir_in(&base, session)).unwrap();
     let verifier = verifier_path_in(&base, session);
-    let corrupt = vec![0u8; 100];
-    fs::write(&verifier, &corrupt).unwrap();
+    fs::write(&verifier, vec![0u8; 100]).unwrap();
     assert!(!session_requires_new_password_confirmation(&base, session));
-    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_err());
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    assert!(verifier_format_valid(&fs::read(&verifier).unwrap()));
     assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
-    assert_eq!(fs::read(&verifier).unwrap(), corrupt);
     let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
-fn missing_verifier_with_existing_chunk_rejects_mistyped_password() {
+fn missing_verifier_is_created_and_password_checked_afterwards() {
     let base = std::env::temp_dir().join(format!(
         "fooltty-verifier-existing-test-{}",
         std::process::id()
@@ -137,10 +133,10 @@ fn missing_verifier_with_existing_chunk_rejects_mistyped_password() {
     let dir = tab_history_dir_in(&base, session, 1);
     fs::create_dir_all(&dir).unwrap();
     write_chunk(&dir.join("1.fthy"), &master, session, 1, 1, &[b"secret"]);
-    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
-    assert!(!verifier_path_in(&base, session).exists());
     assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
     assert!(verifier_path_in(&base, session).exists());
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -167,6 +163,190 @@ fn append_only_ctr_chunk_roundtrip_and_wrong_key_rejection() {
     write_chunk(&base.join("2.fthy"), &master, "work", 1, 2, &[b"other"]);
     fs::rename(base.join("2.fthy.mac"), base.join("1.fthy.mac")).unwrap();
     assert!(load_chunk_plaintext(&path, &master, "work", 1, 1).is_err());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn unsupported_chunk_version_is_rejected() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-unsupported-chunk-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join("1.fthy");
+    let mut raw = vec![SCROLLBACK_FILE_VERSION.wrapping_sub(1)];
+    raw.extend_from_slice(SCROLLBACK_FILE_MAGIC);
+    fs::write(&path, raw).unwrap();
+    let err = load_chunk_plaintext(&path, &MasterKey::from_bytes([0x24; 32]), "work", 1, 1)
+        .expect_err("unsupported chunk version must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("unsupported scrollback file version"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn write_unsupported_chunk(path: &Path) {
+    let mut raw = vec![0u8; CHUNK_HEADER_LEN];
+    raw[0] = SCROLLBACK_FILE_VERSION.wrapping_sub(1);
+    raw[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
+    fs::write(path, raw).unwrap();
+}
+
+fn write_chunk_with_valid_mac_bad_payload(
+    path: &Path,
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) {
+    let mac_key = derive_tab_mac_key(master, session, tab_id);
+    let mut header = vec![0u8; CHUNK_HEADER_LEN];
+    header[0] = SCROLLBACK_FILE_VERSION;
+    header[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
+    header[1 + SCROLLBACK_FILE_MAGIC.len()..].fill(0x42);
+    let ciphertext = vec![0xAAu8; 32];
+    let mut raw = header.clone();
+    raw.extend_from_slice(&ciphertext);
+    fs::write(path, raw).unwrap();
+    let mut mac = init_chunk_mac(&mac_key, session, tab_id, chunk_id, &header).unwrap();
+    mac.update(&ciphertext);
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&mac.finalize().into_bytes());
+    write_chunk_mac(path, ciphertext.len() as u64, &tag).unwrap();
+}
+
+#[test]
+fn unreadable_history_does_not_block_unlock() {
+    let master = MasterKey::from_bytes([0x24; 32]);
+    let wrong = MasterKey::from_bytes([0x25; 32]);
+    let session = "work";
+
+    // Missing verifier means pristine: stale tab history/logs are cleared and the verifier is
+    // created from the entered password.
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-missing-verifier-pristine-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+    write_unsupported_chunk(&dir.join("1.fthy"));
+    let session_dir = session_history_dir_in(&base, session);
+    fs::write(session_dir.join(SESSION_LOCK_FILE), b"").unwrap();
+    fs::write(session_dir.join("stale.log"), b"stale").unwrap();
+    assert!(session_requires_new_password_confirmation(&base, session));
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    assert!(verifier_path_in(&base, session).exists());
+    assert!(session_dir.join(SESSION_LOCK_FILE).exists());
+    assert!(!dir.exists());
+    assert!(!session_dir.join("stale.log").exists());
+    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+    let _ = fs::remove_dir_all(&base);
+
+    // Malformed verifier + unsupported chunk: unlock repairs the verifier and skips history.
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-unreadable-malformed-verifier-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+    write_unsupported_chunk(&dir.join("1.fthy"));
+    fs::write(verifier_path_in(&base, session), b"garbage").unwrap();
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    assert!(verifier_format_valid(&fs::read(verifier_path_in(&base, session)).unwrap()));
+    let loaded = load_tab_history_within_limit(&base, session, 1, &master, 64);
+    assert!(loaded.bytes.is_empty());
+    assert_eq!(loaded.failed_chunk_ids, vec![1]);
+    let _ = fs::remove_dir_all(&base);
+
+    // A chunk whose MAC sidecar is missing is skipped during history load.
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-unreadable-partial-chunk-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+    write_chunk(&dir.join("1.fthy"), &master, session, 1, 1, &[b"secret"]);
+    fs::remove_file(dir.join("1.fthy.mac")).unwrap();
+    let loaded = load_tab_history_within_limit(&base, session, 1, &master, 64);
+    assert!(loaded.bytes.is_empty());
+    assert_eq!(loaded.failed_chunk_ids, vec![1]);
+    let _ = fs::remove_dir_all(&base);
+
+    // A malformed compressed payload is skipped during history load.
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-valid-mac-bad-zstd-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+    write_chunk_with_valid_mac_bad_payload(&dir.join("1.fthy"), &master, session, 1, 1);
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    assert!(ensure_or_verify_session_verifier(&base, session, &wrong).is_err());
+    let loaded = load_tab_history_within_limit(&base, session, 1, &master, 64);
+    assert!(loaded.bytes.is_empty());
+    assert_eq!(loaded.failed_chunk_ids, vec![1]);
+    let _ = fs::remove_dir_all(&base);
+
+    // Mixed valid + unreadable chunks: correct key loads the readable chunk and reports the
+    // unreadable one as failed.
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-mixed-chunks-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    assert!(ensure_or_verify_session_verifier(&base, session, &master).is_ok());
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+    write_chunk(&dir.join("1.fthy"), &master, session, 1, 1, &[b"good"]);
+    write_unsupported_chunk(&dir.join("2.fthy"));
+    let loaded = load_tab_history_within_limit(&base, session, 1, &master, 64);
+    assert_eq!(loaded.loaded_chunk_ids, vec![1]);
+    assert_eq!(loaded.failed_chunk_ids, vec![2]);
+    assert_eq!(&**loaded.bytes, b"good");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn finalized_chunks_reject_partial_zstd_streams() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-partial-zstd-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let master = MasterKey::from_bytes([0x24; 32]);
+    let session = "work";
+    let dir = tab_history_dir_in(&base, session, 1);
+    fs::create_dir_all(&dir).unwrap();
+
+    let write_partial = |path: &Path, chunk_id: u64| {
+        let key = derive_tab_key(&master, session, 1);
+        let mac_key = derive_tab_mac_key(&master, session, 1);
+        let writer = create_chunk_writer(path, &key, &mac_key, session, 1, chunk_id).unwrap();
+        let mut encoder = zstd::stream::write::Encoder::new(writer, 3).unwrap();
+        encoder.write_all(b"partial data").unwrap();
+        encoder.flush().unwrap();
+        let w = encoder.get_ref();
+        write_chunk_mac(path, w.ciphertext_len(), &w.mac_tag()).unwrap();
+        drop(encoder);
+    };
+
+    let finalized = dir.join("1.6.fthy");
+    write_partial(&finalized, 1);
+    let err = load_chunk_plaintext(&finalized, &master, session, 1, 1)
+        .expect_err("finalized chunk with incomplete zstd stream must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let active = dir.join("2.fthy");
+    write_partial(&active, 2);
+    let plain = load_chunk_plaintext(&active, &master, session, 1, 2)
+        .expect("active chunk may end at a flush boundary");
+    assert_eq!(&**plain, b"partial data");
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -266,25 +446,6 @@ fn prune_uses_finalized_filename_size_without_decrypting() {
         .map(|(id, _)| id)
         .collect();
     assert_eq!(ids, vec![2]);
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn exclusive_create_fallback_writes_once_and_rejects_existing() {
-    let base = std::env::temp_dir().join(format!(
-        "fooltty-verifier-fallback-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    let path = base.join("verifier");
-    assert!(write_private_create_new_fallback(&path, &base, b"first").unwrap());
-    assert!(!write_private_create_new_fallback(&path, &base, b"second").unwrap());
-    assert_eq!(fs::read(&path).unwrap(), b"first");
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
     let _ = fs::remove_dir_all(&base);
 }
 
