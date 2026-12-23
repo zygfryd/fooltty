@@ -76,6 +76,33 @@ fn pty_master_try_write_does_not_block_on_full_input() {
 }
 
 #[test]
+fn restored_pty_reaps_inherited_child_on_drop() {
+    let cfg = PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "sleep 0.05".into()],
+        ..PtySpawnConfig::default()
+    };
+    let pty = PtySession::spawn(&cfg).expect("spawn sh");
+    let pid = pty.child_pid();
+    let fd = pty.release_for_exec();
+    let restored = unsafe { PtySession::from_inherited(fd, pid) }.expect("reattach PTY");
+    drop(restored);
+
+    let start = Instant::now();
+    loop {
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "restored child pid {pid} was not reaped (zombie left behind)"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn pty_resize_updates_child_dimensions() {
     let cfg = PtySpawnConfig {
         program: Some("/bin/sh".into()),

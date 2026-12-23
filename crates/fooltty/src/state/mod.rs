@@ -1176,12 +1176,14 @@ impl AppState {
                 if tab.refresh_termios_state() {
                     changed = true;
                 }
-            } else if let Some(pty) = &mut tab.pty
-                && pty.try_wait_exited().is_some() {
-                    tab.exited = true;
-                    exited_ids.push(tab.id);
-                    changed = true;
-                }
+            } else if !tab.exited
+                && let Some(pty) = &mut tab.pty
+                && pty.try_wait_exited().is_some()
+            {
+                tab.exited = true;
+                exited_ids.push(tab.id);
+                changed = true;
+            }
             if tab.prune_disconnected_askpass() {
                 changed = true;
             }

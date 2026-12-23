@@ -322,6 +322,9 @@ impl PtySession {
                 Err(_) => return None,
             }
         }
+        if self.child_pid <= 0 {
+            return None;
+        }
         match waitpid(Pid::from_raw(self.child_pid), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::Exited(_, code)) => Some(code),
             Ok(WaitStatus::Signaled(_, sig, _)) => Some(128 + sig as i32),
@@ -355,15 +358,39 @@ impl Drop for PtySession {
         // Let `self.master` close naturally after this returns so the kernel delivers `SIGHUP`
         // to the controlling session, matching standard terminal behavior. Only reap the child
         // shell if/when it exits — never force-kill it by hand and never block the UI thread.
+        let pid = self.child_pid;
         if let Some(mut child) = self.child.take() {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
-            let _ = std::thread::Builder::new()
-                .name(format!("fooltty-pty-reap-{}", self.child_pid))
+            if let Err(err) = std::thread::Builder::new()
+                .name(format!("fooltty-pty-reap-{pid}"))
                 .spawn(move || {
                     let _ = child.wait();
-                });
+                })
+            {
+                eprintln!("fooltty: warning: could not spawn PTY reaper for pid {pid}: {err}");
+            }
+            return;
+        }
+        if pid <= 0 {
+            return;
+        }
+        // Restored PTYs have no `Child` handle after `execve`; wait on the PID directly so
+        // closing the master and SIGHUP'ing the shell never leaves a zombie behind.
+        if let Err(err) = std::thread::Builder::new()
+            .name(format!("fooltty-pty-reap-{pid}"))
+            .spawn(move || {
+                loop {
+                    match waitpid(Pid::from_raw(pid), None) {
+                        Ok(_) => break,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        {
+            eprintln!("fooltty: warning: could not spawn PTY reaper for pid {pid}: {err}");
         }
     }
 }
