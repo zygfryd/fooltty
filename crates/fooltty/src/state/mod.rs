@@ -1216,11 +1216,21 @@ impl AppState {
         // 3. Drain intercepted SSH signature requests into per-tab FIFO queues
         if let Some(hub) = &self.ssh_hub {
             while let Some(req) = hub.try_recv() {
+                if req.is_client_disconnected() {
+                    req.respond(false);
+                    continue;
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == req.tab_id) {
                     tab.ssh_sign_queue.push(req);
                     changed = true;
                 } else {
                     req.respond(false);
+                }
+            }
+            // A request may have timed out after the per-tab prune pass above or while draining.
+            for tab in &mut self.tabs {
+                if tab.ssh_sign_queue.prune_disconnected() {
+                    changed = true;
                 }
             }
         }
@@ -1525,23 +1535,51 @@ impl AppState {
     /// Resolve front SSH signature request on active tab (Accept or Deny with selected RememberDuration)
     /// and immediately auto-resolve any queued requests across tabs that now match the cached policy.
     pub fn resolve_ssh_sign_request(&mut self, allow: bool, remember: RememberDuration) {
-        let (key_blob, req) = match self.active_tab_mut() {
-            Some(tab) => {
-                let Some(req) = tab.ssh_sign_queue.pop_front() else {
-                    return;
-                };
-                tab.ssh_remember = RememberDuration::Once;
-                (req.key.key_blob.clone(), req)
+        let stale_front = {
+            let Some(tab) = self.active_tab_mut() else {
+                return;
+            };
+            let Some(front) = tab.ssh_sign_queue.front() else {
+                return;
+            };
+            if front.is_client_disconnected() {
+                // The request the user was looking at is stale; consume the stale queue entries
+                // but do not apply this decision to the next unseen request.
+                tab.ssh_sign_queue.prune_disconnected();
+                true
+            } else {
+                false
             }
-            None => return,
         };
+        if stale_front {
+            self.sync_modal_transition();
+            return;
+        }
+        let req = {
+            let Some(tab) = self.active_tab_mut() else {
+                return;
+            };
+            let Some(req) = tab.ssh_sign_queue.pop_front() else {
+                return;
+            };
+            tab.ssh_remember = RememberDuration::Once;
+            req
+        };
+        let key_blob = req.key.key_blob.clone();
+        if !req.try_claim_decision() {
+            req.respond(false);
+            self.sync_modal_transition();
+            return;
+        }
+        // Deliver the decision before policy bookkeeping so a claimed decision can never stall
+        // the worker or get out of sync with a timeout.
+        req.respond(allow);
         if let Some(hub) = &self.ssh_hub {
             hub.record_decision(key_blob, SignDecision { allow, remember });
             for tab in &mut self.tabs {
                 tab.ssh_sign_queue.resolve_cached(hub);
             }
         }
-        req.respond(allow);
         self.sync_modal_transition();
     }
 }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -57,6 +58,71 @@ pub fn write_agent_frame<W: Write>(w: &mut W, msg_type: u8, payload: &[u8]) -> i
     w.write_all(&[msg_type])?;
     w.write_all(payload)?;
     w.flush()
+}
+
+fn deadline_remaining(deadline: Instant) -> io::Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(remaining) if !remaining.is_zero() => {
+            Ok(remaining.max(Duration::from_millis(1)))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "SSH agent I/O deadline expired",
+        )),
+    }
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = deadline_remaining(self.deadline)?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
+}
+
+struct DeadlineWriter<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining = deadline_remaining(self.deadline)?;
+        self.stream.set_write_timeout(Some(remaining))?;
+        let mut stream = self.stream;
+        stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Read a complete agent frame before an absolute deadline, so slow trickled bytes cannot keep a
+/// connection alive indefinitely.
+pub(crate) fn read_agent_frame_before(
+    stream: &UnixStream,
+    deadline: Instant,
+) -> io::Result<(u8, Vec<u8>)> {
+    let mut reader = DeadlineReader { stream, deadline };
+    read_agent_frame(&mut reader)
+}
+
+/// Write and flush an agent frame before an absolute deadline.
+pub(crate) fn write_agent_frame_before(
+    stream: &UnixStream,
+    msg_type: u8,
+    payload: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut writer = DeadlineWriter { stream, deadline };
+    write_agent_frame(&mut writer, msg_type, payload)
 }
 
 pub(crate) struct WireReader<'a> {
@@ -126,16 +192,25 @@ pub(crate) fn snoop_identities_answer(payload: &[u8], cache: &Mutex<HashMap<Vec<
 pub(crate) fn resolve_key_comment(
     key_blob: &[u8],
     comments: &Mutex<HashMap<Vec<u8>, String>>,
-    upstream: &mut UnixStream,
-) -> String {
+    upstream: &UnixStream,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> io::Result<String> {
     if let Some(c) = comments.lock().unwrap().get(key_blob) {
-        return c.clone();
+        return Ok(c.clone());
     }
-    if write_agent_frame(upstream, SSH_AGENTC_REQUEST_IDENTITIES, &[]).is_ok()
-        && let Ok((SSH_AGENT_IDENTITIES_ANSWER, rp)) = read_agent_frame(upstream) {
-            snoop_identities_answer(&rp, comments);
-        }
-    comments.lock().unwrap().get(key_blob).cloned().unwrap_or_default()
+    write_agent_frame_before(
+        upstream,
+        SSH_AGENTC_REQUEST_IDENTITIES,
+        &[],
+        Instant::now() + write_timeout,
+    )?;
+    let (msg_type, payload) =
+        read_agent_frame_before(upstream, Instant::now() + read_timeout)?;
+    if msg_type == SSH_AGENT_IDENTITIES_ANSWER {
+        snoop_identities_answer(&payload, comments);
+    }
+    Ok(comments.lock().unwrap().get(key_blob).cloned().unwrap_or_default())
 }
 
 /// Parse public key type (including RSA bit length) and compute standard OpenSSH SHA-256 fingerprint.

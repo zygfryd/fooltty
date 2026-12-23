@@ -5,6 +5,30 @@ fn push_ssh_str(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend_from_slice(s);
 }
 
+fn short_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(format!("/tmp/fto-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn test_caller() -> CallerAttribution {
+    CallerAttribution {
+        pid: 1234,
+        exe_path: "/usr/bin/ssh".into(),
+        cmdline: "ssh test".into(),
+        is_setuid_fallback: false,
+    }
+}
+
+fn test_key(blob: &[u8]) -> SshKeyDetails {
+    SshKeyDetails {
+        key_blob: blob.to_vec(),
+        key_type: "ssh-ed25519".into(),
+        sha256_fingerprint: "SHA256:test".into(),
+        comment: "test".into(),
+    }
+}
+
 #[test]
 fn parses_ed25519_and_rsa_key_details_and_fingerprints() {
     let mut ed_blob = Vec::new();
@@ -54,10 +78,7 @@ fn strips_confirm_constraint_and_downgrades_or_preserves_lifetime() {
 
 #[test]
 fn ssh_proxy_release_for_exec_transfers_listener() {
-    let dir = std::env::temp_dir().join(format!(
-        "fooltty-ssh-release-test-{}",
-        std::process::id()
-    ));
+    let dir = short_test_dir("release");
     let _ = std::fs::create_dir_all(&dir);
     let backing = BackingSshAgent::from_inherited(dir.join("agent"), None);
     let hub = SshAgentHub::new(backing, Arc::new(|| {}));
@@ -70,6 +91,227 @@ fn ssh_proxy_release_for_exec_transfers_listener() {
     assert!(flags >= 0);
     assert_eq!(flags & libc::FD_CLOEXEC, 0);
     unsafe { libc::close(fd) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn short_timeouts() -> AgentIoTimeouts {
+    AgentIoTimeouts {
+        client_read: Duration::from_millis(150),
+        client_write: Duration::from_millis(150),
+        upstream_connect: Duration::from_millis(150),
+        upstream_read: Duration::from_millis(150),
+        upstream_write: Duration::from_millis(150),
+        pending_decision: Duration::from_millis(150),
+    }
+}
+
+fn spawn_timeout_test_proxy(
+    dir: &std::path::Path,
+    timeouts: AgentIoTimeouts,
+) -> (UnixStream, JoinHandle<()>, UnixListener) {
+    let _ = std::fs::create_dir_all(dir);
+    let backing_path = dir.join("agent");
+    let backing_listener = UnixListener::bind(&backing_path).expect("bind dummy backing agent");
+    let proxy_path = dir.join("proxy");
+    let proxy_listener = UnixListener::bind(&proxy_path).expect("bind test proxy");
+    let client = UnixStream::connect(&proxy_path).expect("connect test proxy");
+    let (server, _) = proxy_listener.accept().expect("accept test proxy client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set client read timeout");
+    let (pending_tx, _pending_rx) = mpsc::channel();
+    let comments = Arc::new(Mutex::new(HashMap::new()));
+    let policy = Arc::new(Mutex::new(SignPolicyCache::default()));
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let next_id = Arc::new(AtomicU64::new(1));
+    let handle = thread::spawn(move || {
+        handle_agent_client_with_timeouts(
+            server,
+            7,
+            std::process::id() as i32,
+            true,
+            &backing_path,
+            comments,
+            policy,
+            pending_tx,
+            wake,
+            next_id,
+            timeouts,
+        );
+    });
+    (client, handle, backing_listener)
+}
+
+#[test]
+fn ssh_proxy_closes_idle_client_connection_after_timeout() {
+    use std::io::Read;
+
+    let dir = short_test_dir("idle");
+    let start = Instant::now();
+    let (mut client, handle, _backing) = spawn_timeout_test_proxy(&dir, short_timeouts());
+    let mut byte = [0u8; 1];
+    let n = client.read(&mut byte).expect("read EOF from timed-out proxy");
+    assert_eq!(n, 0, "idle SSH proxy connection should be closed");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "closed too early: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4));
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_proxy_enforces_absolute_frame_deadline_against_slowloris() {
+    use std::io::{Read, Write};
+
+    let dir = short_test_dir("slow");
+    let start = Instant::now();
+    let (mut client, handle, _backing) = spawn_timeout_test_proxy(&dir, short_timeouts());
+    let mut writer = client.try_clone().expect("clone client");
+    let trickle = thread::spawn(move || {
+        // Valid frame header (5-byte body) followed by its slow-trickled body bytes. The whole
+        // frame spans ~360ms, exceeding the 150ms absolute frame deadline.
+        for byte in [0u8, 0, 0, 5, 0, 0, 0, 0, 0] {
+            if writer.write(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let mut byte = [0u8; 1];
+    let n = client.read(&mut byte).expect("read EOF after frame deadline");
+    assert_eq!(n, 0, "trickled partial frame must not keep connection open");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "closed too early: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4));
+    handle.join().unwrap();
+    trickle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_proxy_fails_fast_when_upstream_agent_stalls() {
+    let dir = short_test_dir("upstream");
+    let start = Instant::now();
+    let (mut client, handle, _backing) = spawn_timeout_test_proxy(&dir, short_timeouts());
+    write_agent_frame(&mut client, SSH_AGENTC_REQUEST_IDENTITIES, &[]).unwrap();
+    let (resp_type, _) =
+        read_agent_frame(&mut client).expect("receive FAILURE after upstream timeout");
+    assert_eq!(resp_type, SSH_AGENT_FAILURE);
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "returned before timeout: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4));
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_sign_decision_times_out_and_marks_client_disconnected() {
+    let (client, _server) = UnixStream::pair().expect("socketpair");
+    let (_tx, rx) = mpsc::channel();
+    let state = PendingSignState::new();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let start = Instant::now();
+    let allow = wait_decision_or_disconnect(
+        &client,
+        rx,
+        &state,
+        &wake,
+        Duration::from_millis(150),
+    );
+    assert!(!allow);
+    assert!(state.is_disconnected());
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "timed out too early: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4));
+}
+
+#[test]
+fn half_closed_client_is_not_treated_as_disconnected() {
+    use std::net::Shutdown;
+
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    client.shutdown(Shutdown::Write).expect("shutdown write half");
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(
+        !client_disconnected_now(server.as_raw_fd()),
+        "half-closed client still waiting for a response must not be cancelled"
+    );
+    drop(client);
+    let start = Instant::now();
+    while !client_disconnected_now(server.as_raw_fd()) && start.elapsed() < Duration::from_secs(1)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        client_disconnected_now(server.as_raw_fd()),
+        "fully closed peer must be detected"
+    );
+}
+
+#[test]
+fn pending_decision_claim_is_exclusive_between_ui_and_worker() {
+    let ui_wins = PendingSignState::new();
+    assert!(ui_wins.try_claim());
+    assert!(!ui_wins.cancel_if_pending());
+
+    let worker_wins = PendingSignState::new();
+    assert!(worker_wins.cancel_if_pending());
+    assert!(!worker_wins.try_claim());
+    worker_wins.client_disconnected.store(true, Ordering::SeqCst);
+    assert!(worker_wins.is_disconnected());
+}
+
+#[test]
+fn resolve_cached_denies_disconnected_requests_instead_of_forwarding() {
+    let hub = SshAgentHub::new(
+        BackingSshAgent::from_inherited(PathBuf::from("/tmp/fto-nonexistent"), None),
+        Arc::new(|| {}),
+    );
+    let blob = b"cached-key".to_vec();
+    hub.record_decision(
+        blob.clone(),
+        SignDecision {
+            allow: true,
+            remember: RememberDuration::OneMinute,
+        },
+    );
+    let (connected, connected_rx) =
+        PendingSignRequest::new_for_test(1, 1, test_caller(), test_key(&blob));
+    let disconnected_state = Arc::new(PendingSignState::new());
+    assert!(disconnected_state.cancel_if_pending());
+    disconnected_state
+        .client_disconnected
+        .store(true, Ordering::SeqCst);
+    let (disconnected_tx, disconnected_rx) = mpsc::channel();
+    let disconnected = PendingSignRequest {
+        id: 2,
+        tab_id: 1,
+        caller: test_caller(),
+        key: test_key(&blob),
+        state: disconnected_state,
+        responder: Some(disconnected_tx),
+    };
+    let mut queue = TabSignQueue::default();
+    queue.push(connected);
+    queue.push(disconnected);
+    assert!(queue.resolve_cached(&hub));
+    assert!(queue.is_empty());
+    assert!(connected_rx.recv().unwrap());
+    assert!(!disconnected_rx.recv().unwrap());
+}
+
+#[test]
+fn upstream_agent_socket_has_cloexec() {
+    let dir = short_test_dir("cloexec");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("agent");
+    let listener = UnixListener::bind(&path).expect("bind listener");
+    let stream = connect_unix_with_timeout(&path, Duration::from_secs(1)).expect("connect");
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0);
+    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    drop(stream);
+    drop(listener);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -92,7 +334,7 @@ fn remember_policy_cache_handles_accept_and_deny() {
 
 #[test]
 fn proxy_intercepts_sign_request_with_live_managed_ssh_agent() {
-    let dir = std::env::temp_dir().join(format!("fooltty-ssh-test-{}", std::process::id()));
+    let dir = short_test_dir("proxy");
     let _ = std::fs::create_dir_all(&dir);
     let backing = BackingSshAgent::spawn_managed(&dir).expect("spawn managed ssh-agent");
     assert!(probe_agent_socket(backing.socket_path()));

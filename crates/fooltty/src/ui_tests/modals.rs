@@ -211,6 +211,47 @@ fn ssh_sign_modal_enforces_grace_period_tab_arrows_and_focused_button_enter() {
 }
 
 #[test]
+fn stale_front_sign_request_does_not_apply_decision_to_next_request() {
+    let mut rt = make_headless_app();
+    let tab1_id = rt.state.tabs[0].id;
+    let make_req = |id: u64, blob: &[u8]| {
+        PendingSignRequest::new_for_test(
+            id,
+            tab1_id,
+            CallerAttribution {
+                pid: 8192,
+                exe_path: "/usr/bin/ssh".into(),
+                cmdline: "ssh deploy@prod".into(),
+                is_setuid_fallback: false,
+            },
+            SshKeyDetails {
+                key_blob: blob.to_vec(),
+                key_type: "ssh-ed25519".into(),
+                sha256_fingerprint: "SHA256:test".into(),
+                comment: "test".into(),
+            },
+        )
+    };
+    let (req1, rx1) = make_req(1, b"stale-key");
+    let (req2, rx2) = make_req(2, b"next-key");
+    req1.force_disconnected_for_test();
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.ssh_sign_queue.push(req1);
+        tab.ssh_sign_queue.push(req2);
+        s.sync_modal_transition();
+    });
+
+    rt.update(|s, _| s.resolve_ssh_sign_request(true, RememberDuration::OneHour));
+
+    assert!(matches!(rx1.try_recv(), Ok(false)), "stale front must be denied");
+    assert!(rx2.try_recv().is_err(), "next request must not be auto-resolved");
+    let tab = rt.state.active_tab().unwrap();
+    assert_eq!(tab.ssh_sign_queue.len(), 1);
+    assert_eq!(tab.ssh_sign_queue.front().unwrap().id, 2);
+}
+
+#[test]
 fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     use term_core::askpass::PendingAskpass;
 
