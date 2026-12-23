@@ -20,8 +20,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::master_key::MasterKey;
 use crate::scrollback_store::{
     SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
-    create_chunk_writer, derive_tab_key, next_chunk_id_in, prune_old_chunks_with_keys,
-    remove_tab_history_in, tab_history_chunk_path_in, write_chunk_mac,
+    create_chunk_writer, derive_tab_key, finalize_chunk_file, next_chunk_id_in,
+    prune_old_chunks_with_keys, remove_tab_history_in, tab_history_chunk_path_in,
+    tab_history_finalized_chunk_path_in, write_chunk_mac,
 };
 
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
@@ -114,13 +115,21 @@ fn mark_failure(tab: &mut TabWriter, slot: &ErrorSlot, message: impl Into<String
 
 fn finish_encoder(tab: &mut TabWriter) -> io::Result<()> {
     if let Some(encoder) = tab.encoder.take() {
+        let uncompressed_len = tab.chunk_uncompressed as u64;
         let writer = encoder.finish()?;
         let tag = writer.mac_tag();
         let ct_len = writer.ciphertext_len();
         writer.finish()?;
-        let path =
+        let active_path =
             tab_history_chunk_path_in(&tab.state_home, &tab.session, tab.tab_id, tab.chunk_id);
-        write_chunk_mac(&path, ct_len, &tag)?;
+        let final_path = tab_history_finalized_chunk_path_in(
+            &tab.state_home,
+            &tab.session,
+            tab.tab_id,
+            tab.chunk_id,
+            uncompressed_len,
+        );
+        finalize_chunk_file(&active_path, &final_path, ct_len, &tag)?;
     }
     tab.chunk_uncompressed = 0;
     Ok(())
@@ -782,6 +791,36 @@ mod tests {
             load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
                 .unwrap();
         assert_eq!(&**plain, b"first second");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finished_chunk_is_finalized_with_uncompressed_size_in_filename() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-writer-finalize-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let slot: ErrorSlot = Arc::new(Mutex::new(None));
+        let mut tab = test_tab(&base, "work", 1);
+        queue_or_write(&mut tab, b"first second".to_vec(), &slot);
+        let mut tabs = HashMap::new();
+        tabs.insert(("work".to_string(), 1), tab);
+        assert!(flush_due(&mut tabs, true, &slot));
+        let mut tab = tabs.remove(&("work".to_string(), 1)).unwrap();
+        finish_encoder(&mut tab).unwrap();
+
+        let active = tab_history_chunk_path_in(&base, "work", 1, 1);
+        assert!(!active.exists());
+        let finalized = tab_history_finalized_chunk_path_in(&base, "work", 1, 1, 12);
+        assert!(finalized.exists());
+        let plain =
+            load_chunk_plaintext(&finalized, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+                .unwrap();
+        assert_eq!(&**plain, b"first second");
+        let listed = crate::scrollback_store::list_chunks_in(&base, "work", 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, finalized);
         let _ = fs::remove_dir_all(&base);
     }
 

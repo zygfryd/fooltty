@@ -4,7 +4,8 @@
 //!
 //! On-disk layout:
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/.verifier`
-//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy` (active)
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.<uncompressed_len>.fthy` (finalized)
 //!
 //! A chunk file is `[version][magic][random 128-bit IV][ciphertext...]` where the ciphertext
 //! is a continuous AES-128-CTR encrypted zstd stream of raw terminal output. New output is
@@ -382,6 +383,18 @@ pub fn tab_history_chunk_path_in(
     tab_history_dir_in(state_home, session, tab_id).join(format!("{chunk_id}.{CHUNK_EXTENSION}"))
 }
 
+/// Finalized chunk path encoding its uncompressed byte length for pruning without decryption.
+pub fn tab_history_finalized_chunk_path_in(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+    uncompressed_len: u64,
+) -> PathBuf {
+    tab_history_dir_in(state_home, session, tab_id)
+        .join(format!("{chunk_id}.{uncompressed_len}.{CHUNK_EXTENSION}"))
+}
+
 /// First chunk path for a tab under an explicit XDG state home (compatibility helper).
 pub fn tab_history_path_in(state_home: &Path, session: &str, tab_id: u64) -> PathBuf {
     tab_history_chunk_path_in(state_home, session, tab_id, 1)
@@ -395,6 +408,22 @@ pub fn tab_history_path(session: &str, tab_id: u64) -> io::Result<PathBuf> {
 fn parse_canonical_id(name: &str) -> Option<u64> {
     let id = name.parse::<u64>().ok()?;
     (id > 0 && id.to_string() == name).then_some(id)
+}
+
+/// Parse either `<chunk_id>` (active/legacy) or `<chunk_id>.<uncompressed_len>`.
+fn parse_chunk_stem(stem: &str) -> Option<(u64, Option<u64>)> {
+    if let Some(id) = parse_canonical_id(stem) {
+        return Some((id, None));
+    }
+    let (id_part, size_part) = stem.split_once('.')?;
+    let id = parse_canonical_id(id_part)?;
+    let size = size_part.parse::<u64>().ok()?;
+    (size.to_string() == size_part).then_some((id, Some(size)))
+}
+
+fn chunk_uncompressed_size_from_path(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    parse_chunk_stem(stem)?.1
 }
 
 /// List all canonical numeric tab ids that have a history directory in this session.
@@ -436,12 +465,12 @@ fn list_chunks_checked(
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Some(id) = parse_canonical_id(stem)
+            && let Some((id, _)) = parse_chunk_stem(stem)
         {
             chunks.push((id, path));
         }
     }
-    chunks.sort_unstable_by_key(|(id, _)| *id);
+    chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     chunks.dedup_by_key(|(id, _)| *id);
     Ok(chunks)
 }
@@ -616,6 +645,34 @@ pub fn write_chunk_mac(path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::
     payload.extend_from_slice(&ciphertext_len.to_le_bytes());
     payload.extend_from_slice(tag);
     write_private_atomic(&chunk_mac_path(path), &payload)
+}
+
+/// Publish a finished chunk under its size-bearing final path.
+///
+/// The final MAC is written first so at no point is the finalized data file visible without
+/// its matching sidecar.
+pub fn finalize_chunk_file(
+    active_path: &Path,
+    final_path: &Path,
+    ciphertext_len: u64,
+    tag: &[u8; 32],
+) -> io::Result<()> {
+    if fs::symlink_metadata(final_path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "finalized scrollback chunk already exists",
+        ));
+    }
+    write_chunk_mac(final_path, ciphertext_len, tag)?;
+    if let Err(err) = fs::rename(active_path, final_path) {
+        let _ = fs::remove_file(chunk_mac_path(final_path));
+        return Err(err);
+    }
+    if let Some(parent) = final_path.parent() {
+        sync_parent_dir_or_warn(parent, final_path);
+    }
+    let _ = fs::remove_file(chunk_mac_path(active_path));
+    Ok(())
 }
 
 fn load_legacy_v1_chunk(
@@ -944,67 +1001,44 @@ fn write_private_atomic_create_new(path: &Path, data: &[u8]) -> io::Result<bool>
     }
 }
 
-/// Remove chunks older than the newest chunks needed for the restore byte budget.
-pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, master: &MasterKey) {
-    prune_old_chunks_with_key(
-        state_home,
-        session,
-        tab_id,
-        master,
-        SCROLLBACK_RESTORE_MAX_BYTES,
+/// Trust a finalized filename size only when its MAC sidecar still covers a non-truncated file.
+fn finalized_chunk_size(path: &Path) -> Option<usize> {
+    let declared = usize::try_from(chunk_uncompressed_size_from_path(path)?).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() < CHUNK_HEADER_LEN as u64 {
+        return None;
+    }
+    let mac_data = read_bounded_file(&chunk_mac_path(path), MAC_FILE_LEN).ok()?;
+    if mac_data.len() != MAC_FILE_LEN
+        || mac_data[0] != MAC_VERSION
+        || &mac_data[1..1 + MAC_MAGIC.len()] != MAC_MAGIC
+    {
+        return None;
+    }
+    let auth_len = u64::from_le_bytes(
+        mac_data[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
+            .try_into()
+            .ok()?,
     );
+    let ciphertext_len = meta.len() - CHUNK_HEADER_LEN as u64;
+    (auth_len <= ciphertext_len).then_some(declared)
 }
 
-/// Same as [`prune_old_chunks`] using an already-derived per-tab key.
-pub fn prune_old_chunks_with_key(
-    state_home: &Path,
-    session: &str,
-    tab_id: u64,
-    master: &MasterKey,
-    max_bytes: usize,
-) {
-    let enc_key = derive_tab_key(master, session, tab_id);
-    let mac_key = derive_tab_mac_key(master, session, tab_id);
-    prune_old_chunks_with_keys(state_home, session, tab_id, &enc_key, &mac_key, max_bytes);
-}
-
-pub fn prune_old_chunks_with_keys(
-    state_home: &Path,
-    session: &str,
-    tab_id: u64,
-    enc_key: &[u8; TAB_KEY_LEN],
-    mac_key: &[u8; 32],
-    max_bytes: usize,
-) {
+fn prune_old_chunks_impl(state_home: &Path, session: &str, tab_id: u64, max_bytes: usize) {
     let chunks = list_chunks_in(state_home, session, tab_id);
     let mut total = 0usize;
     let mut keep = vec![false; chunks.len()];
     for idx in (0..chunks.len()).rev() {
-        let (chunk_id, path) = &chunks[idx];
-        if let Ok(data) = read_bounded_file(path, MAX_ENVELOPE_BYTES) {
-            let data = Zeroizing::new(data);
-            if data.len() >= CHUNK_HEADER_LEN
-                && data[0] == SCROLLBACK_FILE_VERSION
-                && let Ok(bytes) =
-                    decrypt_v2_with_mac(path, &data, enc_key, mac_key, session, tab_id, *chunk_id)
-            {
-                if total >= max_bytes {
-                    keep[idx] = false;
-                    continue;
-                }
-                keep[idx] = true;
-                let remaining = max_bytes.saturating_sub(total);
-                total += bytes.len().min(remaining);
-                continue;
-            }
+        if total >= max_bytes {
+            keep[idx] = false;
+            continue;
         }
-        // Keep unreadable chunks that fall inside the newest retention window, but count an
-        // approximate size so a corrupt chunk can never disable pruning of older history.
-        if total < max_bytes {
-            keep[idx] = true;
-            let size = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-            total += size.min(max_bytes.saturating_sub(total));
-        }
+        let (_, path) = &chunks[idx];
+        let size = finalized_chunk_size(path)
+            .or_else(|| fs::metadata(path).ok().and_then(|m| usize::try_from(m.len()).ok()))
+            .unwrap_or(0);
+        keep[idx] = true;
+        total += size.min(max_bytes.saturating_sub(total));
     }
     for (idx, (_, path)) in chunks.iter().enumerate() {
         if !keep[idx] {
@@ -1012,6 +1046,33 @@ pub fn prune_old_chunks_with_keys(
             let _ = fs::remove_file(chunk_mac_path(path));
         }
     }
+}
+
+/// Remove chunks older than the newest chunks needed for the restore byte budget.
+pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, _master: &MasterKey) {
+    prune_old_chunks_impl(state_home, session, tab_id, SCROLLBACK_RESTORE_MAX_BYTES);
+}
+
+/// Same as [`prune_old_chunks`] using an already-derived per-tab key.
+pub fn prune_old_chunks_with_key(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    _master: &MasterKey,
+    max_bytes: usize,
+) {
+    prune_old_chunks_impl(state_home, session, tab_id, max_bytes);
+}
+
+pub fn prune_old_chunks_with_keys(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    _enc_key: &[u8; TAB_KEY_LEN],
+    _mac_key: &[u8; 32],
+    max_bytes: usize,
+) {
+    prune_old_chunks_impl(state_home, session, tab_id, max_bytes);
 }
 
 /// Remove all persisted history for a closed tab.
@@ -1311,8 +1372,8 @@ mod tests {
         let mac_key = derive_tab_mac_key(&master, session, tab_id);
         let dir = tab_history_dir_in(&base, session, tab_id);
         fs::create_dir_all(&dir).unwrap();
-        write_chunk(&dir.join("1.fthy"), &master, session, tab_id, 1, &[b"aaaaaa"]);
-        write_chunk(&dir.join("2.fthy"), &master, session, tab_id, 2, &[b"bbbbbb"]);
+        write_chunk(&dir.join("1.6.fthy"), &master, session, tab_id, 1, &[b"aaaaaa"]);
+        write_chunk(&dir.join("2.6.fthy"), &master, session, tab_id, 2, &[b"bbbbbb"]);
         prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 6);
         let remaining: Vec<u64> = list_chunks_in(&base, session, tab_id)
             .into_iter()
@@ -1320,13 +1381,51 @@ mod tests {
             .collect();
         assert_eq!(remaining, vec![2]);
 
-        write_chunk(&dir.join("3.fthy"), &master, session, tab_id, 3, &[b"cccccc"]);
+        write_chunk(&dir.join("3.6.fthy"), &master, session, tab_id, 3, &[b"cccccc"]);
         fs::write(dir.join("4.fthy"), b"corrupt").unwrap();
         prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 18);
-        assert!(!dir.join("1.fthy").exists());
-        assert!(dir.join("2.fthy").exists());
-        assert!(dir.join("3.fthy").exists());
+        assert!(!dir.join("1.6.fthy").exists());
+        assert!(dir.join("2.6.fthy").exists());
+        assert!(dir.join("3.6.fthy").exists());
         assert!(dir.join("4.fthy").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chunk_stem_parsing_accepts_only_canonical_finalized_names() {
+        assert_eq!(parse_chunk_stem("1"), Some((1, None)));
+        assert_eq!(parse_chunk_stem("1.6"), Some((1, Some(6))));
+        assert_eq!(parse_chunk_stem("1.0"), Some((1, Some(0))));
+        assert_eq!(parse_chunk_stem("0"), None);
+        assert_eq!(parse_chunk_stem("01"), None);
+        assert_eq!(parse_chunk_stem("1.06"), None);
+        assert_eq!(parse_chunk_stem("01.6"), None);
+        assert_eq!(parse_chunk_stem("1.6.7"), None);
+        assert_eq!(parse_chunk_stem("a.6"), None);
+    }
+
+    #[test]
+    fn prune_uses_finalized_filename_size_without_decrypting() {
+        let base = std::env::temp_dir().join(format!(
+            "fooltty-scrollback-prune-name-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = tab_history_dir_in(&base, "work", 2);
+        fs::create_dir_all(&dir).unwrap();
+        let path1 = dir.join("1.100.fthy");
+        let path2 = dir.join("2.60.fthy");
+        fs::write(&path1, vec![b'x'; 32]).unwrap();
+        fs::write(&path2, vec![b'x'; 32]).unwrap();
+        write_chunk_mac(&path1, 0, &[0; 32]).unwrap();
+        write_chunk_mac(&path2, 0, &[0; 32]).unwrap();
+
+        prune_old_chunks_with_keys(&base, "work", 2, &[0; 16], &[0; 32], 60);
+        let ids: Vec<u64> = list_chunks_in(&base, "work", 2)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![2]);
         let _ = fs::remove_dir_all(&base);
     }
 

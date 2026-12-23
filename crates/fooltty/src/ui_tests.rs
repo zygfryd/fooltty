@@ -1587,10 +1587,15 @@ fn named_session_restore_loads_history_and_logs_only_new_rows_to_new_chunk() {
     assert!(old_max >= 1);
     let old_key = *derive_tab_key(state.master_key.as_ref().unwrap(), session, tab_id);
     let old_master = state.master_key.as_ref().unwrap().clone();
-    let old_chunk_path =
-        tab_history_chunk_path_in(&base, session, tab_id, old_max);
+    let old_chunk_path = tab_history_chunk_path_in(&base, session, tab_id, old_max);
     assert!(old_chunk_path.exists());
     drop(state);
+    let old_chunk_path = term_core::scrollback_store::list_chunks_in(&base, session, tab_id)
+        .into_iter()
+        .find(|(id, _)| *id == old_max)
+        .map(|(_, path)| path)
+        .expect("finalized old chunk exists after writer shutdown");
+    assert_ne!(old_chunk_path, tab_history_chunk_path_in(&base, session, tab_id, old_max));
 
     // Wrong password must fail to unlock rather than silently restoring an empty tab.
     let mut wrong = AppState::new_headless_named_empty(80, 24, session);
