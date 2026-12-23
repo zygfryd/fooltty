@@ -44,6 +44,8 @@ pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
 pub const PTY_DRAIN_WAKE_KEY: WakeKey = WakeKey::new(2);
 pub const SEARCH_REFRESH_WAKE_KEY: WakeKey = WakeKey::new(3);
 const SEARCH_REFRESH_DEBOUNCE_SECS: f64 = 0.1;
+pub const PTY_WRITE_STALL_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+pub const PTY_WRITE_STALL_WAKE_KEY: WakeKey = WakeKey::new(4);
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
@@ -305,6 +307,8 @@ impl AppState {
             pty_rx: None,
             pty_stop: None,
             pty_thread: None,
+            pty_write_queue: None,
+            pty_write_stall_active: false,
             ssh_proxy: None,
             askpass_token: "test-token".into(),
             fallback_title: "bash".into(),
@@ -830,10 +834,10 @@ impl AppState {
         };
         let token = generate_tab_token();
 
-        let (pty, pty_rx, pty_stop, pty_thread, ssh_proxy, fallback_title) = if self.headless_no_pty
-        {
-            (None, None, None, None, None, format!("tab-{tab_id}"))
-        } else {
+        let (pty, pty_rx, pty_stop, pty_thread, pty_write_queue, ssh_proxy, fallback_title) =
+            if self.headless_no_pty {
+                (None, None, None, None, None, None, format!("tab-{tab_id}"))
+            } else {
             let mut env = HashMap::new();
             if let (Some(askpass), Some(helper)) = (&self.askpass_server, &self.askpass_helper_path)
             {
@@ -884,8 +888,8 @@ impl AppState {
                 }
                 None => Arc::new(|| {}),
             };
-            let (rx, stop, handle) = spawn_pty_reader(&pty, wake_fn);
-            (Some(pty), Some(rx), Some(stop), Some(handle), proxy, fb)
+            let (rx, stop, handle, write_queue) = spawn_pty_reader(&pty, wake_fn);
+            (Some(pty), Some(rx), Some(stop), Some(handle), Some(write_queue), proxy, fb)
         };
 
         let tab = TabState {
@@ -895,6 +899,8 @@ impl AppState {
             pty_rx,
             pty_stop,
             pty_thread,
+            pty_write_queue,
+            pty_write_stall_active: false,
             ssh_proxy,
             askpass_token: token,
             fallback_title,
@@ -1232,11 +1238,42 @@ impl AppState {
             changed = true;
         }
 
+        for tab in &mut self.tabs {
+            let stalled = tab.pty_write_stalled(PTY_WRITE_STALL_AFTER);
+            if stalled != tab.pty_write_stall_active {
+                tab.pty_write_stall_active = stalled;
+                changed = true;
+            }
+        }
+
         if self.sync_modal_transition() {
             changed = true;
         }
 
         changed
+    }
+
+    /// Schedule a wake when a pending PTY write is approaching the stall threshold.
+    pub fn schedule_pty_write_stall_wake(&self, tx: &mut Tx) {
+        let mut next: Option<std::time::Duration> = None;
+        for tab in &self.tabs {
+            if tab.pty_write_stall_active {
+                continue;
+            }
+            let Some(remaining) = tab.pty_write_stall_remaining(PTY_WRITE_STALL_AFTER) else {
+                continue;
+            };
+            next = Some(next.map_or(remaining, |current| current.min(remaining)));
+        }
+        match next {
+            Some(remaining) if remaining.is_zero() => {
+                tx.wake_after_key(PTY_WRITE_STALL_WAKE_KEY, std::time::Duration::from_millis(1));
+            }
+            Some(remaining) => {
+                tx.wake_after_key(PTY_WRITE_STALL_WAKE_KEY, remaining);
+            }
+            None => tx.cancel_wake(PTY_WRITE_STALL_WAKE_KEY),
+        }
     }
 
     /// True when the open search bar's results are stale relative to the active tab/content.

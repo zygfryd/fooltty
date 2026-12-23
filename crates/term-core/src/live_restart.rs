@@ -48,6 +48,8 @@ pub struct SavedTabState {
     pub ssh_proxy_socket_path: PathBuf,
     pub bell_unread: bool,
     pub scrollback_prefix: Vec<u8>,
+    #[serde(default)]
+    pub pending_writes: Vec<u8>,
     pub vt: VtSnapshot,
 }
 
@@ -265,6 +267,7 @@ mod tests {
                 ssh_proxy_socket_path: PathBuf::from("/tmp/t-1000-1234/s3"),
                 bell_unread: true,
                 scrollback_prefix: b"\x1b[24;1H".to_vec(),
+                pending_writes: b"pending input".to_vec(),
                 vt: engine.export_vt_snapshot(),
             }],
         };
@@ -280,6 +283,7 @@ mod tests {
         assert_eq!(restored.tabs[0].vt.title.as_deref(), Some("live-session"));
         assert!(restored.tabs[0].bell_unread);
         assert_eq!(restored.tabs[0].scrollback_prefix, b"\x1b[24;1H");
+        assert_eq!(restored.tabs[0].pending_writes, b"pending input");
         assert_eq!(
             restored.master_key.as_ref().map(MasterKey::as_bytes),
             Some(&[0x5a; 32])

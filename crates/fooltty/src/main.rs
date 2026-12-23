@@ -134,6 +134,7 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
     let changed = state.poll_background(now_secs);
     state.schedule_scrollbar_wake(tx);
     state.schedule_search_wake(tx);
+    state.schedule_pty_write_stall_wake(tx);
     if state.pty_drain_pending {
         tx.wake_after_key(
             crate::state::PTY_DRAIN_WAKE_KEY,

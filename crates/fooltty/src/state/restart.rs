@@ -349,15 +349,17 @@ impl AppState {
                 _ => None,
             };
 
-            let (pty_rx, pty_stop, pty_thread, fallback_title) = if let Some(ref p) = pty {
-                let fb = p.fallback_title();
-                let (rx, stop, handle) = spawn_pty_reader(p, Arc::clone(&wake_fn));
-                // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
-                let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
-                (Some(rx), Some(stop), Some(handle), fb)
-            } else {
-                (None, None, None, "shell".into())
-            };
+            let (pty_rx, pty_stop, pty_thread, pty_write_queue, fallback_title) =
+                if let Some(ref p) = pty {
+                    let fb = p.fallback_title();
+                    let (rx, stop, handle, write_queue) =
+                        spawn_pty_reader(p, Arc::clone(&wake_fn));
+                    // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
+                    let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
+                    (Some(rx), Some(stop), Some(handle), Some(write_queue), fb)
+                } else {
+                    (None, None, None, None, "shell".into())
+                };
 
             if let (Some(askpass), Some(p)) = (&self.askpass_server, &pty) {
                 askpass.register_tab(make_askpass_binding(
@@ -367,13 +369,16 @@ impl AppState {
                 ));
             }
 
-            self.tabs.push(TabState {
+            let pending_writes = st.pending_writes;
+            let tab = TabState {
                 id: st.tab_id,
                 engine,
                 pty,
                 pty_rx,
                 pty_stop,
                 pty_thread,
+                pty_write_queue,
+                pty_write_stall_active: false,
                 ssh_proxy,
                 askpass_token: st.askpass_token,
                 fallback_title,
@@ -389,7 +394,11 @@ impl AppState {
                 exited: false,
                 scrollback_registered: false,
                 scrollback_pending_prefix: Zeroizing::new(st.scrollback_prefix),
-            });
+            };
+            if !pending_writes.is_empty() {
+                tab.write_pty(&pending_writes);
+            }
+            self.tabs.push(tab);
         }
 
         if self.tabs.is_empty()
@@ -617,6 +626,7 @@ impl AppState {
         let mut saved_tabs = Vec::with_capacity(self.tabs.len());
         let old_tabs = std::mem::take(&mut self.tabs);
         for mut tab in old_tabs {
+            let pending_writes = tab.take_pending_pty_writes();
             let Some(pty) = tab.pty.take() else {
                 continue;
             };
@@ -638,6 +648,7 @@ impl AppState {
                 ssh_proxy_socket_path,
                 bell_unread: tab.bell_unread,
                 scrollback_prefix: tab.scrollback_pending_prefix.to_vec(),
+                pending_writes,
                 vt: tab.engine.export_vt_snapshot(),
             });
         }

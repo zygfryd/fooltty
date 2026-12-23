@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{Winsize, openpty};
 use nix::sys::termios::{LocalFlags, tcgetattr};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
@@ -77,8 +77,10 @@ impl PtySession {
         };
         let pty = openpty(Some(&ws), None).map_err(PtyError::OpenPty)?;
 
-        // Ensure master FD is FD_CLOEXEC so the child shell does not inherit it.
+        // Ensure master FD is FD_CLOEXEC so the child shell does not inherit it, and
+        // nonblocking so UI-driven writes never block.
         set_cloexec(pty.master.as_raw_fd(), true).map_err(PtyError::Config)?;
+        set_nonblocking(pty.master.as_raw_fd(), true).map_err(PtyError::Config)?;
         let slave_path = ptsname_for_master(pty.master.as_raw_fd());
 
         let (program, is_default_shell) = match &cfg.program {
@@ -186,9 +188,10 @@ impl PtySession {
     /// # Safety
     /// `raw_fd` must be a valid, uniquely owned PTY master file descriptor.
     pub unsafe fn from_inherited(raw_fd: RawFd, child_pid: i32) -> io::Result<Self> {
-        set_cloexec(raw_fd, true)?;
-        let slave_path = ptsname_for_master(raw_fd);
         let master = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        set_cloexec(master.as_raw_fd(), true)?;
+        set_nonblocking(master.as_raw_fd(), true)?;
+        let slave_path = ptsname_for_master(master.as_raw_fd());
         Ok(Self { master, child_pid, slave_path, child: None })
     }
 
@@ -234,22 +237,50 @@ impl PtySession {
         self.slave_path.as_deref()
     }
 
-    /// Write raw bytes to the PTY master.
+    /// Attempt a single nonblocking write to the PTY master.
+    pub fn try_write(&self, data: &[u8]) -> io::Result<usize> {
+        let fd = self.master.as_raw_fd();
+        loop {
+            let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    /// Write raw bytes to the PTY master, waiting via `poll` when the buffer is full.
     pub fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
         let fd = self.master.as_raw_fd();
         while !data.is_empty() {
             let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
+            if n > 0 {
+                data = &data[n as usize..];
+                continue;
             }
             if n == 0 {
                 return Err(io::Error::new(io::ErrorKind::WriteZero, "PTY master write returned 0"));
             }
-            data = &data[n as usize..];
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                    if rc < 0 {
+                        let poll_err = io::Error::last_os_error();
+                        if poll_err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                }
+                _ => return Err(err),
+            }
         }
         Ok(())
     }
@@ -348,6 +379,23 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
         let mut fd_flags = FdFlag::from_bits_truncate(flags);
         fd_flags.set(FdFlag::FD_CLOEXEC, cloexec);
         match fcntl(fd, FcntlArg::F_SETFD(fd_flags)) {
+            Ok(_) => return Ok(()),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+    loop {
+        let flags = match fcntl(fd, FcntlArg::F_GETFL) {
+            Ok(flags) => flags,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let mut oflags = OFlag::from_bits_truncate(flags);
+        oflags.set(OFlag::O_NONBLOCK, nonblocking);
+        match fcntl(fd, FcntlArg::F_SETFL(oflags)) {
             Ok(_) => return Ok(()),
             Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => return Err(err.into()),
@@ -546,6 +594,29 @@ mod tests {
         let mut file = unsafe { std::fs::File::from_raw_fd(cloned.into_raw_fd()) };
         let mut _tmp = [0u8; 1];
         let _ = file.read(&mut _tmp);
+    }
+
+    #[test]
+    fn pty_master_try_write_does_not_block_on_full_input() {
+        let cfg = PtySpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 1".into()],
+            ..PtySpawnConfig::default()
+        };
+        let pty = PtySession::spawn(&cfg).expect("spawn sleep");
+        let chunk = [b'x'; 4096];
+        let mut saw_would_block = false;
+        for _ in 0..1024 {
+            match pty.try_write(&chunk) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected PTY write error: {err}"),
+            }
+        }
+        assert!(saw_would_block, "PTY master must be nonblocking when input buffer is full");
     }
 
     #[test]
