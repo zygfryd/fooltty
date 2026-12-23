@@ -1,0 +1,161 @@
+use super::*;
+
+#[test]
+fn scrollback_holds_at_least_10000_lines_and_anchors_offset() {
+    let mut engine = TerminalEngine::new(80, 10);
+    for i in 0..10_050 {
+        engine.feed(format!("line-{i:05}\r\n").as_bytes());
+    }
+    assert!(engine.history_size() >= 10_000, "history_size={}", engine.history_size());
+
+    engine.scroll_delta(50);
+    assert_eq!(engine.display_offset(), 50);
+    engine.feed(b"new-live-line\r\n");
+    assert!(engine.display_offset() >= 50);
+
+    let ev = engine.feed(b"\x1b[?1049hALT");
+    assert!(ev.entered_alt_screen);
+    assert!(engine.is_alt_screen());
+    assert_eq!(engine.display_offset(), 0);
+
+    engine.feed(b"\x1b[?1049l");
+    assert!(!engine.is_alt_screen());
+    assert_eq!(engine.display_offset(), 0);
+}
+
+#[test]
+fn scroll_and_selection_do_not_bump_content_generation() {
+    let mut engine = TerminalEngine::new(20, 4);
+    for i in 0..10 {
+        engine.feed(format!("line{i}\r\n").as_bytes());
+    }
+    let before = engine.generation();
+    engine.scroll_delta(3);
+    engine.scroll_to_offset(1);
+    engine.start_selection(GridPos::new(0, 0), SelectionKind::Simple);
+    engine.update_selection(GridPos::new(0, 2));
+    engine.clear_selection();
+    engine.scroll_to_bottom();
+    assert_eq!(engine.generation(), before);
+
+    engine.feed(b"x");
+    assert_eq!(engine.generation(), before.wrapping_add(1));
+}
+
+#[test]
+fn search_supports_literal_regex_case_toggle_and_invalid_regex() {
+    let mut engine = TerminalEngine::new(40, 5);
+    for i in 0..20 {
+        engine.feed(format!("Row {i}: Foo.Bar foo_bar FOO.BAR\r\n").as_bytes());
+    }
+
+    let lit_ci = engine.search(&SearchOptions {
+        query: "Foo.Bar".into(),
+        regex: false,
+        match_case: false,
+    });
+    assert!(lit_ci.error.is_none());
+    assert_eq!(lit_ci.matches.len(), 40);
+
+    let lit_cs = engine.search(&SearchOptions {
+        query: "Foo.Bar".into(),
+        regex: false,
+        match_case: true,
+    });
+    assert_eq!(lit_cs.matches.len(), 20);
+
+    let lit_lower_cs = engine.search(&SearchOptions {
+        query: "foo_bar".into(),
+        regex: false,
+        match_case: true,
+    });
+    assert_eq!(lit_lower_cs.matches.len(), 20);
+
+    let re_ci = engine.search(&SearchOptions {
+        query: "foo.bar".into(),
+        regex: true,
+        match_case: false,
+    });
+    assert!(re_ci.error.is_none());
+    assert_eq!(re_ci.matches.len(), 60);
+
+    let invalid = engine.search(&SearchOptions {
+        query: "[unclosed".into(),
+        regex: true,
+        match_case: false,
+    });
+    assert!(invalid.error.is_some());
+    assert!(invalid.matches.is_empty());
+}
+
+#[test]
+fn detects_osc0_title_osc7_cwd_osc8_and_plain_urls_and_selection() {
+    let mut engine = TerminalEngine::new(80, 10);
+    let ev = engine.feed(
+        b"\x1b]0;my-shell\x07\x1b]7;file://localhost/tmp/hello%20world\x07\x07visit https://example.com/a(b). and \x1b]8;;https://osc8.test/x\x1b\\click\x1b]8;;\x1b\\",
+    );
+    assert!(ev.bell);
+    assert_eq!(engine.title(), Some("my-shell"));
+    assert_eq!(engine.osc7_cwd(), Some(&PathBuf::from("/tmp/hello world")));
+    assert_eq!(engine.link_at(0, 10).as_deref(), Some("https://example.com/a(b)"));
+    assert_eq!(engine.link_at(0, 38).as_deref(), Some("https://osc8.test/x"));
+
+    engine.start_selection(GridPos::new(0, 0), SelectionKind::Simple);
+    engine.update_selection(GridPos::new(0, 4));
+    assert_eq!(engine.selected_text().as_deref(), Some("visit"));
+}
+
+#[test]
+fn word_and_line_selection_preserve_anchor_span_when_dragging_backward() {
+    let mut engine = TerminalEngine::new(40, 5);
+    engine.feed(b"alpha beta gamma\r\nsecond line here\r\n");
+
+    // Double-click "gamma" (cols 11..=15), then drag left onto "beta" (col 7)
+    engine.start_selection(GridPos::new(0, 13), SelectionKind::Word);
+    assert_eq!(engine.selected_text().as_deref(), Some("gamma"));
+    engine.update_selection(GridPos::new(0, 7));
+    assert_eq!(engine.selected_text().as_deref(), Some("beta gamma"));
+
+    // Triple-click line 1, then drag up onto line 0 -> both full lines remain selected
+    engine.start_selection(GridPos::new(1, 3), SelectionKind::Line);
+    assert_eq!(engine.selected_text().as_deref(), Some("second line here"));
+    engine.update_selection(GridPos::new(0, 2));
+    assert_eq!(engine.selected_text().as_deref(), Some("alpha beta gamma\nsecond line here"));
+}
+
+#[test]
+fn vt_snapshot_roundtrip_preserves_scrollback_modes_cursor_and_alt_screen_primary_backup() {
+    let mut engine = TerminalEngine::new(40, 6);
+    for i in 0..12 {
+        engine.feed(format!("\x1b[32mline-{i:02}\x1b[0m\r\n").as_bytes());
+    }
+    engine.feed(b"\x1b[?2004h\x1b[?1006h\x1b[?1h");
+    engine.scroll_delta(3);
+    let snap = engine.export_vt_snapshot();
+
+    let mut restored = TerminalEngine::new(40, 6);
+    restored.restore_vt_snapshot(&snap);
+    assert!(restored.is_bracketed_paste());
+    assert!(restored.is_sgr_mouse());
+    assert!(restored.is_app_cursor());
+    assert_eq!(restored.display_offset(), 3);
+    assert!(restored.history_size() >= 6);
+
+    // Now enter alt screen and snapshot -> exiting alt screen on restored engine must still
+    // recover the underlying primary screen and scrollback!
+    engine.feed(b"\x1b[?1049h\x1b[HALT_TUI_CONTENT");
+    let alt_snap = engine.export_vt_snapshot();
+    assert!(!alt_snap.primary_active);
+    assert!(alt_snap.vt_replay.windows(8).any(|w| w == b"\x1b[?1049h"));
+
+    let mut restored_alt = TerminalEngine::new(40, 6);
+    restored_alt.restore_vt_snapshot(&alt_snap);
+    assert!(restored_alt.is_alt_screen());
+    let alt_row0: String =
+        restored_alt.snapshot_rows(0, 1)[0].cells.iter().map(|c| c.ch).collect();
+    assert!(alt_row0.contains("ALT_TUI_CONTENT"), "got: {alt_row0:?}");
+
+    restored_alt.feed(b"\x1b[?1049l");
+    assert!(!restored_alt.is_alt_screen());
+    assert!(restored_alt.history_size() >= 6, "primary scrollback lost after alt-screen restart");
+}
