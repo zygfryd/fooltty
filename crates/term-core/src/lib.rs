@@ -10,6 +10,7 @@ pub mod scrollback_store;
 pub mod scrollback_writer;
 pub mod master_key;
 pub mod pty;
+pub mod pty_io;
 pub mod ssh_agent;
 pub mod terminal;
 

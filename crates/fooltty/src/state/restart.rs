@@ -12,6 +12,7 @@ use term_core::askpass::{AskpassServer, TabAskpassQueue, ensure_askpass_helper_s
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::PtySession;
+use term_core::pty_io::spawn_pty_reader;
 use term_core::scrollback_store::{
     SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, adopt_inherited_session_lock,
     ensure_or_verify_session_verifier, list_session_tab_ids_in, load_tab_history_within_limit,
@@ -24,7 +25,7 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "linux")]
 use zeroize::Zeroize;
 
-use super::tab::{TabState, make_askpass_binding, spawn_pty_reader};
+use super::tab::{TabState, make_askpass_binding};
 use super::{
     AppState, MAX_SIDEBAR_WIDTH, MAX_SPLIT_RATIO, MIN_SIDEBAR_WIDTH, MIN_SPLIT_RATIO,
     StartupModalFocus, StartupRestoreStage,
@@ -349,14 +350,14 @@ impl AppState {
                 _ => None,
             };
 
-            let (pty_rx, pty_stop, pty_thread, pty_write_queue, fallback_title) =
+            let (pty_rx, pty_stop, pty_thread, pty_writer, fallback_title) =
                 if let Some(ref p) = pty {
                     let fb = p.fallback_title();
-                    let (rx, stop, handle, write_queue) =
+                    let (rx, stop, handle, writer) =
                         spawn_pty_reader(p, Arc::clone(&wake_fn));
                     // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
                     let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
-                    (Some(rx), Some(stop), Some(handle), Some(write_queue), fb)
+                    (Some(rx), Some(stop), Some(handle), Some(writer), fb)
                 } else {
                     (None, None, None, None, "shell".into())
                 };
@@ -377,7 +378,7 @@ impl AppState {
                 pty_rx,
                 pty_stop,
                 pty_thread,
-                pty_write_queue,
+                pty_writer,
                 pty_write_stall_active: false,
                 ssh_proxy,
                 askpass_token: st.askpass_token,

@@ -16,6 +16,7 @@ use term_core::askpass::{
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
+use term_core::pty_io::spawn_pty_reader;
 use term_core::scrollback_store::{self, tab_history_path_in};
 use term_core::scrollback_writer::{ScrollbackSender, ScrollbackWriter};
 use term_core::ssh_agent::{
@@ -27,8 +28,9 @@ use term_core::terminal::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fonts::CellMetrics;
-pub use tab::{PtyMsg, TabState};
-use tab::{make_askpass_binding, spawn_pty_reader};
+pub use tab::TabState;
+use tab::make_askpass_binding;
+pub use term_core::pty_io::PtyMsg;
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 216.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 120.0;
@@ -307,7 +309,7 @@ impl AppState {
             pty_rx: None,
             pty_stop: None,
             pty_thread: None,
-            pty_write_queue: None,
+            pty_writer: None,
             pty_write_stall_active: false,
             ssh_proxy: None,
             askpass_token: "test-token".into(),
@@ -834,7 +836,7 @@ impl AppState {
         };
         let token = generate_tab_token();
 
-        let (pty, pty_rx, pty_stop, pty_thread, pty_write_queue, ssh_proxy, fallback_title) =
+        let (pty, pty_rx, pty_stop, pty_thread, pty_writer, ssh_proxy, fallback_title) =
             if self.headless_no_pty {
                 (None, None, None, None, None, None, format!("tab-{tab_id}"))
             } else {
@@ -888,8 +890,8 @@ impl AppState {
                 }
                 None => Arc::new(|| {}),
             };
-            let (rx, stop, handle, write_queue) = spawn_pty_reader(&pty, wake_fn);
-            (Some(pty), Some(rx), Some(stop), Some(handle), Some(write_queue), proxy, fb)
+            let (rx, stop, handle, writer) = spawn_pty_reader(&pty, wake_fn);
+            (Some(pty), Some(rx), Some(stop), Some(handle), Some(writer), proxy, fb)
         };
 
         let tab = TabState {
@@ -899,7 +901,7 @@ impl AppState {
             pty_rx,
             pty_stop,
             pty_thread,
-            pty_write_queue,
+            pty_writer,
             pty_write_stall_active: false,
             ssh_proxy,
             askpass_token: token,
