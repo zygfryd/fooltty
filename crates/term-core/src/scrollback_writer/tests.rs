@@ -219,3 +219,34 @@ fn failed_batch_preserves_retry_data_and_recovers() {
     assert_eq!(&**plain, b"kept data more");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn write_batch_reuses_batch_buffer_capacity_across_flushes() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-writer-reuse-cap-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let slot: ErrorSlot = Arc::new(Mutex::new(None));
+    let mut tab = test_tab(&base, "work", 1);
+    tab.batch_buf = Zeroizing::new(Vec::with_capacity(4096));
+    let initial_cap = tab.batch_buf.capacity();
+
+    queue_or_write(&mut tab, Zeroizing::new(b"first batch".to_vec()), &slot);
+    assert!(write_batch(&mut tab, &slot));
+    assert!(tab.batch_buf.is_empty());
+    assert_eq!(tab.batch_buf.capacity(), initial_cap);
+
+    queue_or_write(&mut tab, Zeroizing::new(b"second".to_vec()), &slot);
+    assert_eq!(&**tab.batch_buf, b"second");
+    assert_eq!(tab.batch_buf.capacity(), initial_cap);
+
+    assert!(write_batch(&mut tab, &slot));
+    assert!(tab.batch_buf.is_empty());
+    let path = tab_history_chunk_path_in(&base, "work", 1, 1);
+    let plain =
+        load_chunk_plaintext(&path, &MasterKey::from_bytes(TEST_MASTER), "work", 1, 1)
+            .unwrap();
+    assert_eq!(&**plain, b"first batchsecond");
+    let _ = fs::remove_dir_all(&base);
+}

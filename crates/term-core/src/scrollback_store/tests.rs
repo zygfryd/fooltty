@@ -1,3 +1,10 @@
+use std::io::{self, Write};
+
+use hmac::Mac;
+
+use super::crypto::{CHUNK_HEADER_LEN, init_chunk_mac};
+use super::paths::{SESSION_LOCK_FILE, parse_chunk_stem, verifier_path_in};
+use super::verifier::verifier_format_valid;
 use super::*;
 
 fn write_chunk(

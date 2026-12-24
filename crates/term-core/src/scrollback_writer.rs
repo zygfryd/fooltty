@@ -22,7 +22,7 @@ use crate::scrollback_store::{
     SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
     create_chunk_writer, derive_tab_key, derive_tab_mac_key, finalize_chunk_file,
     next_chunk_id_in, prune_old_chunks, remove_tab_history_in,
-    tab_history_chunk_path_in, tab_history_finalized_chunk_path_in, write_chunk_mac,
+    tab_history_chunk_path_in, tab_history_finalized_chunk_path_in,
 };
 
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
@@ -31,6 +31,7 @@ const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const BATCH_COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 const BATCH_COMMIT_BYTES: usize = 256 * 1024;
+const MAX_RETAINED_BATCH_CAP: usize = BATCH_COMMIT_BYTES * 2;
 const ZSTD_LEVEL: i32 = 3;
 const GAP_RESET: &[u8] =
     b"\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?25h\x1b[H";
@@ -83,14 +84,6 @@ struct TabWriter {
     retry_backoff: Duration,
 }
 
-impl Drop for TabWriter {
-    fn drop(&mut self) {
-        self.pending_prefix.zeroize();
-        self.batch_buf.zeroize();
-        self.retry_buf.zeroize();
-    }
-}
-
 fn note_error(slot: &ErrorSlot, message: impl Into<String>) {
     let message = message.into();
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,9 +112,8 @@ fn finish_encoder(tab: &mut TabWriter) -> io::Result<()> {
         let writer = encoder.finish()?;
         let tag = writer.mac_tag();
         let ct_len = writer.ciphertext_len();
+        let active_path = writer.path().to_path_buf();
         writer.finish()?;
-        let active_path =
-            tab_history_chunk_path_in(&tab.state_home, &tab.session, tab.tab_id, tab.chunk_id);
         let final_path = tab_history_finalized_chunk_path_in(
             &tab.state_home,
             &tab.session,
@@ -216,14 +208,7 @@ fn write_stream(tab: &mut TabWriter, data: &[u8]) -> Result<(), (usize, String)>
             // Make the ciphertext durable before publishing a MAC that covers it; otherwise
             // a crash could leave a MAC claiming more bytes than reached disk.
             writer.sync_data()?;
-            let (ct_len, tag) = (writer.ciphertext_len(), writer.mac_tag());
-            let path = tab_history_chunk_path_in(
-                &tab.state_home,
-                &tab.session,
-                tab.tab_id,
-                tab.chunk_id,
-            );
-            write_chunk_mac(&path, ct_len, &tag)?;
+            writer.write_mac()?;
             Ok(())
         })();
         if let Err(err) = result {
@@ -278,12 +263,31 @@ fn append_bounded(target: &mut Zeroizing<Vec<u8>>, bytes: &[u8], slot: &ErrorSlo
     *target = Zeroizing::new(replacement);
 }
 
+fn keep_tail_owned(buf: Zeroizing<Vec<u8>>, committed: usize) -> Zeroizing<Vec<u8>> {
+    if committed == 0 && buf.len() <= MAX_PENDING_BYTES {
+        buf
+    } else {
+        keep_tail(&buf[committed.min(buf.len())..])
+    }
+}
+
+fn recycle_buf(mut buf: Zeroizing<Vec<u8>>, max_cap: usize) -> Zeroizing<Vec<u8>> {
+    buf.as_mut_slice().zeroize();
+    buf.clear();
+    if buf.capacity() <= max_cap {
+        buf
+    } else {
+        Zeroizing::new(Vec::new())
+    }
+}
+
 fn append_owned_bounded(
     target: &mut Zeroizing<Vec<u8>>,
     bytes: Zeroizing<Vec<u8>>,
     slot: &ErrorSlot,
 ) {
-    if target.is_empty() && bytes.len() <= MAX_PENDING_BYTES {
+    if target.is_empty() && bytes.len() <= MAX_PENDING_BYTES && bytes.capacity() >= target.capacity()
+    {
         *target = bytes;
     } else {
         append_bounded(target, &bytes, slot);
@@ -307,7 +311,7 @@ fn flush_retry_buf(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
         }
         Err((committed, message)) => {
             mark_failure(tab, slot, message);
-            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+            tab.retry_buf = keep_tail_owned(combined, committed);
             false
         }
     }
@@ -321,12 +325,13 @@ fn write_batch(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
     tab.batch_due = None;
     match write_stream(tab, combined.as_slice()) {
         Ok(()) => {
+            tab.batch_buf = recycle_buf(combined, MAX_RETAINED_BATCH_CAP);
             clear_retry_state(tab);
             true
         }
         Err((committed, message)) => {
             mark_failure(tab, slot, message);
-            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+            tab.retry_buf = keep_tail_owned(combined, committed);
             false
         }
     }
