@@ -85,6 +85,7 @@ fn replace_malformed_verifier(path: &Path, master: &MasterKey, session: &str) ->
 
 /// A missing verifier means this session is pristine: remove any leftover tab history/logs.
 fn clear_session_history(state_home: &Path, session: &str) {
+    crate::shell_history::remove_session_fish_history(session);
     let dir = session_history_dir_in(state_home, session);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,

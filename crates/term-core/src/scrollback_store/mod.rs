@@ -84,10 +84,16 @@ pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, max_bytes
     prune_old_chunks_impl(state_home, session, tab_id, max_bytes);
 }
 
+/// Ensure a per-tab state directory exists with private `0700` permissions (rejecting symlinks).
+pub fn ensure_tab_history_dir(path: &Path) -> std::io::Result<()> {
+    fs_util::create_private_dir_all(path)
+}
+
 /// Remove all persisted history for a closed tab.
 pub fn remove_tab_history_in(state_home: &Path, session: &str, tab_id: u64) {
     let dir = tab_history_dir_in(state_home, session, tab_id);
     let _ = fs::remove_dir_all(dir);
+    crate::shell_history::remove_tab_fish_history(session, tab_id);
 }
 
 /// Result of restoring chunks for one tab with a per-tab uncompressed byte budget.

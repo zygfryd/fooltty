@@ -12,6 +12,7 @@ pub mod master_key;
 pub mod pty;
 pub mod pty_io;
 pub mod runtime;
+pub mod shell_history;
 pub mod terminal;
 pub mod unix_socket;
 mod util;

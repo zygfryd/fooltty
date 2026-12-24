@@ -407,7 +407,7 @@ impl AppState {
                     );
                 }
 
-                let cfg = PtySpawnConfig {
+                let mut cfg = PtySpawnConfig {
                     cwd,
                     cols,
                     rows,
@@ -416,6 +416,28 @@ impl AppState {
                     env,
                     ..PtySpawnConfig::default()
                 };
+                if let (Some(session), Some(_), Ok(state_home)) = (
+                    self.session_name.as_deref(),
+                    self.master_key.as_ref(),
+                    self.history_state_home(),
+                ) {
+                    let tab_dir = term_core::scrollback_store::tab_history_dir_in(
+                        &state_home,
+                        session,
+                        tab_id,
+                    );
+                    if let Err(err) = term_core::shell_history::configure_tab_shell_history(
+                        &mut cfg,
+                        &self.runtime_dir,
+                        &tab_dir,
+                        session,
+                        tab_id,
+                    ) {
+                        eprintln!(
+                            "fooltty: warning: could not configure per-tab shell history for tab {tab_id}: {err}"
+                        );
+                    }
+                }
                 let pty = PtySession::spawn(&cfg).map_err(|e| io::Error::other(e.to_string()))?;
                 if let Some(ref pr) = proxy {
                     pr.set_shell_pid(pty.child_pid());
