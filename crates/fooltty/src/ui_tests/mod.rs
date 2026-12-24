@@ -2,7 +2,7 @@
 
 use rune::{App, AppSpec, Env, Key, KeyEvent, KeyModifierState, Modifier, Mods, Runtime};
 use term_core::process_info::CallerAttribution;
-use term_core::ssh_agent::{PendingSignRequest, RememberDuration, SshKeyDetails};
+use ssh_agent::{PendingSignRequest, RememberDuration, SshKeyDetails};
 
 use crate::fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
 use crate::input::{on_ime, on_key_capture, on_modifier_key};

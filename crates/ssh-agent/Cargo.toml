@@ -1,0 +1,12 @@
+[package]
+name = "ssh-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+term-core = { path = "../term-core" }
+base64.workspace = true
+libc.workspace = true
+nix.workspace = true
+sha2.workspace = true

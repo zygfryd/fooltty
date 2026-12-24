@@ -5,21 +5,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_CONNECTIONS: usize = 64;
 
-#[derive(Clone)]
-pub(crate) struct ConnectionLimit {
+#[derive(Clone, Default)]
+pub struct ConnectionLimit {
     active: Arc<AtomicUsize>,
 }
 
-pub(crate) struct ConnectionSlot {
+pub struct ConnectionSlot {
     active: Arc<AtomicUsize>,
 }
 
 impl ConnectionLimit {
-    pub(crate) fn new() -> Self {
-        Self { active: Arc::new(AtomicUsize::new(0)) }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub(crate) fn try_acquire(&self) -> Option<ConnectionSlot> {
+    pub fn try_acquire(&self) -> Option<ConnectionSlot> {
         let mut current = self.active.load(Ordering::Acquire);
         loop {
             if current >= MAX_CONNECTIONS {

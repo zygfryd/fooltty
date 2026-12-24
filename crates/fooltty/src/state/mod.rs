@@ -20,7 +20,7 @@ use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
 use term_core::pty_io::PtyIo;
 use term_core::scrollback_writer::ScrollbackWriter;
-use term_core::ssh_agent::{BackingSshAgent, SshAgentHub};
+use ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::{GridPos, SelectionKind, TerminalEngine};
 
 use crate::fonts::CellMetrics;

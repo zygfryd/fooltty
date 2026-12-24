@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 term-core = { path = "../term-core" }
+ssh-agent = { path = "../ssh-agent" }
 rune.workspace = true
 libc.workspace = true
 zeroize.workspace = true

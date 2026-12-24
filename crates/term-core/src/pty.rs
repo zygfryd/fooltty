@@ -401,7 +401,7 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
     }
 }
 
-pub(crate) fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+pub fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
     loop {
         let flags = match fcntl(fd, FcntlArg::F_GETFL) {
             Ok(flags) => flags,

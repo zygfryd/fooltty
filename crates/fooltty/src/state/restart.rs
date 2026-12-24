@@ -20,7 +20,7 @@ use term_core::scrollback_store::{
 };
 #[cfg(target_os = "linux")]
 use term_core::scrollback_store::release_session_lock_for_exec;
-use term_core::ssh_agent::{BackingSshAgent, SshAgentHub};
+use ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
 

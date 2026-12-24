@@ -7,7 +7,7 @@
 //! render clear keyboard focus rings for `Tab`/`Shift+Tab`/arrow navigation.
 
 use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
-use term_core::ssh_agent::RememberDuration;
+use ssh_agent::RememberDuration;
 
 use crate::input::{
     SECURE_INPUT_KEY, STARTUP_CONFIRM_PASSWORD_KEY, STARTUP_PASSWORD_KEY,

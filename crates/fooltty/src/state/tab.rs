@@ -10,7 +10,7 @@ use term_core::askpass::{AskpassTabBinding, TabAskpassQueue};
 use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
 use term_core::pty::PtySession;
 use term_core::pty_io::{PtyIo, PtyMsg};
-use term_core::ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
+use ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
 

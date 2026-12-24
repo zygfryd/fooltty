@@ -1,4 +1,4 @@
-//! UI-independent terminal engine, POSIX PTY, askpass, SSH agent proxy,
+//! UI-independent terminal engine, POSIX PTY, askpass,
 //! and Linux `memfd_create` + `execve` live restart core for `fooltty`.
 
 pub mod askpass;
@@ -12,9 +12,8 @@ pub mod master_key;
 pub mod pty;
 pub mod pty_io;
 pub mod runtime;
-pub mod ssh_agent;
 pub mod terminal;
-mod unix_socket;
+pub mod unix_socket;
 mod util;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;

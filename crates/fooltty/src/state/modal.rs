@@ -1,7 +1,7 @@
 //! Modal overlay state, focus navigation, grace-period handling, and prompt actions.
 
 use rune::{TextEdit, Tx};
-use term_core::ssh_agent::{RememberDuration, SignDecision};
+use ssh_agent::{RememberDuration, SignDecision};
 use zeroize::Zeroizing;
 
 use super::{AppState, MODAL_GRACE_SECS, MODAL_GRACE_WAKE_KEY};

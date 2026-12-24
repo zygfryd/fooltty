@@ -1,6 +1,31 @@
-use std::thread::JoinHandle;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use super::*;
+use term_core::process_info::CallerAttribution;
+use term_core::unix_socket::is_peer_hung_up;
+
+use crate::policy::{
+    PendingSignRequest, PendingSignState, RememberDuration, SignDecision, SignPolicyCache,
+    TabSignQueue,
+};
+use crate::protocol::{
+    SSH_AGENT_CONSTRAIN_CONFIRM, SSH_AGENT_CONSTRAIN_LIFETIME, SSH_AGENT_FAILURE,
+    SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENTC_ADD_ID_CONSTRAINED, SSH_AGENTC_ADD_IDENTITY,
+    SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST, SshKeyDetails,
+    parse_public_key_details, read_agent_frame, strip_confirm_constraint, write_agent_frame,
+};
+use crate::proxy::{
+    AgentClientContext, AgentIoTimeouts, SshAgentHub, handle_agent_client,
+    wait_decision_or_disconnect,
+};
+use crate::upstream::{BackingSshAgent, connect_unix_with_timeout, probe_agent_socket};
 
 fn push_ssh_str(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -29,6 +54,25 @@ fn test_key(blob: &[u8]) -> SshKeyDetails {
         sha256_fingerprint: "SHA256:test".into(),
         comment: "test".into(),
     }
+}
+
+#[test]
+fn agent_frame_round_trips_empty_and_non_empty_and_rejects_zero_length() {
+    let mut buf = Vec::new();
+    write_agent_frame(&mut buf, SSH_AGENTC_REQUEST_IDENTITIES, &[]).unwrap();
+    write_agent_frame(&mut buf, SSH_AGENTC_SIGN_REQUEST, b"payload").unwrap();
+
+    let mut cur = Cursor::new(buf);
+    let (t1, p1) = read_agent_frame(&mut cur).unwrap();
+    assert_eq!(t1, SSH_AGENTC_REQUEST_IDENTITIES);
+    assert!(p1.is_empty());
+
+    let (t2, p2) = read_agent_frame(&mut cur).unwrap();
+    assert_eq!(t2, SSH_AGENTC_SIGN_REQUEST);
+    assert_eq!(p2, b"payload");
+
+    let mut zero = Cursor::new(0u32.to_be_bytes());
+    assert!(read_agent_frame(&mut zero).is_err());
 }
 
 #[test]
@@ -237,17 +281,16 @@ fn half_closed_client_is_not_treated_as_disconnected() {
     client.shutdown(Shutdown::Write).expect("shutdown write half");
     std::thread::sleep(Duration::from_millis(10));
     assert!(
-        !client_disconnected_now(server.as_raw_fd()),
+        !is_peer_hung_up(server.as_raw_fd()),
         "half-closed client still waiting for a response must not be cancelled"
     );
     drop(client);
     let start = Instant::now();
-    while !client_disconnected_now(server.as_raw_fd()) && start.elapsed() < Duration::from_secs(1)
-    {
+    while !is_peer_hung_up(server.as_raw_fd()) && start.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        client_disconnected_now(server.as_raw_fd()),
+        is_peer_hung_up(server.as_raw_fd()),
         "fully closed peer must be detected"
     );
 }
@@ -261,7 +304,7 @@ fn pending_decision_claim_is_exclusive_between_ui_and_worker() {
     let worker_wins = PendingSignState::new();
     assert!(worker_wins.cancel_if_pending());
     assert!(!worker_wins.try_claim());
-    worker_wins.client_disconnected.store(true, Ordering::SeqCst);
+    worker_wins.mark_disconnected();
     assert!(worker_wins.is_disconnected());
 }
 
@@ -283,18 +326,16 @@ fn resolve_cached_denies_disconnected_requests_instead_of_forwarding() {
         PendingSignRequest::new_for_test(1, 1, test_caller(), test_key(&blob));
     let disconnected_state = Arc::new(PendingSignState::new());
     assert!(disconnected_state.cancel_if_pending());
-    disconnected_state
-        .client_disconnected
-        .store(true, Ordering::SeqCst);
+    disconnected_state.mark_disconnected();
     let (disconnected_tx, disconnected_rx) = mpsc::channel();
-    let disconnected = PendingSignRequest {
-        id: 2,
-        tab_id: 1,
-        caller: test_caller(),
-        key: test_key(&blob),
-        state: disconnected_state,
-        responder: Some(disconnected_tx),
-    };
+    let disconnected = PendingSignRequest::new(
+        2,
+        1,
+        test_caller(),
+        test_key(&blob),
+        disconnected_state,
+        disconnected_tx,
+    );
     let mut queue = TabSignQueue::default();
     queue.push(connected);
     queue.push(disconnected);

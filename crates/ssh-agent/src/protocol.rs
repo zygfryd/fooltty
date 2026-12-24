@@ -45,18 +45,27 @@ pub fn read_agent_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     if len == 0 || len > MAX_AGENT_MSG_LEN {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid agent frame length"));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    let msg_type = body[0];
-    let payload = body.split_off(1);
-    Ok((msg_type, payload))
+    let mut msg_type = [0u8; 1];
+    r.read_exact(&mut msg_type)?;
+    let payload_len = len - 1;
+    let payload = if payload_len == 0 {
+        Vec::new()
+    } else {
+        let mut buf = vec![0u8; payload_len];
+        r.read_exact(&mut buf)?;
+        buf
+    };
+    Ok((msg_type[0], payload))
 }
 
 pub fn write_agent_frame<W: Write>(w: &mut W, msg_type: u8, payload: &[u8]) -> io::Result<()> {
     let total_len = (1 + payload.len()) as u32;
-    w.write_all(&total_len.to_be_bytes())?;
-    w.write_all(&[msg_type])?;
-    w.write_all(payload)?;
+    let len_bytes = total_len.to_be_bytes();
+    let header = [len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3], msg_type];
+    w.write_all(&header)?;
+    if !payload.is_empty() {
+        w.write_all(payload)?;
+    }
     w.flush()
 }
 
@@ -164,10 +173,10 @@ impl<'a> WireReader<'a> {
     }
 }
 
-pub(crate) fn parse_sign_request(payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)> {
+pub(crate) fn parse_sign_request(payload: &[u8]) -> Option<(&[u8], &[u8], u32)> {
     let mut r = WireReader::new(payload);
-    let key_blob = r.read_string()?.to_vec();
-    let data = r.read_string()?.to_vec();
+    let key_blob = r.read_string()?;
+    let data = r.read_string()?;
     let flags = r.read_u32()?;
     Some((key_blob, data, flags))
 }
@@ -177,7 +186,7 @@ pub(crate) fn snoop_identities_answer(payload: &[u8], cache: &Mutex<HashMap<Vec<
     let Some(nkeys) = r.read_u32() else {
         return;
     };
-    let mut map = cache.lock().unwrap();
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..nkeys.min(1024) {
         let Some(blob) = r.read_string() else {
             break;
@@ -196,7 +205,7 @@ pub(crate) fn resolve_key_comment(
     read_timeout: Duration,
     write_timeout: Duration,
 ) -> io::Result<String> {
-    if let Some(c) = comments.lock().unwrap().get(key_blob) {
+    if let Some(c) = comments.lock().unwrap_or_else(|e| e.into_inner()).get(key_blob) {
         return Ok(c.clone());
     }
     write_agent_frame_before(
@@ -210,7 +219,12 @@ pub(crate) fn resolve_key_comment(
     if msg_type == SSH_AGENT_IDENTITIES_ANSWER {
         snoop_identities_answer(&payload, comments);
     }
-    Ok(comments.lock().unwrap().get(key_blob).cloned().unwrap_or_default())
+    Ok(comments
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key_blob)
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// Parse public key type (including RSA bit length) and compute standard OpenSSH SHA-256 fingerprint.

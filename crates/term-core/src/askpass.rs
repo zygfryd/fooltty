@@ -4,7 +4,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,13 +14,14 @@ use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::conn_limit::ConnectionLimit;
 use crate::process_info::{
     CallerAttribution, current_uid, inspect_caller, is_descendant_of, parent_pid,
     peer_credentials, process_pgrp, process_tty_matches,
 };
 use crate::pty::set_cloexec;
-use crate::unix_socket::AcceptThread;
+use crate::unix_socket::{
+    AcceptThread, ConnectionLimit, bind_private_unix_listener, is_peer_disconnected_or_eof,
+};
 
 pub use crate::runtime::{ensure_askpass_helper_script, generate_tab_token, window_runtime_dir};
 
@@ -199,10 +199,7 @@ impl AskpassServer {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let socket_path = runtime_dir.join("a");
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        set_cloexec(listener.as_raw_fd(), true)?;
+        let listener = bind_private_unix_listener(&socket_path)?;
         Self::from_listener(listener, socket_path, wake)
     }
 
@@ -381,30 +378,10 @@ fn handle_askpass_conn(
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLHUP | libc::POLLERR | libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if rc > 0 {
-                    let hup = (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0;
-                    let eof = (pfd.revents & libc::POLLIN) != 0 && {
-                        let mut b = [0u8; 1];
-                        unsafe {
-                            libc::recv(
-                                fd,
-                                b.as_mut_ptr().cast(),
-                                1,
-                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                            ) == 0
-                        }
-                    };
-                    if hup || eof {
-                        disconnected.store(true, Ordering::SeqCst);
-                        wake();
-                        return;
-                    }
+                if is_peer_disconnected_or_eof(fd) {
+                    disconnected.store(true, Ordering::SeqCst);
+                    wake();
+                    return;
                 }
             }
         }

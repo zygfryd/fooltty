@@ -1,7 +1,7 @@
 //! Keyboard navigation and activation for startup, SSH signature, and secure-input modals.
 
 use rune::{Key, KeyEvent, Tx};
-use term_core::ssh_agent::RememberDuration;
+use ssh_agent::RememberDuration;
 
 use crate::state::{AppState, SecureModalFocus, SshModalFocus, StartupModalFocus};
 

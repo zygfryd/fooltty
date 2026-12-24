@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/term-core",
+    "crates/ssh-agent",
     "crates/fooltty",
 ]
 
