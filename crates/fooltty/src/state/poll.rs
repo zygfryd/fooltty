@@ -93,7 +93,7 @@ impl AppState {
                                 || (drained_chunks.is_multiple_of(16)
                                     && started.elapsed() >= MAX_DRAIN_TIME_PER_TAB)
                             {
-                                hit_budget = io.has_pending_output();
+                                hit_budget = io.has_pending_events();
                                 break;
                             }
                         }

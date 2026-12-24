@@ -109,6 +109,77 @@ fn output_queue_pauses_and_resumes_for_backpressure_and_reports_exit_once() {
 }
 
 #[test]
+fn output_queue_pending_events_includes_control_events() {
+    let q = PtyOutputQueue::new();
+    assert!(!q.has_pending_events());
+
+    q.mark_termios_changed();
+    assert!(q.has_pending_events());
+    assert!(matches!(q.try_recv(None), Some(PtyMsg::TermiosChanged)));
+    assert!(!q.has_pending_events());
+
+    q.mark_exited();
+    assert!(q.has_pending_events());
+    assert!(matches!(q.try_recv(None), Some(PtyMsg::Exited)));
+    assert!(!q.has_pending_events());
+}
+
+#[test]
+fn paused_reader_preserves_tail_after_child_hangup() {
+    const MARKER: &[u8] = b"TAIL_MARKER";
+    let pty = PtySession::spawn(&PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            format!(
+                "head -c {} /dev/zero; sleep 1; printf TAIL_MARKER",
+                MAX_PTY_READ_QUEUE_BYTES
+            ),
+        ],
+        ..PtySpawnConfig::default()
+    })
+    .expect("spawn shell");
+    let mut io = PtyIo::spawn(&pty, Arc::new(|| {}));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !io.output.is_read_paused() {
+        assert!(Instant::now() < deadline, "reader never reached backpressure pause");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Let the child write the tail marker and exit while the reader remains paused.
+    thread::sleep(Duration::from_millis(1200));
+
+    let mut total = 0usize;
+    let mut tail = Vec::new();
+    let mut saw_exit = false;
+    while Instant::now() < deadline {
+        match io.try_recv() {
+            Some(PtyMsg::Output(chunk)) => {
+                total += chunk.len();
+                tail.extend_from_slice(&chunk);
+                if tail.len() > MARKER.len() * 2 {
+                    let keep_from = tail.len() - MARKER.len() * 2;
+                    tail.drain(..keep_from);
+                }
+                io.recycle_buf(chunk);
+            }
+            Some(PtyMsg::TermiosChanged) => {}
+            Some(PtyMsg::Exited) => {
+                saw_exit = true;
+                break;
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    io.stop();
+    assert!(saw_exit, "reader must report Exited after draining the tail");
+    assert_eq!(total, MAX_PTY_READ_QUEUE_BYTES + MARKER.len());
+    assert!(
+        tail.windows(MARKER.len()).any(|window| window == MARKER),
+        "tail marker must not be lost when paused PTY hangs up"
+    );
+}
+
+#[test]
 fn pty_io_queues_remains_on_full_pty_and_flushes_nonblocking() {
     let pty = PtySession::spawn(&PtySpawnConfig {
         program: Some("/bin/sh".into()),

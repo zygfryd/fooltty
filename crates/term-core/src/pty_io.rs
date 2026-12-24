@@ -128,9 +128,11 @@ impl PtyOutputQueue {
         msg
     }
 
-    fn has_pending_output(&self) -> bool {
+    fn has_pending_events(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         !state.chunks.is_empty()
+            || state.termios_changed
+            || (state.exited && !state.exit_reported)
     }
 
     fn is_read_paused(&self) -> bool {
@@ -503,17 +505,30 @@ impl PtyIo {
                     }
                     writes_were_pending = writes_pending;
                     let read_paused = output_c.is_read_paused();
-                    let pty_events = (if read_paused { 0 } else { libc::POLLIN })
-                        | (if writes_pending { libc::POLLOUT } else { 0 });
+                    let pty_events = if read_paused {
+                        0
+                    } else {
+                        libc::POLLIN | if writes_pending { libc::POLLOUT } else { 0 }
+                    };
                     let mut pfds = [
                         libc::pollfd { fd, events: pty_events, revents: 0 },
                         libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
                     ];
-                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+                    let rc = if read_paused {
+                        // Poll only the wake pipe while paused: on Linux a hung-up PTY master still
+                        // reports POLLHUP with events=0 even when unread output remains buffered.
+                        unsafe { libc::poll(pfds.as_mut_ptr().add(1), 1, 50) }
+                    } else {
+                        unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) }
+                    };
                     if rc < 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
+                        }
+                        if !stop_c.load(Ordering::Acquire) {
+                            output_c.mark_exited();
+                            wake();
                         }
                         break;
                     }
@@ -584,7 +599,9 @@ impl PtyIo {
                             wake();
                         }
                     } else if !read_paused
-                        && (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                        && (pfds[0].revents
+                            & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                            != 0
                     {
                         output_c.mark_exited();
                         wake();
@@ -624,8 +641,8 @@ impl PtyIo {
         self.output.recycle_read_buf(buf);
     }
 
-    pub fn has_pending_output(&self) -> bool {
-        self.output.has_pending_output()
+    pub fn has_pending_events(&self) -> bool {
+        self.output.has_pending_events()
     }
 
     pub fn send(&self, pty: &PtySession, bytes: &[u8]) -> bool {
