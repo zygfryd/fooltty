@@ -606,11 +606,12 @@ pub fn create_chunk_writer(
 
 /// Persist the current chunk MAC sidecar after a successful append.
 pub fn write_chunk_mac(path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(MAC_FILE_LEN);
-    payload.push(MAC_VERSION);
-    payload.extend_from_slice(MAC_MAGIC);
-    payload.extend_from_slice(&ciphertext_len.to_le_bytes());
-    payload.extend_from_slice(tag);
+    let mut payload = [0u8; MAC_FILE_LEN];
+    payload[0] = MAC_VERSION;
+    payload[1..1 + MAC_MAGIC.len()].copy_from_slice(MAC_MAGIC);
+    payload[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
+        .copy_from_slice(&ciphertext_len.to_le_bytes());
+    payload[1 + MAC_MAGIC.len() + 8..].copy_from_slice(tag);
     write_private_atomic(&chunk_mac_path(path), &payload)
 }
 
@@ -705,23 +706,21 @@ fn verify_chunk_mac(
 
 fn decrypt_v2_with_mac(
     path: &Path,
-    data: &Zeroizing<Vec<u8>>,
+    mut data: Zeroizing<Vec<u8>>,
     enc_key: &[u8; TAB_KEY_LEN],
     mac_key: &[u8; 32],
     session: &str,
     tab_id: u64,
     chunk_id: u64,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
-    let auth_len = verify_chunk_mac(path, data, mac_key, session, tab_id, chunk_id)?;
-    let header = &data[..CHUNK_HEADER_LEN];
-    let iv = &header[1 + SCROLLBACK_FILE_MAGIC.len()..CHUNK_HEADER_LEN];
-    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, iv)
+    let auth_len = verify_chunk_mac(path, &data, mac_key, session, tab_id, chunk_id)?;
+    let mut iv = [0u8; CHUNK_IV_LEN];
+    iv.copy_from_slice(&data[1 + SCROLLBACK_FILE_MAGIC.len()..CHUNK_HEADER_LEN]);
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, &iv)
         .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
-    let mut ciphertext = Zeroizing::new(
-        data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + auth_len].to_vec(),
-    );
-    cipher.apply_keystream(&mut ciphertext);
-    let decoder = zstd::stream::Decoder::new(ciphertext.as_slice()).map_err(|err| {
+    let ciphertext = &mut data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + auth_len];
+    cipher.apply_keystream(ciphertext);
+    let decoder = zstd::stream::Decoder::new(&*ciphertext).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("scrollback chunk decode failed: {err}"),
@@ -761,6 +760,18 @@ fn decrypt_v2_with_mac(
     Ok(out)
 }
 
+fn load_chunk_plaintext_with_keys(
+    path: &Path,
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let data = read_chunk_envelope(path)?;
+    decrypt_v2_with_mac(path, data, enc_key, mac_key, session, tab_id, chunk_id)
+}
+
 /// Decrypt and zstd-decompress an entire chunk file.
 pub fn load_chunk_plaintext(
     path: &Path,
@@ -769,10 +780,9 @@ pub fn load_chunk_plaintext(
     tab_id: u64,
     chunk_id: u64,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
-    let data = read_chunk_envelope(path)?;
     let enc_key = derive_tab_key(master, session, tab_id);
     let mac_key = derive_tab_mac_key(master, session, tab_id);
-    decrypt_v2_with_mac(path, &data, &enc_key, &mac_key, session, tab_id, chunk_id)
+    load_chunk_plaintext_with_keys(path, &enc_key, &mac_key, session, tab_id, chunk_id)
 }
 
 fn create_private_dir_all(path: &Path) -> io::Result<()> {
@@ -934,29 +944,7 @@ fn prune_old_chunks_impl(state_home: &Path, session: &str, tab_id: u64, max_byte
 }
 
 /// Remove chunks older than the newest chunks needed for the restore byte budget.
-pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, _master: &MasterKey) {
-    prune_old_chunks_impl(state_home, session, tab_id, SCROLLBACK_RESTORE_MAX_BYTES);
-}
-
-/// Same as [`prune_old_chunks`] using an already-derived per-tab key.
-pub fn prune_old_chunks_with_key(
-    state_home: &Path,
-    session: &str,
-    tab_id: u64,
-    _master: &MasterKey,
-    max_bytes: usize,
-) {
-    prune_old_chunks_impl(state_home, session, tab_id, max_bytes);
-}
-
-pub fn prune_old_chunks_with_keys(
-    state_home: &Path,
-    session: &str,
-    tab_id: u64,
-    _enc_key: &[u8; TAB_KEY_LEN],
-    _mac_key: &[u8; 32],
-    max_bytes: usize,
-) {
+pub fn prune_old_chunks(state_home: &Path, session: &str, tab_id: u64, max_bytes: usize) {
     prune_old_chunks_impl(state_home, session, tab_id, max_bytes);
 }
 
@@ -1005,13 +993,17 @@ pub fn load_tab_history_within_limit(
             };
         }
     };
+    let enc_key = derive_tab_key(master, session, tab_id);
+    let mac_key = derive_tab_mac_key(master, session, tab_id);
     let max_chunk_id = chunks.last().map_or(0, |(id, _)| *id);
     let mut selected: Vec<(u64, Zeroizing<Vec<u8>>)> = Vec::new();
     let mut failed_chunk_ids = Vec::new();
     let mut total = 0usize;
 
     for (id, path) in chunks.into_iter().rev() {
-        let bytes = match load_chunk_plaintext(&path, master, session, tab_id, id) {
+        let bytes = match load_chunk_plaintext_with_keys(
+            &path, &enc_key, &mac_key, session, tab_id, id,
+        ) {
             Ok(bytes) => bytes,
             Err(_) => {
                 failed_chunk_ids.push(id);
@@ -1038,10 +1030,15 @@ pub fn load_tab_history_within_limit(
 
     selected.reverse();
     let loaded_chunk_ids = selected.iter().map(|(id, _)| *id).collect();
-    let mut bytes = Zeroizing::new(Vec::with_capacity(total));
-    for (_, chunk) in selected {
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = if selected.len() == 1 {
+        selected.pop().expect("single chunk").1
+    } else {
+        let mut combined = Zeroizing::new(Vec::with_capacity(total));
+        for (_, chunk) in selected {
+            combined.extend_from_slice(&chunk);
+        }
+        combined
+    };
     LoadedHistory {
         bytes,
         loaded_bytes: total,

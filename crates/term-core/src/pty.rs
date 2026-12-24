@@ -3,7 +3,6 @@
 //! and cross-platform (Linux/macOS) process CWD & process name queries.
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -120,30 +119,11 @@ impl PtySession {
             cmd.env(k, v);
         }
 
-        let slave_fd = pty.slave.into_raw_fd();
-        // SAFETY: `slave_fd` is a valid open PTY slave descriptor; dup'd for stdin/stdout/stderr
-        // and closed after `setsid` + `TIOCSCTTY` in `pre_exec`.
-        let (stdin_fd, stdout_fd, stderr_fd) = unsafe {
-            let s1 = libc::dup(slave_fd);
-            let s2 = libc::dup(slave_fd);
-            if s1 < 0 || s2 < 0 {
-                let err = io::Error::last_os_error();
-                if s1 >= 0 {
-                    libc::close(s1);
-                }
-                if s2 >= 0 {
-                    libc::close(s2);
-                }
-                libc::close(slave_fd);
-                return Err(PtyError::Config(err));
-            }
-            (
-                Stdio::from_raw_fd(slave_fd),
-                Stdio::from_raw_fd(s1),
-                Stdio::from_raw_fd(s2),
-            )
-        };
-        cmd.stdin(stdin_fd).stdout(stdout_fd).stderr(stderr_fd);
+        let s1 = pty.slave.try_clone().map_err(PtyError::Config)?;
+        let s2 = pty.slave.try_clone().map_err(PtyError::Config)?;
+        cmd.stdin(Stdio::from(pty.slave))
+            .stdout(Stdio::from(s1))
+            .stderr(Stdio::from(s2));
 
         // SAFETY: Only async-signal-safe syscalls (`setsid`, `ioctl`, `signal`) are called.
         unsafe {
@@ -220,11 +200,7 @@ impl PtySession {
 
     /// Duplicate the master FD (with `FD_CLOEXEC`) for a dedicated reader thread.
     pub fn try_clone_master(&self) -> io::Result<OwnedFd> {
-        let dup_fd = unsafe { libc::fcntl(self.master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
+        self.master.try_clone()
     }
 
     #[inline]
@@ -413,6 +389,9 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
             Err(err) => return Err(err.into()),
         };
         let mut fd_flags = FdFlag::from_bits_truncate(flags);
+        if fd_flags.contains(FdFlag::FD_CLOEXEC) == cloexec {
+            return Ok(());
+        }
         fd_flags.set(FdFlag::FD_CLOEXEC, cloexec);
         match fcntl(fd, FcntlArg::F_SETFD(fd_flags)) {
             Ok(_) => return Ok(()),
@@ -430,6 +409,9 @@ pub(crate) fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
             Err(err) => return Err(err.into()),
         };
         let mut oflags = OFlag::from_bits_truncate(flags);
+        if oflags.contains(OFlag::O_NONBLOCK) == nonblocking {
+            return Ok(());
+        }
         oflags.set(OFlag::O_NONBLOCK, nonblocking);
         match fcntl(fd, FcntlArg::F_SETFL(oflags)) {
             Ok(_) => return Ok(()),
@@ -561,7 +543,6 @@ pub fn spawn_new_window_process() -> io::Result<()> {
     let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let _ = CString::new("fooltty");
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let _ = std::thread::Builder::new()

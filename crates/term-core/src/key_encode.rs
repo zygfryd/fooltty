@@ -209,17 +209,45 @@ fn encode_char(ch: char, mods: KeyMods) -> Vec<u8> {
 
 /// Encode pasted text, respecting `DECSET 2004` bracketed paste mode.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    const PASTE_START: &[u8] = b"\x1b[200~";
+    const PASTE_END: &[u8] = b"\x1b[201~";
+
+    let src = text.as_bytes();
+    let mut out = Vec::with_capacity(
+        src.len() + if bracketed { PASTE_START.len() + PASTE_END.len() } else { 0 },
+    );
     if bracketed {
-        // Strip any embedded bracketed-paste end sequences to prevent injection.
-        let safe = text.replace("\x1b[201~", "").replace("\r\n", "\r");
-        let mut out = Vec::with_capacity(safe.len() + 12);
-        out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(safe.as_bytes());
-        out.extend_from_slice(b"\x1b[201~");
-        out
+        out.extend_from_slice(PASTE_START);
+        let mut i = 0;
+        while i < src.len() {
+            if src[i] == 0x1b && src[i..].starts_with(PASTE_END) {
+                // Strip any embedded bracketed-paste end sequences to prevent injection.
+                i += PASTE_END.len();
+            } else if src[i] == b'\r' && src.get(i + 1) == Some(&b'\n') {
+                out.push(b'\r');
+                i += 2;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        }
+        out.extend_from_slice(PASTE_END);
     } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        let mut i = 0;
+        while i < src.len() {
+            if src[i] == b'\r' && src.get(i + 1) == Some(&b'\n') {
+                out.push(b'\r');
+                i += 2;
+            } else if src[i] == b'\n' {
+                out.push(b'\r');
+                i += 1;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        }
     }
+    out
 }
 
 /// Encode a mouse event for SGR (`DECSET 1006`) or legacy X10 mouse reporting.

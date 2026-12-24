@@ -2,27 +2,27 @@ use super::*;
 use crate::pty::PtySpawnConfig;
 use std::io::Read;
 
-fn wait_for_output(rx: &mpsc::Receiver<PtyMsg>, needle: &[u8], timeout: Duration) -> Vec<u8> {
+fn wait_for_output(io: &PtyIo, needle: &[u8], timeout: Duration) -> Vec<u8> {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     while Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(PtyMsg::Output(chunk)) => {
+        match io.try_recv() {
+            Some(PtyMsg::Output(chunk)) => {
                 out.extend_from_slice(&chunk);
+                io.recycle_buf(chunk);
                 if out.windows(needle.len()).any(|w| w == needle) {
                     break;
                 }
             }
-            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
         }
     }
     out
 }
 
 #[test]
-fn pty_writer_sends_input_through_reader_thread() {
+fn pty_io_sends_input_and_receives_output_through_reader_thread() {
     let pty = PtySession::spawn(&PtySpawnConfig {
         program: Some("/bin/sh".into()),
         args: vec![
@@ -32,63 +32,161 @@ fn pty_writer_sends_input_through_reader_thread() {
         ..PtySpawnConfig::default()
     })
     .expect("spawn shell");
-    let (rx, stop, handle, writer) = spawn_pty_reader(&pty, Arc::new(|| {}));
-    assert!(writer.send(&pty, b"hello writer\n"));
+    let mut io = PtyIo::spawn(&pty, Arc::new(|| {}));
+    assert!(io.send(&pty, b"hello writer\n"));
 
-    let out = wait_for_output(&rx, b"GOT:hello writer", Duration::from_secs(3));
+    let out = wait_for_output(&io, b"GOT:hello writer", Duration::from_secs(3));
     assert!(
         String::from_utf8_lossy(&out).contains("GOT:hello writer"),
         "unexpected PTY output: {:?}",
         String::from_utf8_lossy(&out)
     );
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = handle.join();
-    drop(writer);
-    drop(pty);
+    io.stop();
 }
 
 #[test]
-fn pty_writer_queues_remains_on_full_pty_and_flushes_nonblocking() {
+fn pty_io_stop_wakes_reader_thread_immediately() {
+    let pty = PtySession::spawn(&PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "sleep 5".into()],
+        ..PtySpawnConfig::default()
+    })
+    .expect("spawn sleeper");
+    let mut io = PtyIo::spawn(&pty, Arc::new(|| {}));
+    thread::sleep(Duration::from_millis(10));
+    let started = Instant::now();
+    io.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(25),
+        "expected fast stop() wake, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn output_queue_recycles_and_zeroizes_buffers() {
+    let q = PtyOutputQueue::new();
+    let mut buf = q.take_read_buf();
+    let ptr = buf.as_ptr();
+    buf.extend_from_slice(b"sensitive data");
+    let cap = buf.capacity();
+    assert!(cap >= PTY_READ_CHUNK_BYTES);
+    q.push_output(buf);
+
+    let Some(PtyMsg::Output(received)) = q.try_recv(None) else {
+        panic!("expected output chunk");
+    };
+    assert_eq!(received.as_slice(), b"sensitive data");
+    assert_eq!(received.as_ptr(), ptr);
+    q.recycle_read_buf(received);
+
+    let reused = q.take_read_buf();
+    assert_eq!(reused.as_ptr(), ptr);
+    assert!(reused.is_empty());
+    assert!(reused.capacity() >= PTY_READ_CHUNK_BYTES);
+    // Verify recycled spare capacity was zeroized.
+    let spare = unsafe { std::slice::from_raw_parts(reused.as_ptr(), 14) };
+    assert!(spare.iter().all(|&b| b == 0), "recycled buffer must be zeroized");
+}
+
+#[test]
+fn output_queue_pauses_and_resumes_for_backpressure_and_reports_exit_once() {
+    let q = PtyOutputQueue::new();
+    let big = Zeroizing::new(vec![b'a'; MAX_PTY_READ_QUEUE_BYTES]);
+    q.push_output(big);
+    assert!(q.is_read_paused());
+
+    q.mark_exited();
+    let Some(PtyMsg::Output(chunk)) = q.try_recv(None) else {
+        panic!("expected queued output before exit");
+    };
+    assert_eq!(chunk.len(), MAX_PTY_READ_QUEUE_BYTES);
+    assert!(!q.is_read_paused());
+
+    assert!(matches!(q.try_recv(None), Some(PtyMsg::Exited)));
+    assert!(q.try_recv(None).is_none(), "Exited must be reported only once");
+}
+
+#[test]
+fn pty_io_queues_remains_on_full_pty_and_flushes_nonblocking() {
     let pty = PtySession::spawn(&PtySpawnConfig {
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), "sleep 1".into()],
         ..PtySpawnConfig::default()
     })
     .expect("spawn shell");
-    let queue = Arc::new(PtyWriteQueue::new().unwrap());
-    let writer = PtyWriter { queue: Arc::clone(&queue) };
+    let (io, _sender) = PtyIo::new_test();
 
     let payload = vec![b'x'; 1024 * 1024];
-    assert!(writer.send(&pty, &payload));
-    let pending = writer.take_pending_bytes();
+    assert!(io.send(&pty, &payload));
+    let pending = io.take_pending_bytes();
     assert!(!pending.is_empty(), "full PTY should queue the unwritten tail");
     assert!(payload.ends_with(&pending));
-    assert!(writer.pending_elapsed().is_none());
+    assert!(io.pending_elapsed().is_none());
 
     {
-        let mut state = queue.state.lock().unwrap();
-        state.chunks.push_back(QueuedChunk {
-            data: Zeroizing::new(b"abc".to_vec()),
-            offset: 0,
-        });
-        state.queued_bytes = 3;
-        state.pending_since = Some(Instant::now());
+        let mut state = io.write_queue.state.lock().unwrap();
+        io.write_queue
+            .push_locked(&mut state, Zeroizing::new(b"abc".to_vec()), 0);
     }
-    assert!(writer.pending_elapsed().is_some());
-    assert!(writer.pending_remaining(Duration::from_secs(10)).is_some());
+    assert!(io.pending_elapsed().is_some());
+    assert!(io.pending_remaining(Duration::from_secs(10)).is_some());
     let fresh_pty = PtySession::spawn(&PtySpawnConfig {
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), "sleep 1".into()],
         ..PtySpawnConfig::default()
     })
     .expect("spawn fresh shell");
-    writer.flush_nonblocking(&fresh_pty);
+    io.flush_nonblocking(&fresh_pty);
     // Fresh PTY input buffer accepts these bytes, so the queue drains immediately.
-    assert!(writer.pending_elapsed().is_none());
-    drop(fresh_pty);
-    drop(writer);
-    drop(pty);
+    assert!(io.pending_elapsed().is_none());
+}
+
+#[test]
+fn send_owned_reuses_allocation_and_zeroizes_written_prefix_on_partial_write() {
+    let pty = PtySession::spawn(&PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "sleep 1".into()],
+        ..PtySpawnConfig::default()
+    })
+    .expect("spawn shell");
+    let (io, _sender) = PtyIo::new_test();
+
+    // Moderate buffer (<= 256 KiB): partial write keeps the same allocation with offset > 0
+    // and zeroizes the already-written prefix.
+    let buf = Zeroizing::new(vec![b'z'; 128 * 1024]);
+    let ptr = buf.as_ptr();
+    assert!(io.send_owned(&pty, buf));
+    {
+        let state = io.write_queue.state.lock().unwrap();
+        assert_eq!(state.chunks.len(), 1);
+        let chunk = &state.chunks[0];
+        assert!(chunk.offset > 0, "expected partial direct write before WouldBlock");
+        assert_eq!(chunk.data.as_ptr(), ptr, "expected zero-copy handoff into write queue");
+        assert!(
+            chunk.data[..chunk.offset].iter().all(|&b| b == 0),
+            "written prefix must be zeroized"
+        );
+    }
+    let taken = io.take_pending_bytes();
+    assert!(!taken.is_empty());
+    assert!(taken.iter().all(|&b| b == b'z'));
+}
+
+#[test]
+fn take_pending_bytes_moves_single_zero_offset_chunk_without_copy() {
+    let queue = PtyWriteQueue::new().unwrap();
+    let payload = Zeroizing::new(b"move-me-without-copy".to_vec());
+    let ptr = payload.as_ptr();
+    {
+        let mut state = queue.state.lock().unwrap();
+        assert!(queue.push_locked(&mut state, payload, 0));
+    }
+    let taken = queue.take_pending_bytes();
+    assert_eq!(taken.as_ptr(), ptr);
+    assert_eq!(taken, b"move-me-without-copy");
+    assert!(!queue.has_queued.load(Ordering::Acquire));
 }
 
 #[test]
@@ -96,15 +194,8 @@ fn write_queue_drains_chunks_in_order_and_wakes_reader() {
     let queue = PtyWriteQueue::new().unwrap();
     {
         let mut state = queue.state.lock().unwrap();
-        state.chunks.push_back(QueuedChunk {
-            data: Zeroizing::new(b"hello ".to_vec()),
-            offset: 0,
-        });
-        state.chunks.push_back(QueuedChunk {
-            data: Zeroizing::new(b"world".to_vec()),
-            offset: 0,
-        });
-        state.queued_bytes = 11;
+        queue.push_locked(&mut state, Zeroizing::new(b"hello ".to_vec()), 0);
+        queue.push_locked(&mut state, Zeroizing::new(b"world".to_vec()), 0);
     }
     queue.signal_wake();
     let mut wake_buf = [0u8; 1];
@@ -129,6 +220,7 @@ fn write_queue_drains_chunks_in_order_and_wakes_reader() {
     let state = queue.state.lock().unwrap();
     assert_eq!(state.queued_bytes, 0);
     assert!(state.chunks.is_empty());
+    assert!(!queue.has_queued.load(Ordering::Acquire));
 }
 
 #[test]
@@ -137,11 +229,7 @@ fn write_queue_tracks_stall_time_until_drained() {
     assert!(queue.pending_elapsed().is_none());
     {
         let mut state = queue.state.lock().unwrap();
-        state.chunks.push_back(QueuedChunk {
-            data: Zeroizing::new(b"x".to_vec()),
-            offset: 0,
-        });
-        state.queued_bytes = 1;
+        queue.push_locked(&mut state, Zeroizing::new(b"x".to_vec()), 0);
         state.pending_since = Some(Instant::now() - Duration::from_millis(600));
     }
     assert!(queue.pending_elapsed().unwrap() >= Duration::from_millis(500));
@@ -154,12 +242,7 @@ fn write_queue_tracks_stall_time_until_drained() {
 
     {
         let mut state = queue.state.lock().unwrap();
-        state.chunks.push_back(QueuedChunk {
-            data: Zeroizing::new(b"abcdef".to_vec()),
-            offset: 2,
-        });
-        state.queued_bytes = 4;
-        state.pending_since = Some(Instant::now());
+        queue.push_locked(&mut state, Zeroizing::new(b"abcdef".to_vec()), 2);
     }
     assert_eq!(queue.take_pending_bytes(), b"cdef");
     assert!(queue.pending_elapsed().is_none());

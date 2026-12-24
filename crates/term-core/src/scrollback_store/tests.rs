@@ -388,13 +388,11 @@ fn prune_preserves_history_around_corrupt_chunks() {
     let master = MasterKey::from_bytes([0x24; 32]);
     let session = "work";
     let tab_id = 2;
-    let key = derive_tab_key(&master, session, tab_id);
-    let mac_key = derive_tab_mac_key(&master, session, tab_id);
     let dir = tab_history_dir_in(&base, session, tab_id);
     fs::create_dir_all(&dir).unwrap();
     write_chunk(&dir.join("1.6.fthy"), &master, session, tab_id, 1, &[b"aaaaaa"]);
     write_chunk(&dir.join("2.6.fthy"), &master, session, tab_id, 2, &[b"bbbbbb"]);
-    prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 6);
+    prune_old_chunks(&base, session, tab_id, 6);
     let remaining: Vec<u64> = list_chunks_in(&base, session, tab_id)
         .into_iter()
         .map(|(id, _)| id)
@@ -403,7 +401,7 @@ fn prune_preserves_history_around_corrupt_chunks() {
 
     write_chunk(&dir.join("3.6.fthy"), &master, session, tab_id, 3, &[b"cccccc"]);
     fs::write(dir.join("4.fthy"), b"corrupt").unwrap();
-    prune_old_chunks_with_keys(&base, session, tab_id, &key, &mac_key, 18);
+    prune_old_chunks(&base, session, tab_id, 18);
     assert!(!dir.join("1.6.fthy").exists());
     assert!(dir.join("2.6.fthy").exists());
     assert!(dir.join("3.6.fthy").exists());
@@ -440,7 +438,7 @@ fn prune_uses_finalized_filename_size_without_decrypting() {
     write_chunk_mac(&path1, 0, &[0; 32]).unwrap();
     write_chunk_mac(&path2, 0, &[0; 32]).unwrap();
 
-    prune_old_chunks_with_keys(&base, "work", 2, &[0; 16], &[0; 32], 60);
+    prune_old_chunks(&base, "work", 2, 60);
     let ids: Vec<u64> = list_chunks_in(&base, "work", 2)
         .into_iter()
         .map(|(id, _)| id)

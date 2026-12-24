@@ -2,27 +2,22 @@
 
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::TextEdit;
 use term_core::askpass::{AskpassTabBinding, TabAskpassQueue};
 use term_core::process_info::{CallerAttribution, inspect_termios_foreground_caller};
 use term_core::pty::PtySession;
-use term_core::pty_io::{PtyMsg, PtyWriter};
+use term_core::pty_io::{PtyIo, PtyMsg};
 use term_core::ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
 use term_core::terminal::TerminalEngine;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// OS/process resources attached to a tab when it is created or restored.
 pub struct TabRuntime {
     pub pty: Option<PtySession>,
-    pub pty_rx: Option<mpsc::Receiver<PtyMsg>>,
-    pub pty_stop: Option<Arc<AtomicBool>>,
-    pub pty_thread: Option<JoinHandle<()>>,
-    pub pty_writer: Option<PtyWriter>,
+    pub pty_io: Option<PtyIo>,
     pub ssh_proxy: Option<TabSshAgentProxy>,
     pub askpass_token: String,
     pub fallback_title: String,
@@ -32,10 +27,7 @@ impl Default for TabRuntime {
     fn default() -> Self {
         Self {
             pty: None,
-            pty_rx: None,
-            pty_stop: None,
-            pty_thread: None,
-            pty_writer: None,
+            pty_io: None,
             ssh_proxy: None,
             askpass_token: String::new(),
             fallback_title: "shell".into(),
@@ -48,16 +40,15 @@ pub struct TabState {
     pub id: u64,
     pub engine: TerminalEngine,
     pub pty: Option<PtySession>,
-    pub pty_rx: Option<mpsc::Receiver<PtyMsg>>,
-    pub pty_stop: Option<Arc<AtomicBool>>,
-    pub pty_thread: Option<JoinHandle<()>>,
-    pub(crate) pty_writer: Option<PtyWriter>,
+    pub pty_io: Option<PtyIo>,
     pub pty_write_stall_active: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub ssh_proxy: Option<TabSshAgentProxy>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub askpass_token: String,
     pub fallback_title: String,
+    pub(crate) last_fallback_pgrp: Option<i32>,
+    pub(crate) last_fallback_title_secs: f64,
     pub bell_unread: bool,
     pub termios_password_active: bool,
     pub termios_dismissed: bool,
@@ -78,14 +69,13 @@ impl TabState {
             id,
             engine,
             pty: runtime.pty,
-            pty_rx: runtime.pty_rx,
-            pty_stop: runtime.pty_stop,
-            pty_thread: runtime.pty_thread,
-            pty_writer: runtime.pty_writer,
+            pty_io: runtime.pty_io,
             pty_write_stall_active: false,
             ssh_proxy: runtime.ssh_proxy,
             askpass_token: runtime.askpass_token,
             fallback_title: runtime.fallback_title,
+            last_fallback_pgrp: None,
+            last_fallback_title_secs: f64::NEG_INFINITY,
             bell_unread: false,
             termios_password_active: false,
             termios_dismissed: false,
@@ -102,17 +92,17 @@ impl TabState {
     }
 
     /// Display title: OSC 0/2 title, falling back to foreground/shell process name.
-    pub fn display_title(&self) -> String {
+    pub fn display_title(&self) -> &str {
         if let Some(t) = self.engine.title() {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return trimmed;
             }
         }
         if !self.fallback_title.is_empty() {
-            return self.fallback_title.clone();
+            return &self.fallback_title;
         }
-        "shell".to_string()
+        "shell"
     }
 
     /// Whether the tab currently displays the key status icon in the sidebar (Sections 2, 7, 8).
@@ -138,8 +128,19 @@ impl TabState {
         if bytes.is_empty() {
             return;
         }
-        if let (Some(pty), Some(writer)) = (&self.pty, &self.pty_writer) {
-            let _ = writer.send(pty, bytes);
+        if let (Some(pty), Some(io)) = (&self.pty, &self.pty_io) {
+            let _ = io.send(pty, bytes);
+        }
+    }
+
+    /// Queue an owned byte buffer for this tab's PTY master without copying when buffered.
+    pub fn write_pty_owned(&self, bytes: impl Into<Zeroizing<Vec<u8>>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
+        if let (Some(pty), Some(io)) = (&self.pty, &self.pty_io) {
+            let _ = io.send_owned(pty, bytes);
         }
     }
 
@@ -150,21 +151,21 @@ impl TabState {
     }
 
     pub fn pty_write_stalled(&self, threshold: Duration) -> bool {
-        self.pty_writer.as_ref().is_some_and(|writer| {
-            writer.pending_elapsed().is_some_and(|elapsed| elapsed >= threshold)
+        self.pty_io.as_ref().is_some_and(|io| {
+            io.pending_elapsed().is_some_and(|elapsed| elapsed >= threshold)
         })
     }
 
     pub fn pty_write_stall_remaining(&self, threshold: Duration) -> Option<Duration> {
-        self.pty_writer
+        self.pty_io
             .as_ref()
-            .and_then(|writer| writer.pending_remaining(threshold))
+            .and_then(|io| io.pending_remaining(threshold))
     }
 
     pub fn take_pending_pty_writes(&self) -> Vec<u8> {
-        self.pty_writer
+        self.pty_io
             .as_ref()
-            .map_or_else(Vec::new, PtyWriter::take_pending_bytes)
+            .map_or_else(Vec::new, PtyIo::take_pending_bytes)
     }
 
     /// Reactively probe PTY `termios` state (`!ECHO && ICANON` in primary buffer) for local
@@ -243,36 +244,40 @@ impl TabState {
     }
 
     /// Stop the PTY reader thread cleanly without closing the underlying PTY master FD
-    /// (used prior to Linux `execve` live restart).
-    /// Stop the PTY reader thread, draining any already-queued output chunks into the engine.
-    pub fn stop_reader_thread(&mut self) -> Vec<Vec<u8>> {
-        if let Some(stop) = self.pty_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        if let Some(h) = self.pty_thread.take() {
-            let _ = h.join();
-        }
-        self.flush_pending_pty_writes();
+    /// or dropping pending writes (used prior to Linux `execve` live restart).
+    pub fn stop_reader_thread(&mut self) -> Vec<Zeroizing<Vec<u8>>> {
         let mut drained = Vec::new();
-        if let Some(rx) = self.pty_rx.take() {
-            while let Ok(msg) = rx.try_recv() {
+        let mut pty_writes = Vec::new();
+        let mut had_io = false;
+        if let Some(io) = &mut self.pty_io {
+            had_io = true;
+            io.stop();
+            if let Some(pty) = &self.pty {
+                io.flush_nonblocking(pty);
+            }
+            while let Some(msg) = io.try_recv() {
                 if let PtyMsg::Output(chunk) = msg {
                     let events = self.engine.feed(&chunk);
-                    for reply in events.pty_writes {
-                        self.write_pty(&reply);
+                    if !events.pty_writes.is_empty() {
+                        pty_writes.extend(events.pty_writes);
                     }
                     drained.push(chunk);
                 }
             }
-            self.refresh_termios_state();
         }
-        self.flush_pending_pty_writes();
+        if had_io {
+            for reply in pty_writes {
+                self.write_pty_owned(reply);
+            }
+            self.refresh_termios_state();
+            self.flush_pending_pty_writes();
+        }
         drained
     }
 
     fn flush_pending_pty_writes(&self) {
-        if let (Some(pty), Some(writer)) = (&self.pty, &self.pty_writer) {
-            writer.flush_nonblocking(pty);
+        if let (Some(pty), Some(io)) = (&self.pty, &self.pty_io) {
+            io.flush_nonblocking(pty);
         }
     }
 
@@ -287,10 +292,7 @@ impl TabState {
 impl Drop for TabState {
     fn drop(&mut self) {
         self.cancel_inflight_modals();
-        let mut drained = self.stop_reader_thread();
-        for chunk in &mut drained {
-            chunk.zeroize();
-        }
+        let _ = self.stop_reader_thread();
     }
 }
 

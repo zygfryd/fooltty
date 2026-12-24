@@ -3,7 +3,7 @@ use crate::fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
 use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 use rune::text::TextSystem;
 use rune::{Cx, El, Env, Runtime, col, grid};
-use term_core::terminal::TerminalEngine;
+use term_core::terminal::{GridPos, TerminalEngine};
 
 struct RenderTestState {
     engine: TerminalEngine,
@@ -215,4 +215,24 @@ fn long_line_text_cursor_and_powerline_stay_aligned_across_scales() {
             caret.rect[0]
         );
     }
+}
+
+#[test]
+fn build_grid_rows_from_engine_matches_snapshot_and_coalesces_spans() {
+    let mut engine = TerminalEngine::new(24, 2);
+    engine.feed(b"\x1b[1;31mhello\x1b[0m \x1b[32mworld\x1b[0m");
+    let m = CellMetrics::measure(1.0);
+    let overlay = GridOverlay::default();
+    let snap = engine.snapshot_rows(0, 2);
+    let from_snap = build_grid_rows(&snap, m, 1.0, &overlay);
+    let from_engine = build_grid_rows_from_engine(&engine, 0, 2, m, 1.0, &overlay);
+    assert_eq!(from_snap.len(), from_engine.len());
+    assert_eq!(from_snap[0].text(), from_engine[0].text());
+    // "hello" (bold+red) and "world" (green) should coalesce into 2 spans total.
+    assert_eq!(from_engine[0].spans().len(), 2);
+    assert_eq!(from_snap[0].spans().len(), 2);
+    assert_eq!(from_engine[0].spans()[0].start, 0);
+    assert_eq!(from_engine[0].spans()[0].end, 5);
+    assert_eq!(from_engine[0].spans()[1].start, 6);
+    assert_eq!(from_engine[0].spans()[1].end, 11);
 }

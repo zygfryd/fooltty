@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use rune::{Color, GridRow, Link, Shape, Span, TextDecoration, TextStyle};
 use term_core::terminal::{
-    GridPos, RenderCell, RenderRow, RgbColor, SearchMatch, TermCursorShape, TextSelection,
-    UnderlineStyle,
+    CellLink, CellView, RenderRow, RgbColor, SearchMatch, TermCursorShape, TerminalEngine,
+    TextSelection, UnderlineStyle,
 };
 
 use crate::fonts::{CellMetrics, terminal_text_style};
@@ -97,7 +97,41 @@ impl<'a> Default for GridOverlay<'a> {
     }
 }
 
+/// Build `Vec<Rc<GridRow>>` directly from `TerminalEngine` without intermediate row/cell cloning.
+pub fn build_grid_rows_from_engine(
+    engine: &TerminalEngine,
+    start_line: i32,
+    count: usize,
+    metrics: CellMetrics,
+    scale: f32,
+    overlay: &GridOverlay<'_>,
+) -> Vec<Rc<GridRow>> {
+    let base_style = terminal_text_style();
+    let default_fg = rgb_to_color(engine.palette().fg);
+    let mut out = Vec::with_capacity(count);
+
+    for row in engine.render_rows(start_line, count) {
+        let grid_line = row.grid_line();
+        let row_matches = matches_for_line(overlay.search_matches, grid_line);
+        out.push(Rc::new(build_single_row(
+            grid_line,
+            row.cols(),
+            row.wraps(),
+            row.has_wrap_spacer(),
+            row.cells(),
+            metrics,
+            scale,
+            base_style,
+            default_fg,
+            overlay,
+            row_matches,
+        )));
+    }
+    out
+}
+
 /// Build `Vec<Rc<GridRow>>` from a slice of `RenderRow`s with exact pixel-fitted geometry.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_grid_rows(
     rows: &[RenderRow],
     metrics: CellMetrics,
@@ -110,8 +144,28 @@ pub fn build_grid_rows(
 
     for row in rows {
         let row_matches = matches_for_line(overlay.search_matches, row.grid_line);
+        let cells = row.cells.iter().map(|cell| CellView {
+            ch: cell.ch,
+            zerowidth: cell.zerowidth.as_slice(),
+            fg: cell.fg,
+            bg: cell.bg,
+            bold: cell.bold,
+            italic: cell.italic,
+            dim: cell.dim,
+            hidden: cell.hidden,
+            strikeout: cell.strikeout,
+            underline: cell.underline,
+            wide: cell.wide,
+            wide_spacer: cell.wide_spacer,
+            leading_wide_spacer: cell.leading_wide_spacer,
+            hyperlink: cell.hyperlink.as_deref().map(CellLink::Borrowed),
+        });
         out.push(Rc::new(build_single_row(
-            row,
+            row.grid_line,
+            row.cells.len(),
+            row.wraps,
+            row.has_wrap_spacer,
+            cells,
             metrics,
             scale,
             base_style,
@@ -130,8 +184,45 @@ fn matches_for_line(matches: &[SearchMatch], line: i32) -> &[SearchMatch] {
     if lo < hi { &matches[lo..hi] } else { &[] }
 }
 
-fn build_single_row(
-    row: &RenderRow,
+fn line_col_bounds(grid_line: i32, cols: usize, start_line: i32, start_col: usize, end_line: i32, end_col: usize) -> Option<(usize, usize)> {
+    if cols == 0 || grid_line < start_line || grid_line > end_line {
+        return None;
+    }
+    let last_col = cols - 1;
+    let c0 = if grid_line == start_line { start_col } else { 0 };
+    let c1 = if grid_line == end_line { end_col.min(last_col) } else { last_col };
+    (c0 <= c1).then_some((c0, c1))
+}
+
+#[derive(Clone, Copy)]
+struct PendingSpan {
+    start: usize,
+    end: usize,
+    fg: Color,
+    bold: bool,
+    italic: bool,
+}
+
+impl PendingSpan {
+    fn flush(self, out: &mut Vec<Span>) {
+        let mut sp = Span::new(self.start, self.end).color(self.fg);
+        if self.bold {
+            sp = sp.bold();
+        }
+        if self.italic {
+            sp = sp.italic();
+        }
+        out.push(sp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_row<'a>(
+    grid_line: i32,
+    cols: usize,
+    wraps: bool,
+    has_wrap_spacer: bool,
+    cells: impl Iterator<Item = CellView<'a>>,
     metrics: CellMetrics,
     scale: f32,
     base_style: TextStyle,
@@ -139,7 +230,6 @@ fn build_single_row(
     overlay: &GridOverlay<'_>,
     row_matches: &[SearchMatch],
 ) -> GridRow {
-    let cols = row.cells.len();
     let mut line_text = String::with_capacity(cols + 16);
     let mut reading_text: Option<String> = None;
     let mut spans: Vec<Span> = Vec::new();
@@ -150,34 +240,41 @@ fn build_single_row(
     let mut shape = Shape::new();
     let mut has_shape = false;
 
-    let active_match_span = overlay
+    let cursor_col = overlay
+        .cursor
+        .filter(|&(cline, _, _, _)| cline == grid_line)
+        .map(|(_, ccol, _, _)| usize::from(ccol));
+    let row_sel = overlay.selection.and_then(|sel| {
+        let (a, b) = sel.ordered();
+        line_col_bounds(grid_line, cols, a.line, a.col, b.line, b.col)
+    });
+    let row_active_match = overlay
         .active_match
         .and_then(|idx| overlay.search_matches.get(idx))
-        .copied();
+        .and_then(|m| line_col_bounds(grid_line, cols, m.start.line, m.start.col, m.end.line, m.end.col));
     let matched_cols = if row_matches.is_empty() || cols == 0 {
         None
     } else {
         let mut matched = vec![false; cols];
-        let last_col = cols - 1;
         for m in row_matches {
-            let start = if row.grid_line == m.start.line { m.start.col } else { 0 };
-            let end = if row.grid_line == m.end.line { m.end.col } else { last_col };
-            if start <= end && start < cols {
-                matched[start..=end.min(last_col)].fill(true);
+            if let Some((start, end)) =
+                line_col_bounds(grid_line, cols, m.start.line, m.start.col, m.end.line, m.end.col)
+            {
+                matched[start..=end].fill(true);
             }
         }
         Some(matched)
     };
 
     let mut cur_fill: Option<(u16, Color)> = None;
-    let mut active_link: Option<(usize, String)> = None;
+    let mut cur_span: Option<PendingSpan> = None;
+    let mut active_link: Option<(usize, CellLink<'a>)> = None;
     let mut cursor_bg: Option<RgbColor> = None;
 
-    for (col_idx, cell) in row.cells.iter().enumerate() {
-        let pos = GridPos::new(row.grid_line, col_idx);
-
-        let is_selected = overlay.selection.is_some_and(|s| s.contains(pos));
-        let is_active_match = active_match_span.is_some_and(|m| m.contains(pos));
+    for (col_idx, cell) in cells.enumerate() {
+        let is_selected = row_sel.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
+        let is_active_match =
+            row_active_match.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
         let is_search_match =
             !is_active_match && matched_cols.as_ref().is_some_and(|matched| matched[col_idx]);
 
@@ -195,9 +292,7 @@ fn build_single_row(
             (None, RgbColor::BLACK)
         };
 
-        if overlay.cursor.is_some_and(|(cline, ccol, _, _)| {
-            cline == row.grid_line && usize::from(ccol) == col_idx
-        }) {
+        if cursor_col == Some(col_idx) {
             cursor_bg = Some(bg_rgb);
         }
 
@@ -220,13 +315,15 @@ fn build_single_row(
         }
 
         let byte_start = line_text.len();
-        if cell.hyperlink.as_deref() != active_link.as_ref().map(|(_, u)| u.as_str()) {
-            if let Some((lstart, uri)) = active_link.take()
-                && byte_start > lstart {
-                    links.push(Link::new(lstart..byte_start, uri));
-                }
-            if let Some(uri) = &cell.hyperlink {
-                active_link = Some((byte_start, uri.clone()));
+        if cell.hyperlink.as_ref().map(CellLink::uri) != active_link.as_ref().map(|(_, u)| u.uri())
+        {
+            if let Some((lstart, link)) = active_link.take()
+                && byte_start > lstart
+            {
+                links.push(Link::new(lstart..byte_start, link.uri().to_owned()));
+            }
+            if let Some(link) = cell.hyperlink {
+                active_link = Some((byte_start, link));
             }
         }
 
@@ -255,7 +352,7 @@ fn build_single_row(
         if cell.wide || !cell.zerowidth.is_empty() {
             let mut content = String::with_capacity(8);
             content.push(cell.ch);
-            for &zw in &cell.zerowidth {
+            for &zw in cell.zerowidth {
                 content.push(zw);
             }
             let width = if cell.wide { 2 } else { 1 };
@@ -272,7 +369,13 @@ fn build_single_row(
             pinned.push((col_idx as u16, width, content, st, fg));
             line_text.push(' ');
             let byte_end = line_text.len();
-            push_cell_decorations(&mut decorations, cell, byte_start..byte_end, fg);
+            push_cell_decorations(
+                &mut decorations,
+                cell.underline,
+                cell.strikeout,
+                byte_start..byte_end,
+                fg,
+            );
             continue;
         }
 
@@ -285,55 +388,90 @@ fn build_single_row(
 
         let non_default_style = !colors_eq(fg, default_fg) || cell.bold || cell.italic;
         if ch != ' ' && non_default_style {
-            let mut sp = Span::new(byte_start, byte_end).color(fg);
-            if cell.bold {
-                sp = sp.bold();
+            match &mut cur_span {
+                Some(pending)
+                    if pending.end == byte_start
+                        && colors_eq(pending.fg, fg)
+                        && pending.bold == cell.bold
+                        && pending.italic == cell.italic =>
+                {
+                    pending.end = byte_end;
+                }
+                Some(pending) => {
+                    pending.flush(&mut spans);
+                    *pending = PendingSpan {
+                        start: byte_start,
+                        end: byte_end,
+                        fg,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                    };
+                }
+                None => {
+                    cur_span = Some(PendingSpan {
+                        start: byte_start,
+                        end: byte_end,
+                        fg,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                    });
+                }
             }
-            if cell.italic {
-                sp = sp.italic();
-            }
-            spans.push(sp);
+        } else if let Some(pending) = cur_span.take() {
+            pending.flush(&mut spans);
         }
 
-        push_cell_decorations(&mut decorations, cell, byte_start..byte_end, fg);
+        push_cell_decorations(
+            &mut decorations,
+            cell.underline,
+            cell.strikeout,
+            byte_start..byte_end,
+            fg,
+        );
     }
 
+    if let Some(pending) = cur_span.take() {
+        pending.flush(&mut spans);
+    }
     if let Some((start, c)) = cur_fill {
         fills.push((start, cols as u16, c));
     }
-    if let Some((lstart, uri)) = active_link.take() {
+    if let Some((lstart, link)) = active_link.take() {
         let end = line_text.len();
         if end > lstart {
-            links.push(Link::new(lstart..end, uri));
+            links.push(Link::new(lstart..end, link.uri().to_owned()));
         }
     }
 
     if let Some((cline, ccol, cshape, visible)) = overlay.cursor
-        && visible && cline == row.grid_line && usize::from(ccol) < cols {
-            let effective_shape =
-                if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
-            let mut border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
-            if !overlay.focused {
-                border_color.a = 0.45;
-            }
-            if draw_cursor_shape(
-                &mut shape,
-                ccol,
-                metrics,
-                scale,
-                effective_shape,
-                border_color,
-            ) {
-                has_shape = true;
-            }
+        && visible
+        && cline == grid_line
+        && usize::from(ccol) < cols
+    {
+        let effective_shape =
+            if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
+        let mut border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
+        if !overlay.focused {
+            border_color.a = 0.45;
         }
+        if draw_cursor_shape(
+            &mut shape,
+            ccol,
+            metrics,
+            scale,
+            effective_shape,
+            border_color,
+        ) {
+            has_shape = true;
+        }
+    }
 
     let mut grid_row = GridRow::new(line_text, spans, base_style)
         .color(default_fg)
-        .wraps(row.wraps)
+        .wraps(wraps)
         .byte_order(true);
 
-    if row.has_wrap_spacer {
+    if has_wrap_spacer {
         grid_row = grid_row.wrap_spacer();
     }
     if let Some(rt) = reading_text {
@@ -359,11 +497,12 @@ fn build_single_row(
 
 fn push_cell_decorations(
     out: &mut Vec<TextDecoration>,
-    cell: &RenderCell,
+    underline: UnderlineStyle,
+    strikeout: bool,
     range: std::ops::Range<usize>,
     fg: Color,
 ) {
-    match cell.underline {
+    match underline {
         UnderlineStyle::None => {}
         UnderlineStyle::Single => out.push(TextDecoration::underline(range.clone()).color(fg)),
         UnderlineStyle::Double => {
@@ -379,7 +518,7 @@ fn push_cell_decorations(
             out.push(TextDecoration::underline(range.clone()).dashed().color(fg));
         }
     }
-    if cell.strikeout {
+    if strikeout {
         out.push(TextDecoration::strikethrough(range).color(fg));
     }
 }

@@ -3,16 +3,18 @@ use super::*;
 #[test]
 fn pty_drain_pending_set_when_output_exceeds_frame_budget() {
     use crate::state::PtyMsg;
-    use std::sync::mpsc;
+    use term_core::pty_io::PtyIo;
+    use zeroize::Zeroizing;
 
     let mut state = AppState::new_headless_unlocked(80, 24);
-    let (tx, rx) = mpsc::channel();
-    state.tabs[0].pty_rx = Some(rx);
+    let (io, tx) = PtyIo::new_test();
+    state.tabs[0].pty_io = Some(io);
     // Exceed the 2 MiB per-frame byte budget with 3 MiB of queued PTY output.
     let pad = "x".repeat(64 * 1024);
     for i in 0..48 {
-        tx.send(PtyMsg::Output(format!("chunk-{i:03} {pad}\r\n").into_bytes()))
-            .unwrap();
+        tx.send(PtyMsg::Output(Zeroizing::new(
+            format!("chunk-{i:03} {pad}\r\n").into_bytes(),
+        )));
     }
 
     assert!(state.poll_background(1.0));

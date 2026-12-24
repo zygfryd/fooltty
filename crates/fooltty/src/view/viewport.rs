@@ -10,10 +10,10 @@ use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Transition, Tx,
     WheelEvent, col, el, grid,
 };
-use term_core::terminal::{RenderRow, TermCursorShape};
+use term_core::terminal::{TermCursorShape, TerminalEngine};
 
 use crate::fonts::CellMetrics;
-use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows};
+use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows_from_engine};
 use crate::input::{
     TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
     on_terminal_wheel,
@@ -61,7 +61,6 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
         if !split_active {
             // Single 100% live viewport
-            let snap = tab.engine.snapshot_rows(0, usize::from(total_rows));
             let overlay = GridOverlay {
                 selection,
                 search_matches,
@@ -75,7 +74,9 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let g = attach_pane_interactions(
                 pane_grid(
                     "live-grid",
-                    &snap,
+                    &tab.engine,
+                    0,
+                    pane_rows,
                     metrics,
                     scale,
                     &overlay,
@@ -93,7 +94,6 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let bottom_start = tab.engine.live_tail_start_line(bottom_rows);
 
             // Top ~75% anchored scrollback pane
-            let top_snap = tab.engine.snapshot_rows(top_start, top_rows);
             let top_overlay = GridOverlay {
                 selection,
                 search_matches,
@@ -104,7 +104,9 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let top_grid = attach_pane_interactions(
                 pane_grid(
                     "scrollback-grid",
-                    &top_snap,
+                    &tab.engine,
+                    top_start,
+                    top_rows,
                     metrics,
                     scale,
                     &top_overlay,
@@ -130,7 +132,6 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let divider = split_horizontal_divider(state, vh, top_h);
 
             // Bottom ~25% live tail pane (keeps latest output & cursor/prompt visible; zero SIGWINCH)
-            let bot_snap = tab.engine.snapshot_rows(bottom_start, bottom_rows);
             let cur_in_bottom = (cur_row as i32) >= bottom_start
                 && (cur_row as i32) < bottom_start + (bottom_rows as i32);
             let bot_overlay = GridOverlay {
@@ -149,7 +150,9 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let bot_grid = attach_pane_interactions(
                 pane_grid(
                     "live-tail-grid",
-                    &bot_snap,
+                    &tab.engine,
+                    bottom_start,
+                    bottom_rows,
                     metrics,
                     scale,
                     &bot_overlay,
@@ -193,17 +196,20 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn pane_grid(
     key: &'static str,
-    snap: &[RenderRow],
+    engine: &TerminalEngine,
+    start_line: i32,
+    row_count: usize,
     metrics: CellMetrics,
     scale: f32,
     overlay: &GridOverlay<'_>,
     full_height: bool,
     caret: Option<(u16, u16)>,
 ) -> El {
-    let cols = snap.first().map_or(2, |row| row.cells.len() as u16);
-    let rows = build_grid_rows(snap, metrics, scale, overlay);
+    let cols = engine.cols().max(2);
+    let rows = build_grid_rows_from_engine(engine, start_line, row_count, metrics, scale, overlay);
     let mut g = grid(cols, metrics.cell_w, metrics.cell_h, rows)
         .key(key)
         .w_full()

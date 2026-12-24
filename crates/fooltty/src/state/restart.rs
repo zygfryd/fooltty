@@ -13,7 +13,7 @@ use term_core::runtime::ensure_askpass_helper_script;
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::PtySession;
-use term_core::pty_io::spawn_pty_reader;
+use term_core::pty_io::PtyIo;
 use term_core::scrollback_store::{
     SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, adopt_inherited_session_lock,
     ensure_or_verify_session_verifier, list_session_tab_ids_in, load_tab_history_within_limit,
@@ -349,17 +349,15 @@ impl AppState {
                 _ => None,
             };
 
-            let (pty_rx, pty_stop, pty_thread, pty_writer, fallback_title) =
-                if let Some(ref p) = pty {
-                    let fb = p.fallback_title();
-                    let (rx, stop, handle, writer) =
-                        spawn_pty_reader(p, Arc::clone(&wake_fn));
-                    // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
-                    let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
-                    (Some(rx), Some(stop), Some(handle), Some(writer), fb)
-                } else {
-                    (None, None, None, None, "shell".into())
-                };
+            let (pty_io, fallback_title) = if let Some(ref p) = pty {
+                let fb = p.fallback_title();
+                let io = PtyIo::spawn(p, Arc::clone(&wake_fn));
+                // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
+                let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
+                (Some(io), fb)
+            } else {
+                (None, "shell".into())
+            };
 
             if let (Some(askpass), Some(p)) = (&self.askpass_server, &pty) {
                 askpass.register_tab(make_askpass_binding(
@@ -375,10 +373,7 @@ impl AppState {
                 engine,
                 TabRuntime {
                     pty,
-                    pty_rx,
-                    pty_stop,
-                    pty_thread,
-                    pty_writer,
+                    pty_io,
                     ssh_proxy,
                     askpass_token: st.askpass_token,
                     fallback_title,
@@ -387,7 +382,7 @@ impl AppState {
             tab.bell_unread = st.bell_unread;
             tab.scrollback_pending_prefix = Zeroizing::new(st.scrollback_prefix);
             if !pending_writes.is_empty() {
-                tab.write_pty(&pending_writes);
+                tab.write_pty_owned(pending_writes);
             }
             self.tabs.push(tab);
         }
@@ -635,20 +630,21 @@ impl AppState {
 fn snapshot_screen_text(engine: &TerminalEngine) -> String {
     let rows = engine.rows();
     let mut lines: Vec<String> = engine
-        .snapshot_rows(0, usize::from(rows))
-        .into_iter()
+        .render_rows(0, usize::from(rows))
         .map(|row| {
             let mut line = String::new();
-            for cell in &row.cells {
+            for cell in row.cells() {
                 if cell.wide_spacer || cell.leading_wide_spacer {
                     continue;
                 }
                 line.push(cell.ch);
-                for &zw in &cell.zerowidth {
+                for &zw in cell.zerowidth {
                     line.push(zw);
                 }
             }
-            line.trim_end().to_string()
+            let trimmed = line.trim_end().len();
+            line.truncate(trimmed);
+            line
         })
         .collect();
     while lines.last().is_some_and(String::is_empty) {
@@ -659,11 +655,13 @@ fn snapshot_screen_text(engine: &TerminalEngine) -> String {
 
 fn bottom_row_has_content(engine: &TerminalEngine, rows: u16) -> bool {
     let last_line = i32::from(rows.saturating_sub(1));
-    engine.snapshot_rows(last_line, 1).first().is_some_and(|row| {
-        row.cells
-            .iter()
-            .any(|c| c.ch != ' ' || !c.zerowidth.is_empty())
-    })
+    engine
+        .render_rows(last_line, 1)
+        .next()
+        .is_some_and(|row| {
+            row.cells()
+                .any(|c| c.ch != ' ' || !c.zerowidth.is_empty())
+        })
 }
 
 #[cfg(test)]

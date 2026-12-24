@@ -51,6 +51,11 @@ pub(crate) fn draw_cursor_shape(
     }
 }
 
+#[inline]
+fn is_vector_glyph(ch: char) -> bool {
+    matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0B0}'..='\u{E0B3}')
+}
+
 /// Draw cell-fitted vector geometry for block elements (`U+2580..=U+259F`),
 /// box-drawing characters (`U+2500..=U+257F`), and Powerline separators (`U+E0B0..=U+E0B3`).
 /// Returns `true` if the character was rendered as a crisp cell-fitted vector shape.
@@ -63,6 +68,9 @@ pub(crate) fn draw_cell_vector_glyph(
     fg: Color,
     _bg: Color,
 ) -> bool {
+    if !is_vector_glyph(ch) {
+        return false;
+    }
     let x0 = snap(f32::from(col) * m.cell_w, scale);
     let x1 = snap(f32::from(col.saturating_add(1)) * m.cell_w, scale);
     let cw = (x1 - x0).max(1.0 / scale);

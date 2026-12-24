@@ -21,7 +21,7 @@ use crate::master_key::MasterKey;
 use crate::scrollback_store::{
     SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
     create_chunk_writer, derive_tab_key, derive_tab_mac_key, finalize_chunk_file,
-    next_chunk_id_in, prune_old_chunks_with_keys, remove_tab_history_in,
+    next_chunk_id_in, prune_old_chunks, remove_tab_history_in,
     tab_history_chunk_path_in, tab_history_finalized_chunk_path_in, write_chunk_mac,
 };
 
@@ -173,12 +173,10 @@ fn rotate_chunk(tab: &mut TabWriter) -> Result<(), String> {
         return Err("scrollback chunk id space exhausted".into());
     };
     tab.chunk_id = next_id;
-    prune_old_chunks_with_keys(
+    prune_old_chunks(
         &tab.state_home,
         &tab.session,
         tab.tab_id,
-        &tab.key,
-        &tab.mac_key,
         SCROLLBACK_RESTORE_MAX_BYTES,
     );
     Ok(())
@@ -280,6 +278,18 @@ fn append_bounded(target: &mut Zeroizing<Vec<u8>>, bytes: &[u8], slot: &ErrorSlo
     *target = Zeroizing::new(replacement);
 }
 
+fn append_owned_bounded(
+    target: &mut Zeroizing<Vec<u8>>,
+    bytes: Zeroizing<Vec<u8>>,
+    slot: &ErrorSlot,
+) {
+    if target.is_empty() && bytes.len() <= MAX_PENDING_BYTES {
+        *target = bytes;
+    } else {
+        append_bounded(target, &bytes, slot);
+    }
+}
+
 fn clear_retry_state(tab: &mut TabWriter) {
     tab.next_retry = None;
     tab.retry_backoff = INITIAL_RETRY_BACKOFF;
@@ -322,27 +332,44 @@ fn write_batch(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
     }
 }
 
-fn queue_or_write(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
+fn queue_or_write(tab: &mut TabWriter, bytes: Zeroizing<Vec<u8>>, slot: &ErrorSlot) {
     if bytes.is_empty() {
         return;
     }
-    if !tab.pending_prefix.is_empty() {
-        let mut prefix = std::mem::take(&mut *tab.pending_prefix);
-        prefix.extend_from_slice(&bytes);
-        bytes.zeroize();
-        bytes = prefix;
-    }
+    let has_prefix = !tab.pending_prefix.is_empty();
+    let prefix = has_prefix.then(|| Zeroizing::new(std::mem::take(&mut *tab.pending_prefix)));
     if !tab.retry_buf.is_empty() {
+        if let Some(prefix) = prefix {
+            append_bounded(&mut tab.retry_buf, &prefix, slot);
+        }
         append_bounded(&mut tab.retry_buf, &bytes, slot);
-        bytes.zeroize();
         if tab.next_retry.is_some_and(|retry| Instant::now() < retry) {
             return;
         }
         let _ = flush_retry_buf(tab, slot);
         return;
     }
-    append_bounded(&mut tab.batch_buf, &bytes, slot);
-    bytes.zeroize();
+    if prefix.is_none()
+        && tab.batch_buf.is_empty()
+        && bytes.len() >= BATCH_COMMIT_BYTES
+        && bytes.len() <= MAX_PENDING_BYTES
+    {
+        tab.batch_due = None;
+        match write_stream(tab, &bytes) {
+            Ok(()) => clear_retry_state(tab),
+            Err((committed, message)) => {
+                mark_failure(tab, slot, message);
+                tab.retry_buf = keep_tail(&bytes[committed.min(bytes.len())..]);
+            }
+        }
+        return;
+    }
+    if let Some(prefix) = prefix {
+        append_owned_bounded(&mut tab.batch_buf, prefix, slot);
+        append_bounded(&mut tab.batch_buf, &bytes, slot);
+    } else {
+        append_owned_bounded(&mut tab.batch_buf, bytes, slot);
+    }
     let now = Instant::now();
     if tab.batch_due.is_none() {
         tab.batch_due = Some(now + BATCH_COMMIT_INTERVAL);
@@ -425,12 +452,10 @@ fn process_cmd(
                 note_error(slot, "scrollback chunk id space exhausted");
                 return false;
             };
-            prune_old_chunks_with_keys(
+            prune_old_chunks(
                 &state_home,
                 &session,
                 tab_id,
-                &key,
-                &mac_key,
                 SCROLLBACK_RESTORE_MAX_BYTES,
             );
             let tab = TabWriter {
@@ -454,7 +479,7 @@ fn process_cmd(
         Cmd::Append {
             session,
             tab_id,
-            mut bytes,
+            bytes,
             accounted_bytes,
         } => {
             let mut current = queued_bytes.load(Ordering::Acquire);
@@ -470,12 +495,10 @@ fn process_cmd(
                     Err(observed) => current = observed,
                 }
             }
-            let raw = std::mem::take(&mut *bytes);
             if let Some(tab) = tabs.get_mut(&(session, tab_id)) {
-                queue_or_write(tab, raw, slot);
+                queue_or_write(tab, bytes, slot);
             } else {
-                let mut raw = raw;
-                raw.zeroize();
+                drop(bytes);
                 note_error(slot, "scrollback append for unregistered tab");
             }
         }
@@ -559,7 +582,7 @@ impl ScrollbackSender {
         tab_id: u64,
         master: &MasterKey,
         start_chunk_id: Option<u64>,
-        initial_prefix: Vec<u8>,
+        initial_prefix: impl Into<Zeroizing<Vec<u8>>>,
     ) {
         let cmd = Cmd::Register {
             state_home,
@@ -567,14 +590,20 @@ impl ScrollbackSender {
             tab_id,
             master: master.clone(),
             start_chunk_id,
-            initial_prefix: Zeroizing::new(initial_prefix),
+            initial_prefix: initial_prefix.into(),
         };
         if self.tx.send(cmd).is_err() {
             note_error(&self.error, "scrollback writer unavailable during register");
         }
     }
 
-    pub fn append_owned(&self, session: &str, tab_id: u64, mut bytes: Vec<u8>) -> bool {
+    pub fn append_owned(
+        &self,
+        session: &str,
+        tab_id: u64,
+        bytes: impl Into<Zeroizing<Vec<u8>>>,
+    ) -> bool {
+        let mut bytes: Zeroizing<Vec<u8>> = bytes.into();
         if bytes.is_empty() {
             return true;
         }
@@ -582,9 +611,8 @@ impl ScrollbackSender {
             let step = MAX_QUEUED_BYTES / 2;
             let mut ok = true;
             for part in bytes.chunks(step) {
-                ok &= self.append_owned(session, tab_id, part.to_vec());
+                ok &= self.append_owned(session, tab_id, Zeroizing::new(part.to_vec()));
             }
-            bytes.zeroize();
             return ok;
         }
         let key = (session.to_string(), tab_id);
@@ -601,7 +629,6 @@ impl ScrollbackSender {
         let previous = self.queued_bytes.fetch_add(accounted, Ordering::AcqRel);
         if previous.saturating_add(accounted) > MAX_QUEUED_BYTES {
             self.queued_bytes.fetch_sub(accounted, Ordering::AcqRel);
-            bytes.zeroize();
             self.need_gap.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
             note_error(
                 &self.error,
@@ -613,13 +640,12 @@ impl ScrollbackSender {
             let mut with_gap = Vec::with_capacity(accounted);
             with_gap.extend_from_slice(GAP_RESET);
             with_gap.extend_from_slice(&bytes);
-            bytes.zeroize();
-            bytes = with_gap;
+            bytes = Zeroizing::new(with_gap);
         }
         let cmd = Cmd::Append {
             session: session.to_string(),
             tab_id,
-            bytes: Zeroizing::new(bytes),
+            bytes,
             accounted_bytes: accounted,
         };
         if self.tx.send(cmd).is_err() {

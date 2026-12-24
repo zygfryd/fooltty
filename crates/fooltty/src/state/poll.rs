@@ -1,14 +1,13 @@
 //! Event-loop polling: window normalization, PTY draining, background service queues,
 //! search refresh scheduling, and PTY write-stall detection.
 
-use std::sync::mpsc;
-
 use rune::Tx;
-use zeroize::Zeroize;
 
 use super::session::append_chunks_to_scrollback;
 use super::search::SEARCH_REFRESH_DEBOUNCE_SECS;
 use super::{AppState, PTY_WRITE_STALL_AFTER, PTY_WRITE_STALL_WAKE_KEY, PtyMsg};
+
+const FALLBACK_TITLE_REFRESH_SECS: f64 = 0.25;
 
 impl AppState {
     /// Drain incoming PTY bytes, termios transitions, askpass requests, SSH agent sign requests,
@@ -68,21 +67,20 @@ impl AppState {
             let mut pty_writes = Vec::new();
             let mut logged_chunks = Vec::new();
             let mut hit_budget = false;
-            if let Some(rx) = &tab.pty_rx {
+            if let Some(io) = &tab.pty_io {
                 let mut drained_bytes = 0usize;
                 let mut drained_chunks = 0usize;
                 let started = std::time::Instant::now();
-                loop {
-                    match rx.try_recv() {
-                        Ok(PtyMsg::Output(chunk)) => {
+                while let Some(msg) = io.try_recv() {
+                    match msg {
+                        PtyMsg::Output(chunk) => {
                             drained_bytes += chunk.len();
                             drained_chunks += 1;
                             let ev = tab.engine.feed(&chunk);
                             if log_sender.is_some() {
                                 logged_chunks.push(chunk);
                             } else {
-                                let mut chunk = chunk;
-                                chunk.zeroize();
+                                io.recycle_buf(chunk);
                             }
                             if ev.bell && tab.id != active_id {
                                 tab.bell_unread = true;
@@ -95,20 +93,19 @@ impl AppState {
                                 || (drained_chunks.is_multiple_of(16)
                                     && started.elapsed() >= MAX_DRAIN_TIME_PER_TAB)
                             {
-                                hit_budget = true;
+                                hit_budget = io.has_pending_output();
                                 break;
                             }
                         }
-                        Ok(PtyMsg::TermiosChanged) => {
+                        PtyMsg::TermiosChanged => {
                             got_termios = true;
                         }
-                        Ok(PtyMsg::Exited) | Err(mpsc::TryRecvError::Disconnected) => {
+                        PtyMsg::Exited => {
                             tab.exited = true;
                             exited_ids.push(tab.id);
                             changed = true;
                             break;
                         }
-                        Err(mpsc::TryRecvError::Empty) => break,
                     }
                 }
                 if hit_budget && !tab.exited {
@@ -122,14 +119,22 @@ impl AppState {
                 logged_chunks,
             );
             for w in pty_writes {
-                tab.write_pty(&w);
+                tab.write_pty_owned(w);
             }
             if got_output {
                 tab.refresh_termios_state();
                 if tab.engine.title().is_none_or(|t| t.trim().is_empty())
                     && let Some(pty) = &tab.pty
                 {
-                    tab.fallback_title = pty.fallback_title();
+                    let fg_pgrp = pty.foreground_pgrp();
+                    let due = fg_pgrp != tab.last_fallback_pgrp
+                        || now_secs < tab.last_fallback_title_secs
+                        || now_secs - tab.last_fallback_title_secs >= FALLBACK_TITLE_REFRESH_SECS;
+                    if due {
+                        tab.fallback_title = pty.fallback_title();
+                        tab.last_fallback_pgrp = fg_pgrp;
+                        tab.last_fallback_title_secs = now_secs;
+                    }
                 }
                 changed = true;
             } else if got_termios {

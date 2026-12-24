@@ -15,7 +15,7 @@ use super::TERMINAL_FOCUS_KEY;
 pub fn paste_into_active_tab(state: &mut AppState, text: &str) {
     if let Some(tab) = state.active_tab_mut() {
         let bytes = encode_paste(text, tab.engine.is_bracketed_paste());
-        tab.write_pty(&bytes);
+        tab.write_pty_owned(bytes);
     }
 }
 
@@ -36,7 +36,7 @@ pub fn on_terminal_wheel(state: &mut AppState, ev: WheelEvent, is_bottom_live_pa
         let sgr = tab.engine.is_sgr_mouse();
         for _ in 0..steps {
             let seq = encode_mouse(btn, MouseAction::Press, col, row, mods, sgr);
-            tab.write_pty(&seq);
+            tab.write_pty_owned(seq);
         }
         return true;
     }
@@ -100,15 +100,15 @@ pub fn on_terminal_drag(
         match drag.phase {
             Phase::Down => {
                 let seq = encode_mouse(MouseButton::Left, MouseAction::Press, col, row, mods, sgr);
-                tab.write_pty(&seq);
+                tab.write_pty_owned(seq);
             }
             Phase::Move if tab.engine.is_mouse_drag_reporting() => {
                 let seq = encode_mouse(MouseButton::Left, MouseAction::Motion, col, row, mods, sgr);
-                tab.write_pty(&seq);
+                tab.write_pty_owned(seq);
             }
             Phase::Up => {
                 let seq = encode_mouse(MouseButton::Left, MouseAction::Release, col, row, mods, sgr);
-                tab.write_pty(&seq);
+                tab.write_pty_owned(seq);
             }
             _ => {}
         }

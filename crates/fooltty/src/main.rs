@@ -62,6 +62,7 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
     state.schedule_scrollbar_wake(tx);
     state.schedule_search_wake(tx);
     state.schedule_pty_write_stall_wake(tx);
+    state.schedule_modal_grace_wake(tx);
     if state.pty_drain_pending {
         tx.wake_after_key(
             crate::state::PTY_DRAIN_WAKE_KEY,
@@ -78,7 +79,7 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
 
     if changed {
         if let Some(tab) = state.active_tab() {
-            let title = state.window_title(&tab.display_title());
+            let title = state.window_title(tab.display_title());
             tx.set_title(title);
         }
         sync_focus_for_active_tab(state, tx);

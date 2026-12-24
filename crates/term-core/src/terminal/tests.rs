@@ -159,3 +159,41 @@ fn vt_snapshot_roundtrip_preserves_scrollback_modes_cursor_and_alt_screen_primar
     assert!(!restored_alt.is_alt_screen());
     assert!(restored_alt.history_size() >= 6, "primary scrollback lost after alt-screen restart");
 }
+
+#[test]
+fn osc7_scanner_fast_path_handles_plain_text_splits_bel_and_st() {
+    let mut scanner = Osc7Scanner::default();
+    assert_eq!(scanner.feed(b"plain text without any escape bytes"), None);
+    assert_eq!(scanner.feed(b"prefix \x1b]7;file://host/first"), None);
+    assert_eq!(
+        scanner.feed(b"/dir%20one\x07 trailing \x1b]7;file://host/second\x1b\\done"),
+        Some(PathBuf::from("/second"))
+    );
+    assert_eq!(scanner.feed(b"no esc here either"), None);
+    assert_eq!(
+        scanner.feed(b"\x1b]7;file://host/bel\x07"),
+        Some(PathBuf::from("/bel"))
+    );
+    // Double ESC before ']' must still start OSC 7.
+    assert_eq!(
+        scanner.feed(b"\x1b\x1b]7;file://host/double\x07"),
+        Some(PathBuf::from("/double"))
+    );
+}
+
+#[test]
+fn render_rows_matches_snapshot_rows_including_out_of_bounds() {
+    let mut engine = TerminalEngine::new(12, 3);
+    engine.feed(b"\x1b[31mhello\x1b[0m \x1b]8;;https://example.com\x1b\\hi\x1b]8;;\x1b\\");
+    let snap = engine.snapshot_rows(-1, 5);
+    let views: Vec<_> = engine.render_rows(-1, 5).collect();
+    assert_eq!(snap.len(), views.len());
+    for (r, v) in snap.iter().zip(views.iter()) {
+        assert_eq!(r.grid_line, v.grid_line());
+        assert_eq!(r.cells.len(), v.cols());
+        assert_eq!(r.wraps, v.wraps());
+        assert_eq!(r.has_wrap_spacer, v.has_wrap_spacer());
+        let converted: Vec<_> = v.cells().map(CellView::to_render_cell).collect();
+        assert_eq!(r.cells, converted);
+    }
+}

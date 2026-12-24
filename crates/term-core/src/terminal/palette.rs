@@ -239,6 +239,71 @@ pub struct RenderCell {
     pub hyperlink: Option<String>,
 }
 
+/// Hyperlink URI carried by a [`CellView`] without allocating a new `String`.
+#[derive(Clone, Debug)]
+pub enum CellLink<'a> {
+    Borrowed(&'a str),
+    Shared(alacritty_terminal::term::cell::Hyperlink),
+}
+
+impl CellLink<'_> {
+    #[inline]
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(h) => h.uri(),
+        }
+    }
+}
+
+impl PartialEq for CellLink<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri() == other.uri()
+    }
+}
+
+impl Eq for CellLink<'_> {}
+
+/// Borrowing zero-allocation view of a single rendered terminal cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellView<'a> {
+    pub ch: char,
+    pub zerowidth: &'a [char],
+    pub fg: RgbColor,
+    pub bg: RgbColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+    pub hidden: bool,
+    pub strikeout: bool,
+    pub underline: UnderlineStyle,
+    pub wide: bool,
+    pub wide_spacer: bool,
+    pub leading_wide_spacer: bool,
+    pub hyperlink: Option<CellLink<'a>>,
+}
+
+impl CellView<'_> {
+    pub fn to_render_cell(self) -> RenderCell {
+        RenderCell {
+            ch: self.ch,
+            zerowidth: self.zerowidth.to_vec(),
+            fg: self.fg,
+            bg: self.bg,
+            bold: self.bold,
+            italic: self.italic,
+            dim: self.dim,
+            hidden: self.hidden,
+            strikeout: self.strikeout,
+            underline: self.underline,
+            wide: self.wide,
+            wide_spacer: self.wide_spacer,
+            leading_wide_spacer: self.leading_wide_spacer,
+            hyperlink: self.hyperlink.as_ref().map(|h| h.uri().to_owned()),
+        }
+    }
+}
+
 /// Snapshot of a single row (identified by its signed grid line index).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderRow {
@@ -248,10 +313,11 @@ pub struct RenderRow {
     pub has_wrap_spacer: bool,
 }
 
-pub(crate) fn empty_render_cell(palette: &ColorPalette) -> RenderCell {
-    RenderCell {
+#[inline]
+pub(crate) fn empty_cell_view(palette: &ColorPalette) -> CellView<'static> {
+    CellView {
         ch: ' ',
-        zerowidth: Vec::new(),
+        zerowidth: &[],
         fg: palette.fg,
         bg: palette.bg,
         bold: false,
@@ -265,6 +331,12 @@ pub(crate) fn empty_render_cell(palette: &ColorPalette) -> RenderCell {
         leading_wide_spacer: false,
         hyperlink: None,
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn empty_render_cell(palette: &ColorPalette) -> RenderCell {
+    empty_cell_view(palette).to_render_cell()
 }
 
 /// Palette-resolved visual attributes shared by grid snapshots and VT replay export.
@@ -334,12 +406,13 @@ pub(crate) fn resolve_cell_style(cell: &Cell, palette: &ColorPalette) -> Resolve
     }
 }
 
-pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell {
+#[inline]
+pub(crate) fn cell_to_view<'a>(cell: &'a Cell, palette: &ColorPalette) -> CellView<'a> {
     let flags = cell.flags;
     let style = resolve_cell_style(cell, palette);
-    RenderCell {
+    CellView {
         ch: cell.c,
-        zerowidth: cell.zerowidth().map(|s| s.to_vec()).unwrap_or_default(),
+        zerowidth: cell.zerowidth().unwrap_or(&[]),
         fg: style.fg,
         bg: style.bg,
         bold: style.bold,
@@ -351,8 +424,14 @@ pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell 
         wide: flags.contains(Flags::WIDE_CHAR),
         wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
         leading_wide_spacer: flags.contains(Flags::LEADING_WIDE_CHAR_SPACER),
-        hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
+        hyperlink: cell.hyperlink().map(CellLink::Shared),
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell {
+    cell_to_view(cell, palette).to_render_cell()
 }
 
 #[cfg(test)]

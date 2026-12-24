@@ -26,6 +26,7 @@ pub const STARTUP_CONFIRM_PASSWORD_KEY: &str = "startup-confirm-password-input";
 /// `EnableSecureEventInput` activates ONLY while the Secure Input field itself is focused
 /// (after its 0.5s grace period) and releases immediately on tab switch, button focus, or dismiss.
 pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
+    state.schedule_modal_grace_wake(tx);
     if let Some(unlock) = &state.startup_unlock {
         if unlock.restore_stage.is_some() {
             if tx.focused().is_some() {

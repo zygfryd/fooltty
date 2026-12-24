@@ -23,8 +23,11 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, R
 
 use crate::DEFAULT_SCROLLBACK_LINES;
 
-pub use palette::{ColorPalette, RenderCell, RenderRow, RgbColor, TermCursorShape, UnderlineStyle};
-use palette::{cell_to_render, empty_render_cell};
+pub use palette::{
+    CellLink, CellView, ColorPalette, RenderCell, RenderRow, RgbColor, TermCursorShape,
+    UnderlineStyle,
+};
+use palette::{cell_to_view, empty_cell_view};
 pub use snapshot::VtSnapshot;
 use snapshot::{write_grid_as_vt_replay, write_vt_trailer};
 
@@ -196,6 +199,53 @@ impl Dimensions for TermDimensions {
 struct SearchCache {
     options: SearchOptions,
     regex: Result<RegexSearch, String>,
+}
+
+/// Zero-allocation borrowing view of a single terminal grid row.
+pub struct RowView<'a> {
+    grid_line: i32,
+    row: Option<&'a alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>>,
+    cols: usize,
+    palette: &'a ColorPalette,
+}
+
+impl<'a> RowView<'a> {
+    #[inline]
+    pub fn grid_line(&self) -> i32 {
+        self.grid_line
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub fn wraps(&self) -> bool {
+        self.row.is_some_and(|row| {
+            row[Column(self.cols.saturating_sub(1))]
+                .flags
+                .contains(Flags::WRAPLINE)
+        })
+    }
+
+    #[inline]
+    pub fn has_wrap_spacer(&self) -> bool {
+        self.row.is_some_and(|row| {
+            row[Column(self.cols.saturating_sub(1))]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        })
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = CellView<'a>> + '_ {
+        let row = self.row;
+        let palette = self.palette;
+        (0..self.cols).map(move |col| match row {
+            Some(row) => cell_to_view(&row[Column(col)], palette),
+            None => empty_cell_view(palette),
+        })
+    }
 }
 
 /// Complete UI-independent terminal emulator state for a single tab.
@@ -424,39 +474,46 @@ impl TerminalEngine {
         (point.column.0 as u16, point.line.0.max(0) as u16, shape, visible)
     }
 
-    /// Snapshot `count` rows starting at signed grid line `start_line`.
-    pub fn snapshot_rows(&self, start_line: i32, count: usize) -> Vec<RenderRow> {
+    /// Zero-allocation iterator over `count` rows starting at signed grid line `start_line`.
+    pub fn render_rows(
+        &self,
+        start_line: i32,
+        count: usize,
+    ) -> impl Iterator<Item = RowView<'_>> {
         let grid = self.term.grid();
         let cols = grid.columns();
         let min_line = -(grid.history_size() as i32);
         let max_line = (grid.screen_lines() as i32) - 1;
-        let mut rows = Vec::with_capacity(count);
-
-        for idx in 0..count {
+        let palette = &self.palette;
+        (0..count).map(move |idx| {
             let line_num = start_line + idx as i32;
             if line_num < min_line || line_num > max_line {
-                rows.push(RenderRow {
+                return RowView {
                     grid_line: line_num,
-                    cells: vec![empty_render_cell(&self.palette); cols],
-                    wraps: false,
-                    has_wrap_spacer: false,
-                });
-                continue;
+                    row: None,
+                    cols,
+                    palette,
+                };
             }
-            let row = &grid[Line(line_num)];
-            let mut cells = Vec::with_capacity(cols);
-            for col in 0..cols {
-                cells.push(cell_to_render(&row[Column(col)], &self.palette));
-            }
-            let last_flags = row[Column(cols.saturating_sub(1))].flags;
-            rows.push(RenderRow {
+            RowView {
                 grid_line: line_num,
-                cells,
-                wraps: last_flags.contains(Flags::WRAPLINE),
-                has_wrap_spacer: last_flags.contains(Flags::LEADING_WIDE_CHAR_SPACER),
-            });
-        }
-        rows
+                row: Some(&grid[Line(line_num)]),
+                cols,
+                palette,
+            }
+        })
+    }
+
+    /// Snapshot `count` rows starting at signed grid line `start_line`.
+    pub fn snapshot_rows(&self, start_line: i32, count: usize) -> Vec<RenderRow> {
+        self.render_rows(start_line, count)
+            .map(|rv| RenderRow {
+                grid_line: rv.grid_line(),
+                cells: rv.cells().map(CellView::to_render_cell).collect(),
+                wraps: rv.wraps(),
+                has_wrap_spacer: rv.has_wrap_spacer(),
+            })
+            .collect()
     }
 
     /// Compute the starting grid line (`>= 0`) for the bottom live-tail pane in split scrollback
@@ -602,7 +659,7 @@ impl TerminalEngine {
             } else {
                 cols.saturating_sub(1)
             };
-            let mut line_str = String::new();
+            let line_start = out.len();
             for c in c0..=c1 {
                 let cell = &row[Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -610,23 +667,23 @@ impl TerminalEngine {
                 {
                     continue;
                 }
-                line_str.push(cell.c);
+                out.push(cell.c);
                 if let Some(zw) = cell.zerowidth() {
                     for &z in zw {
-                        line_str.push(z);
+                        out.push(z);
                     }
                 }
             }
             let wraps = row[Column(cols.saturating_sub(1))].flags.contains(Flags::WRAPLINE);
             if line_num < end.line {
-                if wraps {
-                    out.push_str(&line_str);
-                } else {
-                    out.push_str(line_str.trim_end_matches(' '));
+                if !wraps {
+                    let trimmed = out[line_start..].trim_end_matches(' ').len();
+                    out.truncate(line_start + trimmed);
                     out.push('\n');
                 }
             } else {
-                out.push_str(line_str.trim_end_matches(' '));
+                let trimmed = out[line_start..].trim_end_matches(' ').len();
+                out.truncate(line_start + trimmed);
             }
         }
         if out.is_empty() { None } else { Some(out) }
@@ -701,7 +758,7 @@ impl TerminalEngine {
         }
         let (l_start, l_end) = self.expand_logical_line(GridPos::new(grid_line, col));
         let mut text = String::new();
-        let mut col_to_byte: Vec<(i32, usize, usize, usize)> = Vec::new();
+        let mut target_byte = None;
         for ln in l_start.line..=l_end.line {
             let row = &grid[Line(ln)];
             for c in 0..cols {
@@ -711,16 +768,13 @@ impl TerminalEngine {
                 {
                     continue;
                 }
-                let start_b = text.len();
+                if ln == grid_line && c == col {
+                    target_byte = Some(text.len());
+                }
                 text.push(cell.c);
-                let end_b = text.len();
-                col_to_byte.push((ln, c, start_b, end_b));
             }
         }
-        let target_byte = col_to_byte
-            .iter()
-            .find(|&&(ln, c, _, _)| ln == grid_line && c == col)
-            .map(|&(_, _, sb, _)| sb)?;
+        let target_byte = target_byte?;
 
         find_url_at_byte(&text, target_byte)
     }
@@ -803,13 +857,20 @@ enum Osc7State {
 impl Osc7Scanner {
     fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
         let mut latest = None;
-        for &b in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.state == Osc7State::Ground {
+                let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) else {
+                    break;
+                };
+                self.state = Osc7State::Esc;
+                i += rel + 1;
+                continue;
+            }
+            let b = bytes[i];
+            i += 1;
             match self.state {
-                Osc7State::Ground => {
-                    if b == 0x1b {
-                        self.state = Osc7State::Esc;
-                    }
-                }
+                Osc7State::Ground => unreachable!("handled above"),
                 Osc7State::Esc => {
                     if b == b']' {
                         self.state = Osc7State::OscStart;

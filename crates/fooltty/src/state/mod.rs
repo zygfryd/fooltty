@@ -18,7 +18,7 @@ use term_core::runtime::{ensure_askpass_helper_script, generate_tab_token};
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
-use term_core::pty_io::spawn_pty_reader;
+use term_core::pty_io::PtyIo;
 use term_core::scrollback_writer::ScrollbackWriter;
 use term_core::ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::{GridPos, SelectionKind, TerminalEngine};
@@ -47,6 +47,7 @@ pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
 pub const PTY_DRAIN_WAKE_KEY: WakeKey = WakeKey::new(2);
 pub const PTY_WRITE_STALL_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 pub const PTY_WRITE_STALL_WAKE_KEY: WakeKey = WakeKey::new(4);
+pub const MODAL_GRACE_WAKE_KEY: WakeKey = WakeKey::new(5);
 /// Half-second input guard whenever a modal overlay steals focus from the terminal.
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
@@ -375,9 +376,9 @@ impl AppState {
         };
         let token = generate_tab_token();
 
-        let (pty, pty_rx, pty_stop, pty_thread, pty_writer, ssh_proxy, fallback_title) =
+        let (pty, pty_io, ssh_proxy, fallback_title) =
             if self.headless_no_pty {
-                (None, None, None, None, None, None, format!("tab-{tab_id}"))
+                (None, None, None, format!("tab-{tab_id}"))
             } else {
                 let mut env = HashMap::new();
                 if let (Some(askpass), Some(helper)) =
@@ -430,8 +431,8 @@ impl AppState {
                     }
                     None => Arc::new(|| {}),
                 };
-                let (rx, stop, handle, writer) = spawn_pty_reader(&pty, wake_fn);
-                (Some(pty), Some(rx), Some(stop), Some(handle), Some(writer), proxy, fb)
+                let io = PtyIo::spawn(&pty, wake_fn);
+                (Some(pty), Some(io), proxy, fb)
             };
 
         let tab = TabState::new(
@@ -439,10 +440,7 @@ impl AppState {
             TerminalEngine::new(cols, rows),
             TabRuntime {
                 pty,
-                pty_rx,
-                pty_stop,
-                pty_thread,
-                pty_writer,
+                pty_io,
                 ssh_proxy,
                 askpass_token: token,
                 fallback_title,

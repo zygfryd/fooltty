@@ -67,8 +67,8 @@ fn queue_or_write_batches_until_forced_flush() {
     let _ = fs::remove_dir_all(&base);
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&base, "work", 1);
-    queue_or_write(&mut tab, b"first ".to_vec(), &slot);
-    queue_or_write(&mut tab, b"second".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"first ".to_vec()), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"second".to_vec()), &slot);
     assert_eq!(&**tab.batch_buf, b"first second");
     assert!(tab.encoder.is_none());
     let mut tabs = HashMap::new();
@@ -93,7 +93,7 @@ fn finished_chunk_is_finalized_with_uncompressed_size_in_filename() {
     let _ = fs::remove_dir_all(&base);
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&base, "work", 1);
-    queue_or_write(&mut tab, b"first second".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"first second".to_vec()), &slot);
     let mut tabs = HashMap::new();
     tabs.insert(("work".to_string(), 1), tab);
     assert!(flush_due(&mut tabs, true, &slot));
@@ -123,10 +123,10 @@ fn queue_or_write_flushes_when_batch_deadline_is_due() {
     let _ = fs::remove_dir_all(&base);
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&base, "work", 1);
-    queue_or_write(&mut tab, b"early".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"early".to_vec()), &slot);
     assert!(!tab.batch_buf.is_empty());
     tab.batch_due = Some(Instant::now() - Duration::from_secs(1));
-    queue_or_write(&mut tab, b"late".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"late".to_vec()), &slot);
     assert!(tab.batch_buf.is_empty());
     let path = tab_history_chunk_path_in(&base, "work", 1, 1);
     let plain =
@@ -145,7 +145,7 @@ fn flush_due_commits_expired_batch_without_new_append() {
     let _ = fs::remove_dir_all(&base);
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&base, "work", 1);
-    queue_or_write(&mut tab, b"timer data".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"timer data".to_vec()), &slot);
     assert!(!tab.batch_buf.is_empty());
     tab.batch_due = Some(Instant::now() - Duration::from_secs(1));
     let mut tabs = HashMap::new();
@@ -171,7 +171,7 @@ fn queue_or_write_flushes_at_batch_threshold() {
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&base, "work", 1);
     let payload = vec![b'z'; BATCH_COMMIT_BYTES];
-    queue_or_write(&mut tab, payload.clone(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(payload.clone()), &slot);
     assert!(tab.batch_buf.is_empty());
     let path = tab_history_chunk_path_in(&base, "work", 1, 1);
     let plain =
@@ -193,7 +193,7 @@ fn failed_batch_preserves_retry_data_and_recovers() {
     fs::write(&blocked, b"not a directory").unwrap();
     let slot: ErrorSlot = Arc::new(Mutex::new(None));
     let mut tab = test_tab(&blocked, "work", 1);
-    queue_or_write(&mut tab, b"kept data".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b"kept data".to_vec()), &slot);
     assert!(!write_batch(&mut tab, &slot));
     assert!(tab.batch_buf.is_empty());
     assert_eq!(&**tab.retry_buf, b"kept data");
@@ -201,7 +201,7 @@ fn failed_batch_preserves_retry_data_and_recovers() {
     assert!(slot.lock().unwrap().is_some());
 
     // New output during backoff joins the retry buffer without being dropped or written.
-    queue_or_write(&mut tab, b" more".to_vec(), &slot);
+    queue_or_write(&mut tab, Zeroizing::new(b" more".to_vec()), &slot);
     assert_eq!(&**tab.retry_buf, b"kept data more");
     assert!(tab.next_retry.is_some());
 

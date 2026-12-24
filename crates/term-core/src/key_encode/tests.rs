@@ -35,9 +35,15 @@ fn encodes_modified_arrows_function_keys_and_ctrl_chords() {
 
 #[test]
 fn encodes_bracketed_paste_and_strips_escape_injection() {
+    assert_eq!(encode_paste("", true), b"\x1b[200~\x1b[201~");
+    assert_eq!(encode_paste("", false), b"");
     assert_eq!(encode_paste("echo hi\necho bye", true), b"\x1b[200~echo hi\necho bye\x1b[201~");
+    assert_eq!(encode_paste("a\r\nb\rc\nd", true), b"\x1b[200~a\rb\rc\nd\x1b[201~");
     assert_eq!(encode_paste("a\x1b[201~b", true), b"\x1b[200~ab\x1b[201~");
-    assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");
+    assert_eq!(encode_paste("\x1b[201~\x1b[201~", true), b"\x1b[200~\x1b[201~");
+    assert_eq!(encode_paste("x\x1b[201y\x1b[201~z", true), b"\x1b[200~x\x1b[201yz\x1b[201~");
+    assert_eq!(encode_paste("a\r\nb\nc\rd", false), b"a\rb\rc\rd");
+    assert_eq!(encode_paste("a\x1b[201~b", false), b"a\x1b[201~b");
 }
 
 #[test]

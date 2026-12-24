@@ -1,10 +1,10 @@
 //! Modal overlay state, focus navigation, grace-period handling, and prompt actions.
 
-use rune::TextEdit;
+use rune::{TextEdit, Tx};
 use term_core::ssh_agent::{RememberDuration, SignDecision};
 use zeroize::Zeroizing;
 
-use super::{AppState, MODAL_GRACE_SECS};
+use super::{AppState, MODAL_GRACE_SECS, MODAL_GRACE_WAKE_KEY};
 
 /// Identity of the currently displayed modal on the active tab, used to detect transitions
 /// and arm the 0.5s anti-focus-stealing input grace period.
@@ -30,12 +30,22 @@ pub enum StartupModalFocus {
 }
 
 impl StartupModalFocus {
+    const ORDER_SINGLE: &[Self] = &[
+        Self::Input,
+        Self::ToggleVisibility,
+        Self::QuitButton,
+        Self::UnlockButton,
+    ];
+    const ORDER_CONFIRM: &[Self] = &[
+        Self::Input,
+        Self::ConfirmInput,
+        Self::ToggleVisibility,
+        Self::QuitButton,
+        Self::UnlockButton,
+    ];
+
     pub fn cycle(self, delta: isize, confirm_required: bool) -> Self {
-        let mut order = vec![Self::Input];
-        if confirm_required {
-            order.push(Self::ConfirmInput);
-        }
-        order.extend([Self::ToggleVisibility, Self::QuitButton, Self::UnlockButton]);
+        let order = if confirm_required { Self::ORDER_CONFIRM } else { Self::ORDER_SINGLE };
         let idx = order.iter().position(|&f| f == self).unwrap_or(0) as isize;
         let next = (idx + delta).rem_euclid(order.len() as isize) as usize;
         order[next]
@@ -180,17 +190,17 @@ impl AppState {
             self.ssh_modal_focus = SshModalFocus::RememberGroup;
             self.secure_modal_focus = SecureModalFocus::Input;
             self.modal_grace_until = self.clock_secs + MODAL_GRACE_SECS;
-            // Wake the event loop right after the grace period ends even if the user is idle.
-            if let Some(w) = self.waker.clone() {
-                let _ = std::thread::Builder::new()
-                    .name("fooltty-modal-grace".into())
-                    .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(510));
-                        w();
-                    });
-            }
         }
         true
+    }
+
+    /// Schedule (or cancel) a timer wake just after an active modal grace period ends.
+    pub fn schedule_modal_grace_wake(&self, tx: &mut Tx) {
+        if self.is_modal_in_grace() {
+            tx.wake_at_key(MODAL_GRACE_WAKE_KEY, self.modal_grace_until + 0.005);
+        } else {
+            tx.cancel_wake(MODAL_GRACE_WAKE_KEY);
+        }
     }
 
     /// Toggle plaintext visibility of the startup password field.
@@ -274,16 +284,16 @@ impl AppState {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        let secret = Zeroizing::new(tab.secure_edit.text.clone());
+        let mut secret = Zeroizing::new(tab.secure_edit.text.clone());
         tab.wipe_secure_edit();
 
         if let Some(req) = tab.askpass_queue.pop_front() {
             req.submit(secret);
             tab.reset_secure_input_for_current_prompt();
         } else if tab.termios_password_active {
-            let mut payload = Zeroizing::new(secret.as_bytes().to_vec());
+            let mut payload = Zeroizing::new(std::mem::take(&mut *secret).into_bytes());
             payload.push(b'\r');
-            tab.write_pty(&payload);
+            tab.write_pty_owned(payload);
             tab.termios_dismissed = true;
         }
         self.sync_modal_transition();

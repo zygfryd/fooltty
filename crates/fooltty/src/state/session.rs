@@ -147,7 +147,7 @@ impl AppState {
             tab_id,
             &master,
             start_chunk_id,
-            initial_prefix.to_vec(),
+            initial_prefix,
         );
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.scrollback_registered = true;
@@ -194,8 +194,7 @@ impl AppState {
     pub fn feed_tab_output(&mut self, tab_id: u64, bytes: &[u8]) {
         let log = self.session_name.is_some() && self.master_key.is_some();
         let sender = if log {
-            let _ = self.ensure_scrollback_sender();
-            self.scrollback_writer.as_ref().map(ScrollbackWriter::sender)
+            self.ensure_scrollback_sender()
         } else {
             None
         };
@@ -207,39 +206,37 @@ impl AppState {
                     tab,
                     sender.as_ref(),
                     session.as_deref(),
-                    vec![bytes.to_vec()],
+                    vec![Zeroizing::new(bytes.to_vec())],
                 );
             }
         }
     }
 }
 
-/// Combine drained output chunks for one tab and append them to the persistence writer,
-/// zeroizing the plaintext chunks regardless of whether logging is active.
+/// Forward drained output chunks for one tab directly to the persistence writer without copying
+/// them into an intermediate combined buffer. Dropping `Zeroizing<Vec<u8>>` wipes plaintext.
 pub(super) fn append_chunks_to_scrollback(
     tab: &mut TabState,
     sender: Option<&ScrollbackSender>,
     session: Option<&str>,
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<Zeroizing<Vec<u8>>>,
 ) {
     if chunks.is_empty() {
         return;
     }
     let Some((sender, session)) = sender.zip(session) else {
-        for mut chunk in chunks {
-            chunk.zeroize();
-        }
         return;
     };
-    let total: usize = chunks.iter().map(Vec::len).sum();
-    let mut combined = Vec::with_capacity(total);
-    for mut chunk in chunks {
-        combined.extend_from_slice(&chunk);
-        chunk.zeroize();
+    let mut appended_any = false;
+    for chunk in chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        if sender.append_owned(session, tab.id, chunk) {
+            appended_any = true;
+        }
     }
-    if sender.append_owned(session, tab.id, combined)
-        && !tab.scrollback_pending_prefix.is_empty()
-    {
+    if appended_any && !tab.scrollback_pending_prefix.is_empty() {
         tab.scrollback_pending_prefix.zeroize();
         tab.scrollback_pending_prefix.clear();
     }
