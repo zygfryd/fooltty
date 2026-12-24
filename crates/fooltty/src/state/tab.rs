@@ -16,6 +16,33 @@ use term_core::ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
 use term_core::terminal::TerminalEngine;
 use zeroize::{Zeroize, Zeroizing};
 
+/// OS/process resources attached to a tab when it is created or restored.
+pub struct TabRuntime {
+    pub pty: Option<PtySession>,
+    pub pty_rx: Option<mpsc::Receiver<PtyMsg>>,
+    pub pty_stop: Option<Arc<AtomicBool>>,
+    pub pty_thread: Option<JoinHandle<()>>,
+    pub pty_writer: Option<PtyWriter>,
+    pub ssh_proxy: Option<TabSshAgentProxy>,
+    pub askpass_token: String,
+    pub fallback_title: String,
+}
+
+impl Default for TabRuntime {
+    fn default() -> Self {
+        Self {
+            pty: None,
+            pty_rx: None,
+            pty_stop: None,
+            pty_thread: None,
+            pty_writer: None,
+            ssh_proxy: None,
+            askpass_token: String::new(),
+            fallback_title: "shell".into(),
+        }
+    }
+}
+
 /// Complete state of one terminal tab.
 pub struct TabState {
     pub id: u64,
@@ -46,6 +73,34 @@ pub struct TabState {
 }
 
 impl TabState {
+    pub fn new(id: u64, engine: TerminalEngine, runtime: TabRuntime) -> Self {
+        Self {
+            id,
+            engine,
+            pty: runtime.pty,
+            pty_rx: runtime.pty_rx,
+            pty_stop: runtime.pty_stop,
+            pty_thread: runtime.pty_thread,
+            pty_writer: runtime.pty_writer,
+            pty_write_stall_active: false,
+            ssh_proxy: runtime.ssh_proxy,
+            askpass_token: runtime.askpass_token,
+            fallback_title: runtime.fallback_title,
+            bell_unread: false,
+            termios_password_active: false,
+            termios_dismissed: false,
+            termios_caller: None,
+            askpass_queue: TabAskpassQueue::default(),
+            secure_edit: TextEdit::new(""),
+            secure_show_plain: false,
+            ssh_sign_queue: TabSignQueue::default(),
+            ssh_remember: RememberDuration::Once,
+            exited: false,
+            scrollback_registered: false,
+            scrollback_pending_prefix: Zeroizing::new(Vec::new()),
+        }
+    }
+
     /// Display title: OSC 0/2 title, falling back to foreground/shell process name.
     pub fn display_title(&self) -> String {
         if let Some(t) = self.engine.title() {
@@ -86,6 +141,12 @@ impl TabState {
         if let (Some(pty), Some(writer)) = (&self.pty, &self.pty_writer) {
             let _ = writer.send(pty, bytes);
         }
+    }
+
+    /// Send keyboard/IME input and refresh local password-prompt state.
+    pub fn write_user_input(&mut self, bytes: &[u8]) {
+        self.write_pty(bytes);
+        self.refresh_termios_state();
     }
 
     pub fn pty_write_stalled(&self, threshold: Duration) -> bool {

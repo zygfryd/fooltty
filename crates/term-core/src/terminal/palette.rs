@@ -267,12 +267,40 @@ pub(crate) fn empty_render_cell(palette: &ColorPalette) -> RenderCell {
     }
 }
 
-pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell {
+/// Palette-resolved visual attributes shared by grid snapshots and VT replay export.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedCellStyle {
+    pub fg: RgbColor,
+    pub bg: RgbColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+    pub strikeout: bool,
+    pub underline: UnderlineStyle,
+}
+
+impl ResolvedCellStyle {
+    pub(crate) fn default_for(palette: &ColorPalette) -> Self {
+        Self {
+            fg: palette.fg,
+            bg: palette.bg,
+            bold: false,
+            dim: false,
+            italic: false,
+            strikeout: false,
+            underline: UnderlineStyle::None,
+        }
+    }
+
+    pub(crate) fn is_default(&self, palette: &ColorPalette) -> bool {
+        *self == Self::default_for(palette)
+    }
+}
+
+pub(crate) fn resolve_cell_style(cell: &Cell, palette: &ColorPalette) -> ResolvedCellStyle {
     let flags = cell.flags;
     let bold = flags.contains(Flags::BOLD);
     let dim = flags.contains(Flags::DIM);
-    // Bold promotes ANSI 0..7 to bright 8..15; bright ANSI colors render without bold weight.
-    let render_bold = bold && (dim || ansi_index(cell.fg).is_none());
     let mut fg = palette.resolve(cell.fg, true, bold, dim);
     let mut bg = palette.resolve(cell.bg, false, false, false);
     if flags.contains(Flags::INVERSE) {
@@ -294,18 +322,32 @@ pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell 
     } else {
         UnderlineStyle::None
     };
+    ResolvedCellStyle {
+        fg,
+        bg,
+        // Bold promotes ANSI 0..7 to bright 8..15; bright ANSI colors render without bold weight.
+        bold: bold && (dim || ansi_index(cell.fg).is_none()),
+        italic: flags.contains(Flags::ITALIC),
+        dim,
+        strikeout: flags.contains(Flags::STRIKEOUT),
+        underline,
+    }
+}
 
+pub(crate) fn cell_to_render(cell: &Cell, palette: &ColorPalette) -> RenderCell {
+    let flags = cell.flags;
+    let style = resolve_cell_style(cell, palette);
     RenderCell {
         ch: cell.c,
         zerowidth: cell.zerowidth().map(|s| s.to_vec()).unwrap_or_default(),
-        fg,
-        bg,
-        bold: render_bold,
-        italic: flags.contains(Flags::ITALIC),
-        dim,
+        fg: style.fg,
+        bg: style.bg,
+        bold: style.bold,
+        italic: style.italic,
+        dim: style.dim,
         hidden: flags.contains(Flags::HIDDEN),
-        strikeout: flags.contains(Flags::STRIKEOUT),
-        underline,
+        strikeout: style.strikeout,
+        underline: style.underline,
         wide: flags.contains(Flags::WIDE_CHAR),
         wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
         leading_wide_spacer: flags.contains(Flags::LEADING_WIDE_CHAR_SPACER),

@@ -11,7 +11,10 @@ pub mod scrollback_writer;
 pub mod master_key;
 pub mod pty;
 pub mod pty_io;
+pub mod runtime;
 pub mod ssh_agent;
 pub mod terminal;
+mod unix_socket;
+mod util;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;

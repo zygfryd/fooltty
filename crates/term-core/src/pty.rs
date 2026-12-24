@@ -485,36 +485,32 @@ pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        // PROC_PIDVNODEPATHINFO = 9; struct proc_vnodepathinfo has pvi_cdir.vip_path at offset 152 (MAXPATHLEN = 1024).
-        #[repr(C)]
-        struct VnodePathInfoRaw {
-            data: [u8; 2352],
-        }
-        unsafe extern "C" {
-            fn proc_pidinfo(
-                pid: libc::c_int,
-                flavor: libc::c_int,
-                arg: u64,
-                buffer: *mut libc::c_void,
-                buffersize: libc::c_int,
-            ) -> libc::c_int;
-        }
-        let mut info = VnodePathInfoRaw { data: [0u8; 2352] };
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
         let rc = unsafe {
-            proc_pidinfo(
+            libc::proc_pidinfo(
                 pid,
-                9, // PROC_PIDVNODEPATHINFO
+                libc::PROC_PIDVNODEPATHINFO,
                 0,
-                info.data.as_mut_ptr().cast(),
-                std::mem::size_of::<VnodePathInfoRaw>() as libc::c_int,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                expected,
             )
         };
-        if rc <= 152 {
+        if rc != expected {
             return None;
         }
-        let path_slice = &info.data[152..152 + 1024];
-        let end = path_slice.iter().position(|&b| b == 0).unwrap_or(path_slice.len());
-        let s = std::str::from_utf8(&path_slice[..end]).ok()?;
+        // `vip_path` is a `[c_char; MAXPATHLEN]` (represented by libc as 32x32 bytes).
+        let path_bytes = unsafe {
+            std::slice::from_raw_parts(
+                info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&info.pvi_cdir.vip_path),
+            )
+        };
+        let end = path_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(path_bytes.len());
+        let s = std::str::from_utf8(&path_bytes[..end]).ok()?;
         if s.is_empty() { None } else { Some(PathBuf::from(s)) }
     }
 }

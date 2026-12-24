@@ -1,3 +1,5 @@
+use std::thread::JoinHandle;
+
 use super::*;
 
 fn push_ssh_str(buf: &mut Vec<u8>, s: &[u8]) {
@@ -125,17 +127,19 @@ fn spawn_timeout_test_proxy(
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let next_id = Arc::new(AtomicU64::new(1));
     let handle = thread::spawn(move || {
-        handle_agent_client_with_timeouts(
+        handle_agent_client(
             server,
-            7,
-            std::process::id() as i32,
-            true,
-            &backing_path,
-            comments,
-            policy,
-            pending_tx,
-            wake,
-            next_id,
+            AgentClientContext {
+                tab_id: 7,
+                shell_pid: std::process::id() as i32,
+                skip_ancestry_check: true,
+                backing_sock: backing_path,
+                comments,
+                policy,
+                pending_tx,
+                wake,
+                next_req_id: next_id,
+            },
             timeouts,
         );
     });

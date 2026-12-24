@@ -10,8 +10,9 @@ use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Transition, Tx,
     WheelEvent, col, el, grid,
 };
-use term_core::terminal::TermCursorShape;
+use term_core::terminal::{RenderRow, TermCursorShape};
 
+use crate::fonts::CellMetrics;
 use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows};
 use crate::input::{
     TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
@@ -25,7 +26,7 @@ const SCROLLBAR_HIT_W: f32 = 18.0;
 
 pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let scale = cx.env().scale;
-    let (cols, total_rows, metrics) = state.compute_grid_dims();
+    let (_, total_rows, metrics) = state.compute_grid_dims();
     let (_, vh) = state.viewport_rect_size();
 
     let mut container = col()
@@ -68,23 +69,23 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 cursor: Some((cur_row as i32, cur_col, cur_shape, cur_vis)),
                 focused: state.window_focused,
             };
-            let rows = build_grid_rows(&snap, metrics, scale, &overlay);
-            let mut g = grid(cols, metrics.cell_w, metrics.cell_h, rows)
-                .key("live-grid")
-                .w_full()
-                .grow(1.0)
-                .transition(Transition::none())
-                .ime_cursor()
-                .ime_option_as_alt_mode(OptionAsAlt::Left)
-                .ime_purpose(ImePurpose::Terminal);
-
-            if cur_vis && cur_shape == TermCursorShape::Block && state.window_focused {
-                // Keep the grid caret for IME/accessibility, but draw no opaque block over text.
-                g = g.grid_caret(cur_col, cur_row);
-            }
-
+            let caret = (cur_vis && cur_shape == TermCursorShape::Block && state.window_focused)
+                .then_some((cur_col, cur_row));
             let pane_rows = usize::from(total_rows);
-            g = attach_pane_interactions(g, 0, pane_rows, true);
+            let g = attach_pane_interactions(
+                pane_grid(
+                    "live-grid",
+                    &snap,
+                    metrics,
+                    scale,
+                    &overlay,
+                    false,
+                    caret,
+                ),
+                0,
+                pane_rows,
+                true,
+            );
             container = container.child(g);
         } else {
             // MUD-client style split scrollback (~75% top scrollback / ~25% bottom live tail)
@@ -100,13 +101,16 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 cursor: None,
                 focused: false,
             };
-            let top_grid_rows = build_grid_rows(&top_snap, metrics, scale, &top_overlay);
             let top_grid = attach_pane_interactions(
-                grid(cols, metrics.cell_w, metrics.cell_h, top_grid_rows)
-                    .key("scrollback-grid")
-                    .w_full()
-                    .h_full()
-                    .transition(Transition::none()),
+                pane_grid(
+                    "scrollback-grid",
+                    &top_snap,
+                    metrics,
+                    scale,
+                    &top_overlay,
+                    true,
+                    None,
+                ),
                 top_start,
                 top_rows,
                 false,
@@ -136,23 +140,26 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 cursor: cur_in_bottom.then_some((cur_row as i32, cur_col, cur_shape, cur_vis)),
                 focused: state.window_focused,
             };
-            let bot_grid_rows = build_grid_rows(&bot_snap, metrics, scale, &bot_overlay);
-            let mut bot_grid = grid(cols, metrics.cell_w, metrics.cell_h, bot_grid_rows)
-                .key("live-tail-grid")
-                .w_full()
-                .grow(1.0)
-                .transition(Transition::none())
-                .ime_cursor()
-                .ime_option_as_alt_mode(OptionAsAlt::Left)
-                .ime_purpose(ImePurpose::Terminal);
-
-            if cur_in_bottom && cur_vis && cur_shape == TermCursorShape::Block && state.window_focused
-            {
-                let rel_row = ((cur_row as i32) - bottom_start) as u16;
-                // Keep the grid caret for IME/accessibility, but draw no opaque block over text.
-                bot_grid = bot_grid.grid_caret(cur_col, rel_row);
-            }
-            bot_grid = attach_pane_interactions(bot_grid, bottom_start, bottom_rows, true);
+            let caret = (cur_in_bottom
+                && cur_vis
+                && cur_shape == TermCursorShape::Block
+                && state.window_focused)
+                .then(|| ((cur_row as i32) - bottom_start) as u16)
+                .map(|rel_row| (cur_col, rel_row));
+            let bot_grid = attach_pane_interactions(
+                pane_grid(
+                    "live-tail-grid",
+                    &bot_snap,
+                    metrics,
+                    scale,
+                    &bot_overlay,
+                    false,
+                    caret,
+                ),
+                bottom_start,
+                bottom_rows,
+                true,
+            );
 
             container = container
                 .child(top_pane)
@@ -183,6 +190,37 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     container
+}
+
+
+fn pane_grid(
+    key: &'static str,
+    snap: &[RenderRow],
+    metrics: CellMetrics,
+    scale: f32,
+    overlay: &GridOverlay<'_>,
+    full_height: bool,
+    caret: Option<(u16, u16)>,
+) -> El {
+    let cols = snap.first().map_or(2, |row| row.cells.len() as u16);
+    let rows = build_grid_rows(snap, metrics, scale, overlay);
+    let mut g = grid(cols, metrics.cell_w, metrics.cell_h, rows)
+        .key(key)
+        .w_full()
+        .transition(Transition::none());
+    if full_height {
+        g = g.h_full();
+    } else {
+        g = g.grow(1.0)
+            .ime_cursor()
+            .ime_option_as_alt_mode(OptionAsAlt::Left)
+            .ime_purpose(ImePurpose::Terminal);
+    }
+    if let Some((col, row)) = caret {
+        // Keep the grid caret for IME/accessibility, but draw no opaque block over text.
+        g = g.grid_caret(col, row);
+    }
+    g
 }
 
 fn attach_pane_interactions(

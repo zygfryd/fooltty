@@ -2,15 +2,14 @@
 //! non-secret prompt detection, and `--askpass` helper client with `/dev/tty` fallback.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
@@ -22,193 +21,13 @@ use crate::process_info::{
     peer_credentials, process_pgrp, process_tty_matches,
 };
 use crate::pty::set_cloexec;
+use crate::unix_socket::AcceptThread;
+
+pub use crate::runtime::{ensure_askpass_helper_script, generate_tab_token, window_runtime_dir};
 
 pub const ENV_ASKPASS_SOCK: &str = "FOOLTTY_ASKPASS_SOCK";
 pub const ENV_ASKPASS_TOKEN: &str = "FOOLTTY_ASKPASS_TOKEN";
 const MAX_ASKPASS_REQUEST_BYTES: usize = 16 * 1024;
-
-/// Keep some room for socket names (`a`, `agent`, `s<tab-id>`) inside the 104-byte
-/// macOS `UNIX_PATH_MAX` limit.
-#[cfg(target_os = "linux")]
-const RUNTIME_PARENT_MAX_LEN: usize = 48;
-const RUNTIME_DIR_ATTEMPTS: usize = 16;
-
-fn random_hex_suffix() -> io::Result<String> {
-    let mut bytes = [0u8; 8];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|err| io::Error::other(format!("OS CSPRNG unavailable: {err}")))?;
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
-}
-
-/// Confirm `path` is a real directory owned by `uid` with no group/other permissions.
-fn verify_private_dir(path: &Path, uid: u32) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "runtime path must be a real directory, not a symlink",
-        ));
-    }
-    if meta.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime directory is not owned by the current user",
-        ));
-    }
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime directory permissions are too broad",
-        ));
-    }
-    Ok(())
-}
-
-fn create_private_runtime_dir(parent: &Path, uid: u32) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    for _ in 0..RUNTIME_DIR_ATTEMPTS {
-        let suffix = random_hex_suffix()?;
-        let candidate = parent.join(format!("t-{pid}-{suffix}"));
-        match DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => {
-                let verify = (|| -> io::Result<()> {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                        .open(&candidate)?;
-                    let meta = file.metadata()?;
-                    if !meta.is_dir() || meta.uid() != uid {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "runtime directory owner mismatch",
-                        ));
-                    }
-                    let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
-                    if rc != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let meta = file.metadata()?;
-                    if meta.permissions().mode() & 0o077 != 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "runtime directory permissions are too broad",
-                        ));
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = verify {
-                    let _ = fs::remove_dir(&candidate);
-                    return Err(err);
-                }
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique runtime directory",
-    ))
-}
-
-/// Short `0700` per-window runtime directory keeping all Unix socket paths well under
-/// macOS's 104-byte `UNIX_PATH_MAX`.
-///
-/// The directory name includes a CSPRNG random suffix and is created atomically with
-/// mode `0700`, then verified via `O_NOFOLLOW | O_DIRECTORY` and `fstat`/`fchmod` so a
-/// pre-created `/tmp` symlink or directory cannot redirect or hijack it.
-pub fn window_runtime_dir() -> io::Result<PathBuf> {
-    let uid = current_uid();
-    let mut parents = Vec::new();
-    #[cfg(target_os = "linux")]
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        let xdg_path = PathBuf::from(&xdg);
-        if !xdg.is_empty()
-            && xdg.len() <= RUNTIME_PARENT_MAX_LEN
-            && xdg_path.is_absolute()
-            && verify_private_dir(&xdg_path, uid).is_ok()
-        {
-            parents.push(xdg_path);
-        }
-    }
-    parents.push(PathBuf::from("/tmp"));
-
-    let mut last_err = None;
-    for parent in parents {
-        match create_private_runtime_dir(&parent, uid) {
-            Ok(dir) => return Ok(dir),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::other("no usable runtime directory parent")))
-}
-
-/// Generate a cryptographically random 256-bit hex capability token for a tab.
-pub fn generate_tab_token() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-/// Create a tiny `0700` executable wrapper script inside the `0700` runtime dir so
-/// `SSH_ASKPASS`, `GIT_ASKPASS`, and `SUDO_ASKPASS` (which execute a path directly without
-/// argument splitting) invoke `<current_exe> --askpass "$@"`.
-pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
-    verify_private_dir(runtime_dir, current_uid())?;
-    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
-    let script_path = runtime_dir.join("ask");
-    let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
-    let content = format!("#!/bin/sh\nexec '{exe_escaped}' --askpass \"$@\"\n");
-
-    for _ in 0..RUNTIME_DIR_ATTEMPTS {
-        let temp_path = runtime_dir.join(format!(".ask-{}", random_hex_suffix()?));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp_path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        };
-        let write_result = (|| -> io::Result<()> {
-            file.write_all(content.as_bytes())?;
-            file.flush()?;
-            let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })();
-        drop(file);
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&temp_path, &script_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        return Ok(script_path);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a temporary askpass script",
-    ))
-}
 
 /// Detect non-secret askpass prompts (e.g. OpenSSH `(yes/no` host-key confirmations,
 /// `git` `Username for` prompts) so they aren't awkwardly masked with asterisks by default.
@@ -369,10 +188,8 @@ struct WireAskpassResp {
 
 /// Per-window askpass listener owning `.../a` (`0600`) and routing verified requests to UI.
 pub struct AskpassServer {
-    socket_path: PathBuf,
+    listener: AcceptThread,
     bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
-    stop: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<UnixListener>>,
     rx: mpsc::Receiver<PendingAskpass>,
 }
 
@@ -410,30 +227,34 @@ impl AskpassServer {
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let bindings = Arc::new(Mutex::new(HashMap::<u64, AskpassTabBinding>::new()));
-        let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let limit = ConnectionLimit::new();
 
         let b_clone = Arc::clone(&bindings);
-        let stop_clone = Arc::clone(&stop);
-        let handle = thread::Builder::new()
-            .name("fooltty-askpass".into())
-            .spawn(move || {
-                accept_loop(listener, b_clone, tx, wake, stop_clone, next_id, limit)
-            })?;
-
-        Ok(Self {
+        let listener = AcceptThread::spawn(
             socket_path,
-            bindings,
-            stop,
-            accept_thread: Some(handle),
-            rx,
-        })
+            "fooltty-askpass".into(),
+            listener,
+            ConnectionLimit::new(),
+            move |stream, slot| {
+                let bindings = Arc::clone(&b_clone);
+                let tx = tx.clone();
+                let wake = Arc::clone(&wake);
+                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                let _ = thread::Builder::new()
+                    .name("fooltty-askpass-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_askpass_conn(stream, req_id, bindings, tx, wake);
+                    });
+            },
+        )?;
+
+        Ok(Self { listener, bindings, rx })
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.listener.socket_path()
     }
 
     pub fn register_tab(&self, binding: AskpassTabBinding) {
@@ -450,93 +271,9 @@ impl AskpassServer {
 
     /// Stop the accept thread and transfer the owned listener FD for Linux `execve` live restart.
     /// Returns `None` when the accept thread is unavailable so restore can rebind cleanly.
-    pub fn release_for_exec(mut self) -> (Option<RawFd>, PathBuf) {
-        self.stop.store(true, Ordering::SeqCst);
-        let listener = self.accept_thread.take().and_then(|h| h.join().ok());
-        // Prevent Drop from unlinking the socket path.
-        let path = std::mem::take(&mut self.socket_path);
-        match listener {
-            Some(listener) => {
-                let fd = listener.into_raw_fd();
-                crate::pty::clear_cloexec_for_exec(fd);
-                (Some(fd), path)
-            }
-            None => {
-                eprintln!(
-                    "fooltty: warning: askpass accept thread unavailable during live restart"
-                );
-                (None, path)
-            }
-        }
+    pub fn release_for_exec(self) -> (Option<RawFd>, PathBuf) {
+        self.listener.release_for_exec("askpass")
     }
-}
-
-impl Drop for AskpassServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-        if !self.socket_path.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-}
-
-fn accept_loop(
-    listener: UnixListener,
-    bindings: Arc<Mutex<HashMap<u64, AskpassTabBinding>>>,
-    ui_tx: mpsc::Sender<PendingAskpass>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    stop: Arc<AtomicBool>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
-    limit: ConnectionLimit,
-) -> UnixListener {
-    let fd = listener.as_raw_fd();
-    while !stop.load(Ordering::SeqCst) {
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 80) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if rc == 0 {
-            continue;
-        }
-        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            break;
-        }
-        if (pfd.revents & libc::POLLIN) == 0 {
-            continue;
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let Some(slot) = limit.try_acquire() else {
-                    continue;
-                };
-                let b = Arc::clone(&bindings);
-                let tx = ui_tx.clone();
-                let w = Arc::clone(&wake);
-                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                let _ = thread::Builder::new()
-                    .name("fooltty-askpass-conn".into())
-                    .spawn(move || {
-                        let _slot = slot;
-                        handle_askpass_conn(stream, req_id, b, tx, w);
-                    });
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::Interrupted =>
-            {
-                continue;
-            }
-            Err(_) => break,
-        }
-    }
-    listener
 }
 
 fn handle_askpass_conn(

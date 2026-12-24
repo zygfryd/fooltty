@@ -18,6 +18,7 @@ use crate::state::{
     AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PTY_WRITE_STALL_AFTER, SIDEBAR_DIVIDER_W,
     TabState,
 };
+use crate::view::widgets::spinner_el;
 use crate::view::{chrome, ui_font, ui_font_bold};
 
 const TAB_ROW_H: f32 = 34.0;
@@ -163,7 +164,12 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
     let mut icons = row().items_center().gap(4.0).shrink();
 
     if tab.pty_write_stalled(PTY_WRITE_STALL_AFTER) {
-        icons = icons.child(write_throbber_el(tab_id, c.accent));
+        icons = icons.child(spinner_el(
+            format!("tab-write-throbber-{tab_id}"),
+            14.0,
+            1.8,
+            c.accent,
+        ));
     }
 
     // Bell status icon (displayed separately alongside key icon on inactive tabs with unread BEL)
@@ -318,29 +324,6 @@ fn bell_icon_el(tab_id: u64, color: rune::Color) -> El {
     el().key(format!("tab-bell-{tab_id}"))
         .size(14.0, 14.0)
         .shape(shape)
-}
-
-/// Animated ring shown while a tab's PTY input has been stalled for over 500 ms.
-fn write_throbber_el(tab_id: u64, color: rune::Color) -> El {
-    let center = 7.0_f32;
-    let radius = 5.5_f32;
-    let start = -std::f32::consts::FRAC_PI_2;
-    let sweep = std::f32::consts::PI * 1.5;
-    let points: Vec<[f32; 2]> = (0..=20)
-        .map(|i| {
-            let t = i as f32 / 20.0;
-            let angle = start + sweep * t;
-            [
-                center + radius * angle.cos(),
-                center + radius * angle.sin(),
-            ]
-        })
-        .collect();
-    let shape = Shape::new().stroke(points, 1.8, color);
-    el().key(format!("tab-write-throbber-{tab_id}"))
-        .size(14.0, 14.0)
-        .shape(shape)
-        .looping(LoopSpec::rotation(0.9).essential(true))
 }
 
 /// Crisp vector key status icon for pending password/askpass or SSH signature request.

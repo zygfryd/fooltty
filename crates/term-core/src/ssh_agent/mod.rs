@@ -6,14 +6,14 @@ mod protocol;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::wait::{WaitPidFlag, waitpid};
@@ -22,6 +22,7 @@ use nix::unistd::Pid;
 use crate::conn_limit::ConnectionLimit;
 use crate::process_info::{CallerAttribution, current_uid, inspect_caller, is_descendant_of, peer_credentials};
 use crate::pty::{set_cloexec, set_nonblocking};
+use crate::unix_socket::AcceptThread;
 
 pub use protocol::{
     SSH_AGENT_CONSTRAIN_CONFIRM, SSH_AGENT_CONSTRAIN_EXTENSION, SSH_AGENT_CONSTRAIN_LIFETIME,
@@ -268,10 +269,8 @@ impl SignPolicyCache {
 /// intercepting `SSH_AGENTC_SIGN_REQUEST` and stripping upstream confirm constraints.
 pub struct TabSshAgentProxy {
     tab_id: u64,
-    socket_path: PathBuf,
+    listener: AcceptThread,
     shell_pid: Arc<Mutex<i32>>,
-    stop: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<UnixListener>>,
 }
 
 /// Shared state across all per-tab SSH agent proxies in one window.
@@ -345,8 +344,7 @@ impl SshAgentHub {
         skip_ancestry_check: bool,
     ) -> io::Result<TabSshAgentProxy> {
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let shell_pid_arc = Arc::new(Mutex::new(shell_pid));
+        let shell_pid = Arc::new(Mutex::new(shell_pid));
 
         let backing_sock = self.backing.socket_path().to_path_buf();
         let comments = Arc::clone(&self.key_comments);
@@ -354,81 +352,45 @@ impl SshAgentHub {
         let pending_tx = self.pending_tx.clone();
         let wake = Arc::clone(&self.wake);
         let next_id = Arc::clone(&self.next_req_id);
-        let stop_c = Arc::clone(&stop);
-        let spid_c = Arc::clone(&shell_pid_arc);
-        let limit = ConnectionLimit::new();
+        let shell_pid_worker = Arc::clone(&shell_pid);
 
-        let handle = thread::Builder::new()
-            .name(format!("fooltty-ssh-tab-{tab_id}"))
-            .spawn(move || {
-                let fd = listener.as_raw_fd();
-                while !stop_c.load(Ordering::SeqCst) {
-                    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-                    if rc < 0 {
-                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break;
-                    }
-                    if rc == 0 {
-                        continue;
-                    }
-                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                        break;
-                    }
-                    if (pfd.revents & libc::POLLIN) == 0 {
-                        continue;
-                    }
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let Some(slot) = limit.try_acquire() else {
-                                continue;
-                            };
-                            let bs = backing_sock.clone();
-                            let cm = Arc::clone(&comments);
-                            let pol = Arc::clone(&policy);
-                            let ptx = pending_tx.clone();
-                            let wk = Arc::clone(&wake);
-                            let nid = Arc::clone(&next_id);
-                            let sp = *spid_c.lock().unwrap();
-                            let _ = thread::Builder::new()
-                                .name(format!("fooltty-ssh-conn-{tab_id}"))
-                                .spawn(move || {
-                                    let _slot = slot;
-                                    handle_agent_client(
-                                        stream,
-                                        tab_id,
-                                        sp,
-                                        skip_ancestry_check,
-                                        &bs,
-                                        cm,
-                                        pol,
-                                        ptx,
-                                        wk,
-                                        nid,
-                                    );
-                                });
-                        }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock
-                                || e.kind() == io::ErrorKind::Interrupted =>
-                        {
-                            continue;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                listener
-            })?;
-
-        Ok(TabSshAgentProxy {
-            tab_id,
+        let listener = AcceptThread::spawn(
             socket_path,
-            shell_pid: shell_pid_arc,
-            stop,
-            accept_thread: Some(handle),
-        })
+            format!("fooltty-ssh-tab-{tab_id}"),
+            listener,
+            ConnectionLimit::new(),
+            move |stream, slot| {
+                let bs = backing_sock.clone();
+                let cm = Arc::clone(&comments);
+                let pol = Arc::clone(&policy);
+                let ptx = pending_tx.clone();
+                let wk = Arc::clone(&wake);
+                let nid = Arc::clone(&next_id);
+                let sp = *shell_pid_worker.lock().unwrap();
+                let _ = thread::Builder::new()
+                    .name(format!("fooltty-ssh-conn-{tab_id}"))
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_agent_client(
+                            stream,
+                            AgentClientContext {
+                                tab_id,
+                                shell_pid: sp,
+                                skip_ancestry_check,
+                                backing_sock: bs,
+                                comments: cm,
+                                policy: pol,
+                                pending_tx: ptx,
+                                wake: wk,
+                                next_req_id: nid,
+                            },
+                            AGENT_IO_TIMEOUTS,
+                        );
+                    });
+            },
+        )?;
+
+        Ok(TabSshAgentProxy { tab_id, listener, shell_pid })
     }
 
     pub fn try_recv(&self) -> Option<PendingSignRequest> {
@@ -450,7 +412,7 @@ impl TabSshAgentProxy {
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.listener.socket_path()
     }
 
     pub fn set_shell_pid(&self, pid: i32) {
@@ -459,64 +421,21 @@ impl TabSshAgentProxy {
 
     /// Stop the accept thread and transfer the owned listener FD for Linux `execve` live restart.
     /// Returns `None` when the accept thread is unavailable so restore can rebind cleanly.
-    pub fn release_for_exec(mut self) -> (Option<RawFd>, PathBuf) {
-        self.stop.store(true, Ordering::SeqCst);
-        let listener = self.accept_thread.take().and_then(|h| h.join().ok());
-        let path = std::mem::take(&mut self.socket_path);
-        match listener {
-            Some(listener) => {
-                let fd = listener.into_raw_fd();
-                crate::pty::clear_cloexec_for_exec(fd);
-                (Some(fd), path)
-            }
-            None => {
-                eprintln!(
-                    "fooltty: warning: SSH proxy accept thread unavailable during live restart"
-                );
-                (None, path)
-            }
-        }
+    pub fn release_for_exec(self) -> (Option<RawFd>, PathBuf) {
+        self.listener.release_for_exec("SSH proxy")
     }
 }
 
-impl Drop for TabSshAgentProxy {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-        if !self.socket_path.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_agent_client(
-    client: UnixStream,
+struct AgentClientContext {
     tab_id: u64,
     shell_pid: i32,
     skip_ancestry_check: bool,
-    backing_sock: &Path,
+    backing_sock: PathBuf,
     comments: Arc<Mutex<HashMap<Vec<u8>, String>>>,
     policy: Arc<Mutex<SignPolicyCache>>,
     pending_tx: mpsc::Sender<PendingSignRequest>,
     wake: Arc<dyn Fn() + Send + Sync>,
     next_req_id: Arc<AtomicU64>,
-) {
-    handle_agent_client_with_timeouts(
-        client,
-        tab_id,
-        shell_pid,
-        skip_ancestry_check,
-        backing_sock,
-        comments,
-        policy,
-        pending_tx,
-        wake,
-        next_req_id,
-        AGENT_IO_TIMEOUTS,
-    );
 }
 
 fn read_client_frame(
@@ -721,37 +640,32 @@ fn connect_unix_with_timeout(path: &Path, timeout: Duration) -> io::Result<UnixS
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_agent_client_with_timeouts(
+fn handle_agent_client(
     client: UnixStream,
-    tab_id: u64,
-    shell_pid: i32,
-    skip_ancestry_check: bool,
-    backing_sock: &Path,
-    comments: Arc<Mutex<HashMap<Vec<u8>, String>>>,
-    policy: Arc<Mutex<SignPolicyCache>>,
-    pending_tx: mpsc::Sender<PendingSignRequest>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    next_req_id: Arc<AtomicU64>,
+    ctx: AgentClientContext,
     timeouts: AgentIoTimeouts,
 ) {
     let _ = client.set_nonblocking(false);
 
-    // Kernel peer verification: fail-closed on UID mismatch, missing shell_pid, or non-descendant PID.
+    // Kernel peer verification: fail-closed on UID mismatch, missing shell PID, or non-descendant PID.
     let Ok(cred) = peer_credentials(&client) else {
         return;
     };
     if cred.uid != current_uid() {
         return;
     }
-    if !skip_ancestry_check && (shell_pid <= 0 || !is_descendant_of(cred.pid, shell_pid)) {
+    if !ctx.skip_ancestry_check
+        && (ctx.shell_pid <= 0 || !is_descendant_of(cred.pid, ctx.shell_pid))
+    {
         return;
     }
     if !cred.is_alive() {
         return;
     }
 
-    let Ok(upstream) = connect_unix_with_timeout(backing_sock, timeouts.upstream_connect) else {
+    let Ok(upstream) =
+        connect_unix_with_timeout(ctx.backing_sock.as_path(), timeouts.upstream_connect)
+    else {
         return;
     };
 
@@ -765,13 +679,13 @@ fn handle_agent_client_with_timeouts(
                     continue;
                 };
 
-                let cached = policy.lock().unwrap().lookup(&key_blob);
+                let cached = ctx.policy.lock().unwrap().lookup(&key_blob);
                 let approved = match cached {
                     Some(decision) => decision,
                     None => {
                         let comment = match resolve_key_comment(
                             &key_blob,
-                            &comments,
+                            &ctx.comments,
                             &upstream,
                             timeouts.upstream_read,
                             timeouts.upstream_write,
@@ -795,22 +709,22 @@ fn handle_agent_client_with_timeouts(
                         let state = Arc::new(PendingSignState::new());
                         let (rtx, rrx) = mpsc::channel();
                         let req = PendingSignRequest {
-                            id: next_req_id.fetch_add(1, Ordering::Relaxed),
-                            tab_id,
+                            id: ctx.next_req_id.fetch_add(1, Ordering::Relaxed),
+                            tab_id: ctx.tab_id,
                             caller,
                             key,
                             state: Arc::clone(&state),
                             responder: Some(rtx),
                         };
-                        if pending_tx.send(req).is_err() {
+                        if ctx.pending_tx.send(req).is_err() {
                             false
                         } else {
-                            wake();
+                            (ctx.wake)();
                             wait_decision_or_disconnect(
                                 &client,
                                 rrx,
                                 &state,
-                                &wake,
+                                &ctx.wake,
                                 timeouts.pending_decision,
                             )
                         }
@@ -840,7 +754,7 @@ fn handle_agent_client_with_timeouts(
                     &client,
                     msg_type,
                     &payload,
-                    Some(&comments),
+                    Some(&ctx.comments),
                     timeouts,
                 ) {
                     break;

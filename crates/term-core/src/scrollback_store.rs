@@ -10,8 +10,11 @@
 //! A chunk file is `[version][magic][random 128-bit IV][ciphertext...]` where the ciphertext
 //! is a continuous AES-128-CTR encrypted zstd stream of raw terminal output. New output is
 //! compressed/encrypted and appended directly; chunks are finalized and rotated at 10 MB of
-//! uncompressed input. MAC sidecars authenticate the prefix they cover, but do not prevent an
-//! attacker with write access to the state directory from rolling back to an older valid MAC.
+//! uncompressed input.
+//!
+//! Only [`SCROLLBACK_FILE_VERSION`] is accepted today. When introducing new on-disk formats,
+//! keep the version byte and add explicit migration/read support for older versions rather than
+//! changing the layout in place.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -66,15 +69,11 @@ pub fn derive_tab_key(
     key
 }
 
-pub(crate) fn derive_tab_mac_key_for_worker(
+pub(crate) fn derive_tab_mac_key(
     master: &MasterKey,
     session: &str,
     tab_id: u64,
 ) -> Zeroizing<[u8; 32]> {
-    derive_tab_mac_key(master, session, tab_id)
-}
-
-fn derive_tab_mac_key(master: &MasterKey, session: &str, tab_id: u64) -> Zeroizing<[u8; 32]> {
     let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
     let mut key = Zeroizing::new([0u8; 32]);
     let mut info = Vec::with_capacity(40);
@@ -659,6 +658,24 @@ fn read_chunk_envelope(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(data)
 }
 
+fn decode_mac_sidecar(mac_data: &[u8]) -> io::Result<(u64, [u8; 32])> {
+    if mac_data.len() != MAC_FILE_LEN
+        || mac_data[0] != MAC_VERSION
+        || &mac_data[1..1 + MAC_MAGIC.len()] != MAC_MAGIC
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"));
+    }
+    let auth_len = u64::from_le_bytes(
+        mac_data[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"))?,
+    );
+    let tag = mac_data[1 + MAC_MAGIC.len() + 8..]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"))?;
+    Ok((auth_len, tag))
+}
+
 fn verify_chunk_mac(
     path: &Path,
     data: &[u8],
@@ -672,17 +689,7 @@ fn verify_chunk_mac(
     }
     let header = &data[..CHUNK_HEADER_LEN];
     let mac_data = read_bounded_file(&chunk_mac_path(path), MAC_FILE_LEN)?;
-    if mac_data.len() != MAC_FILE_LEN
-        || mac_data[0] != MAC_VERSION
-        || &mac_data[1..1 + MAC_MAGIC.len()] != MAC_MAGIC
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"));
-    }
-    let auth_len = u64::from_le_bytes(
-        mac_data[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
-            .try_into()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk MAC sidecar"))?,
-    );
+    let (auth_len, tag) = decode_mac_sidecar(&mac_data)?;
     let auth_len = usize::try_from(auth_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk too large"))?;
     let file_ct_len = data.len() - CHUNK_HEADER_LEN;
@@ -691,7 +698,7 @@ fn verify_chunk_mac(
     }
     let mut mac = init_chunk_mac(mac_key, session, tab_id, chunk_id, header)?;
     mac.update(&data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + auth_len]);
-    mac.verify_slice(&mac_data[1 + MAC_MAGIC.len() + 8..])
+    mac.verify_slice(&tag)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk authentication failed"))?;
     Ok(auth_len)
 }
@@ -817,13 +824,8 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
 
 fn write_private_temp(parent: &Path, data: &[u8]) -> io::Result<PathBuf> {
     loop {
-        let mut rand = [0u8; 8];
-        getrandom::getrandom(&mut rand)
-            .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
         let mut tmp_name = OsString::from(".tmp-");
-        for b in rand {
-            let _ = write!(&mut tmp_name, "{b:02x}");
-        }
+        tmp_name.push(crate::util::random_hex(8)?);
         let candidate = parent.join(tmp_name);
         match OpenOptions::new()
             .write(true)
@@ -902,17 +904,7 @@ fn finalized_chunk_size(path: &Path) -> Option<usize> {
         return None;
     }
     let mac_data = read_bounded_file(&chunk_mac_path(path), MAC_FILE_LEN).ok()?;
-    if mac_data.len() != MAC_FILE_LEN
-        || mac_data[0] != MAC_VERSION
-        || &mac_data[1..1 + MAC_MAGIC.len()] != MAC_MAGIC
-    {
-        return None;
-    }
-    let auth_len = u64::from_le_bytes(
-        mac_data[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
-            .try_into()
-            .ok()?,
-    );
+    let (auth_len, _tag) = decode_mac_sidecar(&mac_data).ok()?;
     let ciphertext_len = meta.len() - CHUNK_HEADER_LEN as u64;
     (auth_len <= ciphertext_len).then_some(declared)
 }

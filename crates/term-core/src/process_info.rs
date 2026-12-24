@@ -1,5 +1,8 @@
 //! Kernel-verified Unix domain socket peer credentials, process-tree & TTY checks,
 //! and verified caller attribution (binary path, PID, full command line with setuid-root fallback).
+//!
+//! On Linux this requires `SO_PEERPIDFD` + `PIDFD_GET_INFO` and fails closed on kernels without
+//! them. On macOS it uses `LOCAL_PEERPID` + `getpeereid`. No legacy Linux fallback is provided.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -141,6 +144,26 @@ pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxProcStat {
+    ppid: i32,
+    tty_nr: i64,
+}
+
+/// Parse the fields we need from `/proc/<pid>/stat`, skipping the comm field safely.
+#[cfg(target_os = "linux")]
+fn linux_proc_stat(pid: i32) -> Option<LinuxProcStat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat.get(rparen + 2..)?.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let _pgrp = fields.next();
+    let _session = fields.next();
+    let tty_nr = fields.next()?.parse::<i64>().ok()?;
+    Some(LinuxProcStat { ppid, tty_nr })
+}
+
 /// Return the parent PID (`PPID`) of `pid`.
 pub fn parent_pid(pid: i32) -> Option<i32> {
     if pid <= 1 {
@@ -148,13 +171,7 @@ pub fn parent_pid(pid: i32) -> Option<i32> {
     }
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rparen = stat.rfind(')')?;
-        let rest = stat.get(rparen + 2..)?;
-        let mut fields = rest.split_whitespace();
-        let _state = fields.next()?;
-        let ppid_str = fields.next()?;
-        ppid_str.parse::<i32>().ok().filter(|&p| p > 0)
+        linux_proc_stat(pid).map(|s| s.ppid).filter(|&p| p > 0)
     }
     #[cfg(target_os = "macos")]
     {
@@ -205,27 +222,7 @@ pub fn process_tty_matches(pid: i32, slave_path: Option<&str>) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        let Some(rparen) = stat.rfind(')') else {
-            return false;
-        };
-        let Some(rest) = stat.get(rparen + 2..) else {
-            return false;
-        };
-        let mut fields = rest.split_whitespace();
-        let _state = fields.next();
-        let _ppid = fields.next();
-        let _pgrp = fields.next();
-        let _session = fields.next();
-        let Some(tty_nr_str) = fields.next() else {
-            return false;
-        };
-        let Ok(tty_nr) = tty_nr_str.parse::<i64>() else {
-            return false;
-        };
-        tty_nr >= 0 && (tty_nr as u64) == target_rdev
+        linux_proc_stat(pid).is_some_and(|s| s.tty_nr >= 0 && s.tty_nr as u64 == target_rdev)
     }
 
     #[cfg(target_os = "macos")]
@@ -328,11 +325,8 @@ fn format_nul_cmdline(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "macos")]
 fn macos_pidpath(pid: i32) -> Option<String> {
-    unsafe extern "C" {
-        fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
-    }
     let mut buf = [0u8; 4096];
-    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
         return None;
     }

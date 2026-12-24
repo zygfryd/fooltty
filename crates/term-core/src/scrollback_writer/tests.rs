@@ -9,7 +9,7 @@ const TEST_MASTER: [u8; 32] = [0x42; 32];
 fn test_tab(state_home: &Path, session: &str, tab_id: u64) -> TabWriter {
     let master = MasterKey::from_bytes(TEST_MASTER);
     let key = derive_tab_key(&master, session, tab_id);
-    let mac_key = crate::scrollback_store::derive_tab_mac_key_for_worker(
+    let mac_key = crate::scrollback_store::derive_tab_mac_key(
         &master, session, tab_id,
     );
     TabWriter {

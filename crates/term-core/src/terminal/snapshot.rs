@@ -13,7 +13,9 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use serde::{Deserialize, Serialize};
 
-use super::palette::{ColorPalette, RgbColor, TermCursorShape, UnderlineStyle, ansi_index};
+use super::palette::{
+    ColorPalette, ResolvedCellStyle, TermCursorShape, UnderlineStyle, resolve_cell_style,
+};
 
 /// Compact serializable VT state snapshot for Linux live restart (`memfd_create`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,7 +41,7 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
     let screen = grid.screen_lines();
     let total_lines = hist + screen;
 
-    let mut prev_sgr: Option<SgrState> = None;
+    let mut prev_sgr: Option<ResolvedCellStyle> = None;
     let mut prev_hl: Option<String> = None;
     let mut utf8_buf = [0u8; 4];
 
@@ -114,7 +116,7 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
         if idx + 1 < total_lines && !wraps {
             if prev_sgr.is_some_and(|s| !s.is_default(palette)) {
                 out.extend_from_slice(b"\x1b[0m");
-                prev_sgr = Some(SgrState::default_for(palette));
+                prev_sgr = Some(ResolvedCellStyle::default_for(palette));
             }
             out.extend_from_slice(b"\r\n");
         }
@@ -170,92 +172,17 @@ pub(crate) fn write_vt_trailer(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SgrState {
-    fg: RgbColor,
-    bg: RgbColor,
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    strikeout: bool,
-    ul: UnderlineStyle,
-}
-
-impl SgrState {
-    fn default_for(palette: &ColorPalette) -> Self {
-        Self {
-            fg: palette.fg,
-            bg: palette.bg,
-            bold: false,
-            dim: false,
-            italic: false,
-            strikeout: false,
-            ul: UnderlineStyle::None,
-        }
-    }
-
-    fn is_default(&self, palette: &ColorPalette) -> bool {
-        self.fg == palette.fg
-            && self.bg == palette.bg
-            && !self.bold
-            && !self.dim
-            && !self.italic
-            && !self.strikeout
-            && self.ul == UnderlineStyle::None
-    }
-}
-
 #[inline]
 fn is_default_bg(cell: &Cell, palette: &ColorPalette) -> bool {
-    let flags = cell.flags;
-    let dim = flags.contains(Flags::DIM);
-    let bold = flags.contains(Flags::BOLD);
-    let bg = if flags.contains(Flags::INVERSE) {
-        palette.resolve(cell.fg, true, bold, dim)
-    } else {
-        palette.resolve(cell.bg, false, false, false)
-    };
-    bg == palette.bg
+    resolve_cell_style(cell, palette).bg == palette.bg
 }
 
 #[inline]
-fn cell_sgr(cell: &Cell, palette: &ColorPalette) -> SgrState {
-    let flags = cell.flags;
-    let bold = flags.contains(Flags::BOLD);
-    let dim = flags.contains(Flags::DIM);
-    let mut fg = palette.resolve(cell.fg, true, bold, dim);
-    let mut bg = palette.resolve(cell.bg, false, false, false);
-    if flags.contains(Flags::INVERSE) {
-        std::mem::swap(&mut fg, &mut bg);
-    }
-    if flags.contains(Flags::HIDDEN) {
-        fg = bg;
-    }
-    let ul = if flags.contains(Flags::UNDERCURL) {
-        UnderlineStyle::Curly
-    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
-        UnderlineStyle::Double
-    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
-        UnderlineStyle::Dotted
-    } else if flags.contains(Flags::DASHED_UNDERLINE) {
-        UnderlineStyle::Dashed
-    } else if flags.contains(Flags::UNDERLINE) {
-        UnderlineStyle::Single
-    } else {
-        UnderlineStyle::None
-    };
-    SgrState {
-        fg,
-        bg,
-        bold: bold && (dim || ansi_index(cell.fg).is_none()),
-        dim,
-        italic: flags.contains(Flags::ITALIC),
-        strikeout: flags.contains(Flags::STRIKEOUT),
-        ul,
-    }
+fn cell_sgr(cell: &Cell, palette: &ColorPalette) -> ResolvedCellStyle {
+    resolve_cell_style(cell, palette)
 }
 
-fn write_sgr(out: &mut Vec<u8>, cur: SgrState, palette: &ColorPalette) {
+fn write_sgr(out: &mut Vec<u8>, cur: ResolvedCellStyle, palette: &ColorPalette) {
     out.extend_from_slice(b"\x1b[0");
     if cur.bold {
         out.extend_from_slice(b";1");
@@ -266,7 +193,7 @@ fn write_sgr(out: &mut Vec<u8>, cur: SgrState, palette: &ColorPalette) {
     if cur.italic {
         out.extend_from_slice(b";3");
     }
-    match cur.ul {
+    match cur.underline {
         UnderlineStyle::None => {}
         UnderlineStyle::Single => out.extend_from_slice(b";4"),
         UnderlineStyle::Double => out.extend_from_slice(b";4:2"),

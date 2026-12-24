@@ -105,7 +105,6 @@ fn search_input_preserves_standard_os_selection_and_editing_shortcuts() {
     assert_eq!(rt.state.search.edit.text, "fooltty");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn search_refresh_is_debounced_across_content_changes() {
     let mut state = AppState::new_headless_unlocked(80, 24);
@@ -121,5 +120,32 @@ fn search_refresh_is_debounced_across_content_changes() {
 
     state.poll_background(0.12);
     assert_eq!(state.search.matches.len(), 1);
+}
+#[test]
+fn search_input_revert_clears_pending_refresh_scroll_state() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    let tab = &mut state.tabs[0];
+    tab.engine.feed(b"alpha\r\n");
+    state.search.open = true;
+    state.search.edit = rune::TextEdit::new("alpha");
+    state.refresh_search(false);
+    assert_eq!(state.search.matches.len(), 1);
+
+    state.search.edit = rune::TextEdit::new("alphax");
+    state.request_search_refresh(true);
+    assert!(state.search.pending_scroll);
+    assert!(state.search.refresh_due_secs.is_some());
+
+    state.search.edit = rune::TextEdit::new("alpha");
+    state.request_search_refresh(true);
+    assert!(!state.search.pending_scroll);
+    assert!(state.search.refresh_due_secs.is_none());
+
+    state.search.edit = rune::TextEdit::new("alphax");
+    state.request_search_refresh(true);
+    state.close_search();
+    assert!(!state.search.open);
+    assert!(!state.search.pending_scroll);
+    assert!(state.search.refresh_due_secs.is_none());
 }
 

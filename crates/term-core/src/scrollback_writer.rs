@@ -20,9 +20,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::master_key::MasterKey;
 use crate::scrollback_store::{
     SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
-    create_chunk_writer, derive_tab_key, finalize_chunk_file, next_chunk_id_in,
-    prune_old_chunks_with_keys, remove_tab_history_in, tab_history_chunk_path_in,
-    tab_history_finalized_chunk_path_in, write_chunk_mac,
+    create_chunk_writer, derive_tab_key, derive_tab_mac_key, finalize_chunk_file,
+    next_chunk_id_in, prune_old_chunks_with_keys, remove_tab_history_in,
+    tab_history_chunk_path_in, tab_history_finalized_chunk_path_in, write_chunk_mac,
 };
 
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
@@ -280,6 +280,29 @@ fn append_bounded(target: &mut Zeroizing<Vec<u8>>, bytes: &[u8], slot: &ErrorSlo
     *target = Zeroizing::new(replacement);
 }
 
+fn clear_retry_state(tab: &mut TabWriter) {
+    tab.next_retry = None;
+    tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+}
+
+fn flush_retry_buf(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
+    if tab.retry_buf.is_empty() {
+        return true;
+    }
+    let combined = Zeroizing::new(std::mem::take(&mut *tab.retry_buf));
+    match write_stream(tab, combined.as_slice()) {
+        Ok(()) => {
+            clear_retry_state(tab);
+            true
+        }
+        Err((committed, message)) => {
+            mark_failure(tab, slot, message);
+            tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
+            false
+        }
+    }
+}
+
 fn write_batch(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
     if tab.batch_buf.is_empty() {
         return true;
@@ -288,8 +311,7 @@ fn write_batch(tab: &mut TabWriter, slot: &ErrorSlot) -> bool {
     tab.batch_due = None;
     match write_stream(tab, combined.as_slice()) {
         Ok(()) => {
-            tab.next_retry = None;
-            tab.retry_backoff = INITIAL_RETRY_BACKOFF;
+            clear_retry_state(tab);
             true
         }
         Err((committed, message)) => {
@@ -316,17 +338,7 @@ fn queue_or_write(tab: &mut TabWriter, mut bytes: Vec<u8>, slot: &ErrorSlot) {
         if tab.next_retry.is_some_and(|retry| Instant::now() < retry) {
             return;
         }
-        let combined = Zeroizing::new(std::mem::take(&mut *tab.retry_buf));
-        match write_stream(tab, combined.as_slice()) {
-            Ok(()) => {
-                tab.next_retry = None;
-                tab.retry_backoff = INITIAL_RETRY_BACKOFF;
-            }
-            Err((committed, message)) => {
-                mark_failure(tab, slot, message);
-                tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
-            }
-        }
+        let _ = flush_retry_buf(tab, slot);
         return;
     }
     append_bounded(&mut tab.batch_buf, &bytes, slot);
@@ -361,18 +373,7 @@ fn flush_due(tabs: &mut HashMap<TabKey, TabWriter>, force: bool, slot: &ErrorSlo
         if !force && tab.next_retry.is_some_and(|retry| now < retry) {
             continue;
         }
-        let combined = Zeroizing::new(std::mem::take(&mut *tab.retry_buf));
-        match write_stream(tab, combined.as_slice()) {
-            Ok(()) => {
-                tab.next_retry = None;
-                tab.retry_backoff = INITIAL_RETRY_BACKOFF;
-            }
-            Err((committed, message)) => {
-                mark_failure(tab, slot, message);
-                tab.retry_buf = keep_tail(&combined[committed.min(combined.len())..]);
-                ok = false;
-            }
-        }
+        ok &= flush_retry_buf(tab, slot);
     }
     ok
 }
@@ -415,9 +416,7 @@ fn process_cmd(
             initial_prefix,
         } => {
             let key = derive_tab_key(&master, &session, tab_id);
-            let mac_key = crate::scrollback_store::derive_tab_mac_key_for_worker(
-                &master, &session, tab_id,
-            );
+            let mac_key = derive_tab_mac_key(&master, &session, tab_id);
             let chunk_id = match start_chunk_id {
                 Some(id) => Some(id),
                 None => next_chunk_id_in(&state_home, &session, tab_id),

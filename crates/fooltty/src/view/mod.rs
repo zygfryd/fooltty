@@ -4,6 +4,7 @@ pub mod modals;
 pub mod search;
 pub mod sidebar;
 pub mod viewport;
+pub mod widgets;
 
 use rune::{Color, Cursor, Cx, El, TextStyle, Tx, col, el, row, text};
 
@@ -113,40 +114,13 @@ fn context_menu_overlay(state: &AppState) -> Option<El> {
         .fill(c.panel_bg)
         .border(1.0, c.panel_border);
 
-    if let Some(sel) = menu.selected_text.clone() {
-        items = items.child(
-            el().key("ctx-copy")
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .radius(4.0)
-                .items_center()
-                .cursor(Cursor::Pointer)
-                .fill(c.tab_hover_bg)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(sel.clone());
-                    s.context_menu = None;
-                })
-                .child(text("Copy").font(ui_font(12.5)).color(c.text_primary)),
-        );
+    if let Some(item) = context_menu_item("ctx-copy", "Copy", menu.selected_text.clone(), &c) {
+        items = items.child(item);
     }
-
-    if let Some(url) = menu.link_url.clone() {
-        items = items.child(
-            el().key("ctx-copy-link")
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .radius(4.0)
-                .items_center()
-                .cursor(Cursor::Pointer)
-                .fill(c.tab_hover_bg)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(url.clone());
-                    s.context_menu = None;
-                })
-                .child(text("Copy Link").font(ui_font(12.5)).color(c.text_primary)),
-        );
+    if let Some(item) =
+        context_menu_item("ctx-copy-link", "Copy Link", menu.link_url.clone(), &c)
+    {
+        items = items.child(item);
     }
 
     let x = menu.x.clamp(4.0, (state.window_size.0 - 164.0).max(4.0));
@@ -160,5 +134,29 @@ fn context_menu_overlay(state: &AppState) -> Option<El> {
                 s.context_menu = None;
             })
             .child(items.absolute(x, y)),
+    )
+}
+
+fn context_menu_item(
+    key: &'static str,
+    label: &'static str,
+    value: Option<String>,
+    c: &ChromeColors,
+) -> Option<El> {
+    let value = value?;
+    Some(
+        el().key(key)
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .radius(4.0)
+            .items_center()
+            .cursor(Cursor::Pointer)
+            .fill(c.tab_hover_bg)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                tx.copy(value.clone());
+                s.context_menu = None;
+            })
+            .child(text(label).font(ui_font(12.5)).color(c.text_primary)),
     )
 }

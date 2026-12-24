@@ -1,5 +1,6 @@
-//! Linux `memfd_create` + `execve` live restart serialization and restoration (Section 9).
-//! Isolates all inherited-FD `unsafe` handoff logic cleanly away from general UI state.
+//! Background named-session unlock/restore and Linux `memfd_create` + `execve` live restart
+//! serialization/restoration (Section 9). Keeps inherited-FD `unsafe` handoff logic out of the
+//! general UI state module.
 
 use std::io;
 use std::path::PathBuf;
@@ -7,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
-use rune::TextEdit;
-use term_core::askpass::{AskpassServer, TabAskpassQueue, ensure_askpass_helper_script};
+use term_core::askpass::AskpassServer;
+use term_core::runtime::ensure_askpass_helper_script;
 use term_core::live_restart::LiveRestartState;
 use term_core::master_key::MasterKey;
 use term_core::pty::PtySession;
@@ -19,13 +20,11 @@ use term_core::scrollback_store::{
 };
 #[cfg(target_os = "linux")]
 use term_core::scrollback_store::release_session_lock_for_exec;
-use term_core::ssh_agent::{BackingSshAgent, RememberDuration, SshAgentHub, TabSignQueue};
+use term_core::ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
-#[cfg(target_os = "linux")]
-use zeroize::Zeroize;
 
-use super::tab::{TabState, make_askpass_binding};
+use super::tab::{TabState, TabRuntime, make_askpass_binding};
 use super::{
     AppState, MAX_SIDEBAR_WIDTH, MAX_SPLIT_RATIO, MIN_SIDEBAR_WIDTH, MIN_SPLIT_RATIO,
     StartupModalFocus, StartupRestoreStage,
@@ -371,31 +370,22 @@ impl AppState {
             }
 
             let pending_writes = st.pending_writes;
-            let tab = TabState {
-                id: st.tab_id,
+            let mut tab = TabState::new(
+                st.tab_id,
                 engine,
-                pty,
-                pty_rx,
-                pty_stop,
-                pty_thread,
-                pty_writer,
-                pty_write_stall_active: false,
-                ssh_proxy,
-                askpass_token: st.askpass_token,
-                fallback_title,
-                bell_unread: st.bell_unread,
-                termios_password_active: false,
-                termios_dismissed: false,
-                termios_caller: None,
-                askpass_queue: TabAskpassQueue::default(),
-                secure_edit: TextEdit::new(""),
-                secure_show_plain: false,
-                ssh_sign_queue: TabSignQueue::default(),
-                ssh_remember: RememberDuration::Once,
-                exited: false,
-                scrollback_registered: false,
-                scrollback_pending_prefix: Zeroizing::new(st.scrollback_prefix),
-            };
+                TabRuntime {
+                    pty,
+                    pty_rx,
+                    pty_stop,
+                    pty_thread,
+                    pty_writer,
+                    ssh_proxy,
+                    askpass_token: st.askpass_token,
+                    fallback_title,
+                },
+            );
+            tab.bell_unread = st.bell_unread;
+            tab.scrollback_pending_prefix = Zeroizing::new(st.scrollback_prefix);
             if !pending_writes.is_empty() {
                 tab.write_pty(&pending_writes);
             }
@@ -573,34 +563,7 @@ impl AppState {
 
         // 1. Cancel all in-flight askpass & SSH signature modals cleanly, stop reader threads,
         //    and drain any remaining queued PTY output into the terminal engines and writer.
-        let sender = if self.session_name.is_some() && self.master_key.is_some() {
-            self.ensure_scrollback_sender()
-        } else {
-            None
-        };
-        let session_name = self.session_name.clone();
-        for tab in &mut self.tabs {
-            tab.cancel_inflight_modals();
-            let mut drained = tab.stop_reader_thread();
-            if let (Some(sender), Some(session)) = (&sender, &session_name)
-                && !drained.is_empty()
-            {
-                let total: usize = drained.iter().map(Vec::len).sum();
-                let mut combined = Vec::with_capacity(total);
-                for mut chunk in drained {
-                    combined.extend_from_slice(&chunk);
-                    chunk.zeroize();
-                }
-                if sender.append_owned(session, tab.id, combined) {
-                    tab.scrollback_pending_prefix.zeroize();
-                    tab.scrollback_pending_prefix.clear();
-                }
-            } else {
-                for chunk in &mut drained {
-                    chunk.zeroize();
-                }
-            }
-        }
+        self.stop_tab_readers_to_writer(true);
         if let Some(writer) = &self.scrollback_writer
             && !writer.sender().flush_sync()
         {

@@ -29,7 +29,9 @@ pub fn search_bar_overlay(state: &AppState) -> El {
         .placeholder("Search scrollback…", c.text_muted)
         .on_edit(|s: &mut AppState| &mut s.search.edit)
         .on_input_change(|s: &mut AppState, tx: &mut Tx| {
-            s.refresh_search(true);
+            // Full scrollback search can be expensive; defer it to the debounced poll loop.
+            s.request_search_refresh(true);
+            s.schedule_search_wake(tx);
             s.schedule_scrollbar_wake(tx);
         });
 
@@ -82,18 +84,15 @@ pub fn search_bar_overlay(state: &AppState) -> El {
     );
 
     let prev_btn = nav_btn("search-prev", "↑", |s: &mut AppState, tx: &mut Tx| {
-        s.jump_search_match(false);
+        s.refresh_and_jump_search(false);
         s.schedule_scrollbar_wake(tx);
     });
     let next_btn = nav_btn("search-next", "↓", |s: &mut AppState, tx: &mut Tx| {
-        s.jump_search_match(true);
+        s.refresh_and_jump_search(true);
         s.schedule_scrollbar_wake(tx);
     });
     let close_btn = nav_btn("search-close", "×", |s: &mut AppState, tx: &mut Tx| {
-        s.search.open = false;
-        s.search.matches.clear();
-        s.search.active_match = None;
-        s.search.error = None;
+        s.close_search();
         tx.focus(TERMINAL_FOCUS_KEY, false);
     });
 
