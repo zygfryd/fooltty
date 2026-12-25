@@ -20,7 +20,9 @@ use term_core::live_restart::{LiveRestartState, parse_restore_fd_arg};
 use term_core::live_restart::parse_restore_lock_fd_arg;
 
 use fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
-use input::{on_ime, on_key_capture, on_modifier_key, sync_focus_for_active_tab};
+use input::{
+    on_ime, on_key_capture, on_key_up_capture, on_modifier_key, sync_focus_for_active_tab,
+};
 use state::AppState;
 use view::root_view;
 
@@ -88,14 +90,8 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn on_focus(state: &mut AppState, focused: bool, tx: &mut Tx) {
-    state.window_focused = focused;
-    if !focused {
-        state.left_alt_held = false;
-        state.right_alt_held = false;
-    } else {
-        if let Some(tab) = state.active_tab_mut() {
-            tab.refresh_termios_state();
-        }
+    state.notify_window_focus(focused);
+    if focused {
         sync_focus_for_active_tab(state, tx);
     }
 }
@@ -141,6 +137,7 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
         .app_id(app_id)
         .modifier_keys()
         .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture)
         .on_ime(on_ime)
         .on_focus(on_focus)
         .run();

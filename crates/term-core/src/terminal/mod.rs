@@ -288,6 +288,7 @@ impl TerminalEngine {
         });
         let config = Config {
             scrolling_history: scrolling_history.max(DEFAULT_SCROLLBACK_LINES),
+            kitty_keyboard: true,
             ..Config::default()
         };
         let dims = TermDimensions { cols: usize::from(cols), lines: usize::from(rows) };
@@ -482,6 +483,54 @@ impl TerminalEngine {
     #[inline]
     pub fn is_alternate_scroll(&self) -> bool {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    #[inline]
+    pub fn is_app_keypad(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_KEYPAD)
+    }
+
+    #[inline]
+    pub fn is_line_feed_new_line(&self) -> bool {
+        self.term.mode().contains(TermMode::LINE_FEED_NEW_LINE)
+    }
+
+    #[inline]
+    pub fn is_focus_reporting(&self) -> bool {
+        self.term.mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    #[inline]
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        use crate::key_encode::kitty_flags;
+        let mode = self.term.mode();
+        let mut flags = 0u8;
+        if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+            flags |= kitty_flags::DISAMBIGUATE_ESC_CODES;
+        }
+        if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+            flags |= kitty_flags::REPORT_EVENT_TYPES;
+        }
+        if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+            flags |= kitty_flags::REPORT_ALTERNATE_KEYS;
+        }
+        if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+            flags |= kitty_flags::REPORT_ALL_KEYS_AS_ESC;
+        }
+        if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+            flags |= kitty_flags::REPORT_ASSOCIATED_TEXT;
+        }
+        flags
+    }
+
+    #[inline]
+    pub fn key_encode_modes(&self) -> crate::key_encode::KeyEncodeModes {
+        crate::key_encode::KeyEncodeModes {
+            app_cursor: self.is_app_cursor(),
+            app_keypad: self.is_app_keypad(),
+            line_feed_new_line: self.is_line_feed_new_line(),
+            kitty_flags: self.kitty_keyboard_flags(),
+        }
     }
 
     #[inline]

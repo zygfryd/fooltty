@@ -352,19 +352,51 @@ impl AppState {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    /// Switch focus to `tab_id`, automatically clearing its unread bell icon (Section 2).
+    /// Switch focus to `tab_id`, automatically clearing its unread bell icon (Section 2)
+    /// and emitting `DECSET 1004` focus-out/focus-in events when the window is focused.
     pub fn focus_tab(&mut self, tab_id: u64) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
             return;
-        };
-        tab.bell_unread = false;
-        tab.refresh_termios_state();
+        }
+        let prev_id = self.active_tab_id;
+        if self.window_focused && prev_id != tab_id
+            && let Some(prev) = self.tabs.iter().find(|t| t.id == prev_id)
+            && prev.engine.is_focus_reporting()
+        {
+            prev.write_pty(b"\x1b[O");
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.bell_unread = false;
+            tab.refresh_termios_state();
+            if self.window_focused && prev_id != tab_id && tab.engine.is_focus_reporting() {
+                tab.write_pty(b"\x1b[I");
+            }
+        }
         self.active_tab_id = tab_id;
         self.context_menu = None;
         if self.search.open && self.search_refresh_pending() {
             self.refresh_search(false);
         }
         self.sync_modal_transition();
+    }
+
+    /// Update window focus state and emit `DECSET 1004` focus-in (`\x1b[I`) or focus-out
+    /// (`\x1b[O`) to the active tab when enabled.
+    pub fn notify_window_focus(&mut self, focused: bool) {
+        let changed = self.window_focused != focused;
+        self.window_focused = focused;
+        if !focused {
+            self.left_alt_held = false;
+            self.right_alt_held = false;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            if focused {
+                tab.refresh_termios_state();
+            }
+            if changed && tab.engine.is_focus_reporting() {
+                tab.write_pty(if focused { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
     }
 
     /// Switch to next/previous tab wrapping around (Ctrl+Tab / Ctrl+Shift+Tab).
@@ -507,6 +539,13 @@ impl AppState {
             },
         );
 
+        let prev_id = self.active_tab_id;
+        if self.window_focused && prev_id != tab_id
+            && let Some(prev) = self.tabs.iter().find(|t| t.id == prev_id)
+            && prev.engine.is_focus_reporting()
+        {
+            prev.write_pty(b"\x1b[O");
+        }
         let insert_idx = self.active_tab_index().map_or(self.tabs.len(), |i| i + 1);
         self.tabs.insert(insert_idx, tab);
         self.active_tab_id = tab_id;

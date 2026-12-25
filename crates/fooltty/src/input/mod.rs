@@ -1,8 +1,11 @@
 //! Keyboard, Alt/AltGr disambiguation, clipboard/primary selection, scrollback wheel,
 //! mouse selection, link right-click context menus, and SGR mouse reporting handlers.
 
-use rune::{Key, KeyEvent, KeyPlatform, Modifier, Tx};
-use term_core::key_encode::{KeyMods, TermKey, encode_key};
+use rune::{Key, KeyEvent, KeyPlatform, Modifier, PhysicalKeyCode, Tx};
+use term_core::key_encode::{
+    KeyEncodeInput, KeyEncodeModes, KeyEncodeMods, KeyEventKind, TermKey, TermModifierKey,
+    encode_key_ex, kitty_flags,
+};
 use term_core::pty::spawn_new_window_process;
 
 use crate::state::{ActiveModalId, AppState, SecureModalFocus, StartupModalFocus};
@@ -74,16 +77,61 @@ pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
 
 /// Handles `Key::Modifier` transitions routed via `AppSpec::on_key` (Rune routes
 /// `Key::Modifier` through `route_modifier` before `App::on_key_capture`).
-pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Modifier { modifier, pressed } = ev.key {
         match modifier {
             Modifier::AltLeft => state.left_alt_held = pressed,
             Modifier::AltRight | Modifier::AltGraph => state.right_alt_held = pressed,
             _ => {}
         }
+        if !state.is_startup_locked()
+            && !state.is_modal_in_grace()
+            && state.active_modal_id() == ActiveModalId::None
+            && !tx.text_focused()
+            && let Some(term_mod) = rune_modifier_to_term(modifier)
+        {
+            let mods = build_key_encode_mods(state, ev, tx);
+            if let Some(tab) = state.active_tab_mut() {
+                let modes = tab.engine.key_encode_modes();
+                if (modes.kitty_flags & kitty_flags::REPORT_ALL_KEYS_AS_ESC) != 0 {
+                    let event = if pressed { KeyEventKind::Press } else { KeyEventKind::Release };
+                    let input = KeyEncodeInput {
+                        key: TermKey::Modifier(term_mod),
+                        mods,
+                        event,
+                        shifted_key: None,
+                        base_layout_key: None,
+                        text: None,
+                    };
+                    let seq = encode_key_ex(&input, modes);
+                    if !seq.is_empty() {
+                        tab.write_user_input(&seq);
+                    }
+                }
+            }
+        }
         return true;
     }
     false
+}
+
+/// Global capture-phase key-up handler for Kitty Keyboard Protocol `REPORT_EVENT_TYPES` (`:3`).
+pub fn on_key_up_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Modifier { .. })
+        || state.is_startup_locked()
+        || state.is_modal_in_grace()
+        || state.active_modal_id() != ActiveModalId::None
+        || tx.text_focused()
+    {
+        return false;
+    }
+    let wants_releases = state
+        .active_tab()
+        .is_some_and(|t| (t.engine.kitty_keyboard_flags() & kitty_flags::REPORT_EVENT_TYPES) != 0);
+    if !wants_releases {
+        return false;
+    }
+    encode_and_write_terminal_key(state, ev, tx, KeyEventKind::Release)
 }
 
 /// Global capture-phase key handler: runs before focused text fields and elements so
@@ -249,8 +297,14 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // 6. Clipboard shortcuts for terminal viewport (Section 6).
     if !tx.text_focused() && !is_alt_gr {
-        // Copy: Ctrl+Shift+C (Linux) or Cmd+C (macOS when selection exists)
-        if is_terminal_shortcut(ev, tx, 'c', is_mac) {
+        // Copy: Ctrl+Shift+C / Ctrl+Insert (Linux/non-macOS) or Cmd+C (macOS)
+        let is_ctrl_insert = !is_mac
+            && ev.key == Key::Insert
+            && ev.mods.ctrl
+            && !ev.mods.shift
+            && !ev.mods.alt
+            && !ev.mods.logo;
+        if is_terminal_shortcut(ev, tx, 'c', is_mac) || is_ctrl_insert {
             if let Some(sel) = state.active_tab().and_then(|t| t.engine.selected_text()) {
                 tx.copy(sel);
             }
@@ -264,6 +318,30 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             tx.read_clipboard(|s: &mut AppState, content, _| {
                 if !content.text().is_empty() {
                     paste_into_active_tab(s, content.text());
+                }
+            });
+            return true;
+        }
+
+        // Shift+Insert (Linux/non-macOS): paste PRIMARY selection, falling back to clipboard.
+        if !is_mac
+            && ev.key == Key::Insert
+            && ev.mods.shift
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.logo
+        {
+            tx.read_primary_selection(|s: &mut AppState, text, tx| {
+                if let Some(text) = text
+                    && !text.is_empty()
+                {
+                    paste_into_active_tab(s, &text);
+                } else {
+                    tx.read_clipboard(|s: &mut AppState, content, _| {
+                        if !content.text().is_empty() {
+                            paste_into_active_tab(s, content.text());
+                        }
+                    });
                 }
             });
             return true;
@@ -312,67 +390,314 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         }
     }
 
+    let event = if tx.key_repeat() { KeyEventKind::Repeat } else { KeyEventKind::Press };
+    encode_and_write_terminal_key(state, ev, tx, event)
+}
+
+fn build_key_encode_mods(state: &AppState, ev: &KeyEvent, tx: &Tx) -> KeyEncodeMods {
+    let kms = tx.key_modifier_state();
+    let is_alt_gr = kms.alt_graph() || state.right_alt_held;
+    KeyEncodeMods {
+        shift: ev.mods.shift,
+        alt: ev.mods.alt && !is_alt_gr,
+        ctrl: ev.mods.ctrl,
+        super_key: ev.mods.logo,
+        hyper: kms.hyper(),
+        meta: kms.xkb_meta(),
+        caps_lock: kms.caps_lock(),
+        num_lock: kms.num_lock(),
+    }
+}
+
+fn encode_and_write_terminal_key(
+    state: &mut AppState,
+    ev: &KeyEvent,
+    tx: &Tx,
+    event: KeyEventKind,
+) -> bool {
+    let term_mods = build_key_encode_mods(state, ev, tx);
+    let key_base = tx.key_base();
+    let phys_key = tx.physical_key();
+
     let Some(tab) = state.active_tab_mut() else {
         return false;
     };
-
-    // Convert Rune KeyEvent -> TermKey + KeyMods.
-    let term_mods = KeyMods {
-        shift: ev.mods.shift,
-        alt: alt_for_term,
-        ctrl: ev.mods.ctrl,
-    };
-
-    // Note: when Right Alt / AltGr produces a composed character (e.g. Polish ą/ć/ź or German @),
-    // `ev.key` is `Key::Text(s)` and `alt_for_term` is false, so we write the UTF-8 string verbatim!
-    if let Key::Text(text) = &ev.key {
-        if !ev.mods.ctrl && !alt_for_term {
-            tab.write_user_input(text.as_bytes());
-            return true;
-        }
-        // Left Alt + character or Ctrl + character
-        let ch = tx.key_base().or_else(|| text.chars().next());
-        if let Some(c) = ch {
-            let seq = encode_key(TermKey::Char(c), term_mods, tab.engine.is_app_cursor());
-            tab.write_user_input(&seq);
-            return true;
-        }
+    let modes = tab.engine.key_encode_modes();
+    let Some(seq) = encode_rune_key(ev, term_mods, key_base, phys_key, event, modes) else {
         return false;
-    }
-
-    let term_key = match ev.key {
-        Key::Enter => TermKey::Enter,
-        Key::Tab => TermKey::Tab,
-        Key::Backspace => TermKey::Backspace,
-        Key::Escape => TermKey::Escape,
-        Key::Delete => TermKey::Delete,
-        Key::Insert => TermKey::Insert,
-        Key::Home => TermKey::Home,
-        Key::End => TermKey::End,
-        Key::PageUp => TermKey::PageUp,
-        Key::PageDown => TermKey::PageDown,
-        Key::Up => TermKey::Up,
-        Key::Down => TermKey::Down,
-        Key::Left => TermKey::Left,
-        Key::Right => TermKey::Right,
-        Key::Function(n) => TermKey::Function(n),
-        Key::Command(c) => {
-            // Ctrl+<char> and Left Alt+<char> chords may arrive as Key::Command(c).
-            if ev.mods.ctrl || alt_for_term {
-                TermKey::Char(c)
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
     };
-
-    let seq = encode_key(term_key, term_mods, tab.engine.is_app_cursor());
     if !seq.is_empty() {
         tab.write_user_input(&seq);
         return true;
     }
     false
+}
+
+fn encode_rune_key(
+    ev: &KeyEvent,
+    mods: KeyEncodeMods,
+    key_base: Option<char>,
+    phys_key: Option<PhysicalKeyCode>,
+    event: KeyEventKind,
+    modes: KeyEncodeModes,
+) -> Option<Vec<u8>> {
+    let phys_us = phys_key.and_then(physical_key_to_us_char);
+
+    // Detect physical numpad keys when the OS delivers them as text, Enter, or Command.
+    if matches!(ev.key, Key::Text(_) | Key::Enter | Key::Command(_))
+        && let Some(np_key) = phys_key.and_then(physical_key_to_numpad)
+    {
+        let text = match &ev.key {
+            Key::Text(t) if !mods.has_non_shift_mod() => Some(t.as_str()),
+            _ => None,
+        };
+        let input = KeyEncodeInput {
+            key: np_key,
+            mods,
+            event,
+            shifted_key: None,
+            base_layout_key: None,
+            text,
+        };
+        return Some(encode_key_ex(&input, modes));
+    }
+
+    match &ev.key {
+        Key::Text(text) => {
+            let text_ch = text.chars().next();
+            if modes.kitty_flags == 0 {
+                // Legacy mode: Right Alt / AltGr composed UTF-8 text (e.g. Polish ą/ć/ź) arrives
+                // with `mods.alt == false` and is written verbatim.
+                if !mods.ctrl && !mods.alt {
+                    return if event == KeyEventKind::Release {
+                        None
+                    } else {
+                        Some(text.as_bytes().to_vec())
+                    };
+                }
+                let ch = if mods.ctrl {
+                    key_base.or(text_ch)?
+                } else {
+                    resolve_alt_char(text_ch, key_base, mods.shift)?
+                };
+                let input = KeyEncodeInput {
+                    key: TermKey::Char(ch),
+                    mods,
+                    event,
+                    shifted_key: None,
+                    base_layout_key: None,
+                    text: None,
+                };
+                return Some(encode_key_ex(&input, modes));
+            }
+
+            // Kitty Keyboard Protocol mode: separate unshifted codepoint, shifted alternate,
+            // US base-layout alternate, and associated text.
+            let unshifted = key_base
+                .or(text_ch)
+                .or(phys_us)?;
+            let shifted_key = if mods.shift {
+                text_ch.filter(|&c| c != unshifted)
+            } else {
+                None
+            };
+            let base_layout_key = phys_us.filter(|&b| b != unshifted);
+            let assoc_text = if !mods.has_non_shift_mod() {
+                Some(text.as_str())
+            } else {
+                None
+            };
+            let input = KeyEncodeInput {
+                key: TermKey::Char(unshifted),
+                mods,
+                event,
+                shifted_key,
+                base_layout_key,
+                text: assoc_text,
+            };
+            Some(encode_key_ex(&input, modes))
+        }
+        Key::Command(c) => {
+            let allow = mods.ctrl
+                || mods.alt
+                || (modes.kitty_flags != 0 && (mods.super_key || mods.hyper || mods.meta));
+            if !allow {
+                return None;
+            }
+            if modes.kitty_flags == 0 {
+                let input = KeyEncodeInput {
+                    key: TermKey::Char(*c),
+                    mods,
+                    event,
+                    shifted_key: None,
+                    base_layout_key: None,
+                    text: None,
+                };
+                return Some(encode_key_ex(&input, modes));
+            }
+            let unshifted = key_base.unwrap_or(*c);
+            let base_layout_key = phys_us.or(Some(*c)).filter(|&b| b != unshifted);
+            let input = KeyEncodeInput {
+                key: TermKey::Char(unshifted),
+                mods,
+                event,
+                shifted_key: None,
+                base_layout_key,
+                text: None,
+            };
+            Some(encode_key_ex(&input, modes))
+        }
+        other => {
+            let term_key = match other {
+                Key::Enter => TermKey::Enter,
+                Key::Tab => TermKey::Tab,
+                Key::Backspace => TermKey::Backspace,
+                Key::Escape => TermKey::Escape,
+                Key::Delete => TermKey::Delete,
+                Key::Insert => TermKey::Insert,
+                Key::Home => TermKey::Home,
+                Key::End => TermKey::End,
+                Key::PageUp => TermKey::PageUp,
+                Key::PageDown => TermKey::PageDown,
+                Key::Up => TermKey::Up,
+                Key::Down => TermKey::Down,
+                Key::Left => TermKey::Left,
+                Key::Right => TermKey::Right,
+                Key::Function(n) => TermKey::Function(*n),
+                Key::CapsLock => TermKey::CapsLock,
+                Key::ScrollLock => TermKey::ScrollLock,
+                Key::NumLock => TermKey::NumLock,
+                Key::PrintScreen => TermKey::PrintScreen,
+                Key::Pause => TermKey::Pause,
+                Key::ContextMenu => TermKey::Menu,
+                _ => return None,
+            };
+            let input = KeyEncodeInput {
+                key: term_key,
+                mods,
+                event,
+                shifted_key: None,
+                base_layout_key: None,
+                text: None,
+            };
+            Some(encode_key_ex(&input, modes))
+        }
+    }
+}
+
+/// Choose the character for a legacy `Left Alt + <key>` chord:
+/// - Keep shifted/typed ASCII characters (so `Alt+Shift+.` sends `\x1b>` and `Alt+Shift+a` sends `\x1bA`).
+/// - Recover ASCII `key_base` when macOS Option composed a non-ASCII symbol (e.g. `Option+a` -> `å`).
+/// - Preserve non-ASCII layout keys (e.g. Russian/Greek `Alt+ф`) when both are non-ASCII.
+fn resolve_alt_char(text_ch: Option<char>, key_base: Option<char>, shift: bool) -> Option<char> {
+    if let Some(c) = text_ch {
+        if c.is_ascii() {
+            return Some(c);
+        }
+        if let Some(base) = key_base
+            && base.is_ascii()
+        {
+            return Some(if shift { base.to_ascii_uppercase() } else { base });
+        }
+        return Some(c);
+    }
+    key_base.map(|base| if shift { base.to_ascii_uppercase() } else { base })
+}
+
+fn rune_modifier_to_term(modifier: Modifier) -> Option<TermModifierKey> {
+    match modifier {
+        Modifier::ShiftLeft => Some(TermModifierKey::ShiftLeft),
+        Modifier::ControlLeft => Some(TermModifierKey::ControlLeft),
+        Modifier::AltLeft => Some(TermModifierKey::AltLeft),
+        Modifier::SuperLeft => Some(TermModifierKey::SuperLeft),
+        Modifier::HyperLeft => Some(TermModifierKey::HyperLeft),
+        Modifier::MetaLeft => Some(TermModifierKey::MetaLeft),
+        Modifier::ShiftRight => Some(TermModifierKey::ShiftRight),
+        Modifier::ControlRight => Some(TermModifierKey::ControlRight),
+        Modifier::AltRight => Some(TermModifierKey::AltRight),
+        Modifier::SuperRight => Some(TermModifierKey::SuperRight),
+        Modifier::HyperRight => Some(TermModifierKey::HyperRight),
+        Modifier::MetaRight => Some(TermModifierKey::MetaRight),
+        _ => None,
+    }
+}
+
+fn physical_key_to_numpad(code: PhysicalKeyCode) -> Option<TermKey> {
+    match code {
+        PhysicalKeyCode::Numpad0 => Some(TermKey::NumpadDigit(0)),
+        PhysicalKeyCode::Numpad1 => Some(TermKey::NumpadDigit(1)),
+        PhysicalKeyCode::Numpad2 => Some(TermKey::NumpadDigit(2)),
+        PhysicalKeyCode::Numpad3 => Some(TermKey::NumpadDigit(3)),
+        PhysicalKeyCode::Numpad4 => Some(TermKey::NumpadDigit(4)),
+        PhysicalKeyCode::Numpad5 => Some(TermKey::NumpadDigit(5)),
+        PhysicalKeyCode::Numpad6 => Some(TermKey::NumpadDigit(6)),
+        PhysicalKeyCode::Numpad7 => Some(TermKey::NumpadDigit(7)),
+        PhysicalKeyCode::Numpad8 => Some(TermKey::NumpadDigit(8)),
+        PhysicalKeyCode::Numpad9 => Some(TermKey::NumpadDigit(9)),
+        PhysicalKeyCode::NumpadDecimal => Some(TermKey::NumpadDecimal),
+        PhysicalKeyCode::NumpadDivide => Some(TermKey::NumpadDivide),
+        PhysicalKeyCode::NumpadMultiply => Some(TermKey::NumpadMultiply),
+        PhysicalKeyCode::NumpadSubtract => Some(TermKey::NumpadSubtract),
+        PhysicalKeyCode::NumpadAdd => Some(TermKey::NumpadAdd),
+        PhysicalKeyCode::NumpadEnter => Some(TermKey::NumpadEnter),
+        PhysicalKeyCode::NumpadEqual => Some(TermKey::NumpadEqual),
+        PhysicalKeyCode::NumpadComma => Some(TermKey::NumpadComma),
+        _ => None,
+    }
+}
+
+fn physical_key_to_us_char(code: PhysicalKeyCode) -> Option<char> {
+    match code {
+        PhysicalKeyCode::KeyA => Some('a'),
+        PhysicalKeyCode::KeyB => Some('b'),
+        PhysicalKeyCode::KeyC => Some('c'),
+        PhysicalKeyCode::KeyD => Some('d'),
+        PhysicalKeyCode::KeyE => Some('e'),
+        PhysicalKeyCode::KeyF => Some('f'),
+        PhysicalKeyCode::KeyG => Some('g'),
+        PhysicalKeyCode::KeyH => Some('h'),
+        PhysicalKeyCode::KeyI => Some('i'),
+        PhysicalKeyCode::KeyJ => Some('j'),
+        PhysicalKeyCode::KeyK => Some('k'),
+        PhysicalKeyCode::KeyL => Some('l'),
+        PhysicalKeyCode::KeyM => Some('m'),
+        PhysicalKeyCode::KeyN => Some('n'),
+        PhysicalKeyCode::KeyO => Some('o'),
+        PhysicalKeyCode::KeyP => Some('p'),
+        PhysicalKeyCode::KeyQ => Some('q'),
+        PhysicalKeyCode::KeyR => Some('r'),
+        PhysicalKeyCode::KeyS => Some('s'),
+        PhysicalKeyCode::KeyT => Some('t'),
+        PhysicalKeyCode::KeyU => Some('u'),
+        PhysicalKeyCode::KeyV => Some('v'),
+        PhysicalKeyCode::KeyW => Some('w'),
+        PhysicalKeyCode::KeyX => Some('x'),
+        PhysicalKeyCode::KeyY => Some('y'),
+        PhysicalKeyCode::KeyZ => Some('z'),
+        PhysicalKeyCode::Digit0 => Some('0'),
+        PhysicalKeyCode::Digit1 => Some('1'),
+        PhysicalKeyCode::Digit2 => Some('2'),
+        PhysicalKeyCode::Digit3 => Some('3'),
+        PhysicalKeyCode::Digit4 => Some('4'),
+        PhysicalKeyCode::Digit5 => Some('5'),
+        PhysicalKeyCode::Digit6 => Some('6'),
+        PhysicalKeyCode::Digit7 => Some('7'),
+        PhysicalKeyCode::Digit8 => Some('8'),
+        PhysicalKeyCode::Digit9 => Some('9'),
+        PhysicalKeyCode::Minus => Some('-'),
+        PhysicalKeyCode::Equal => Some('='),
+        PhysicalKeyCode::BracketLeft => Some('['),
+        PhysicalKeyCode::BracketRight => Some(']'),
+        PhysicalKeyCode::Backslash => Some('\\'),
+        PhysicalKeyCode::Semicolon => Some(';'),
+        PhysicalKeyCode::Quote => Some('\''),
+        PhysicalKeyCode::Backquote => Some('`'),
+        PhysicalKeyCode::Comma => Some(','),
+        PhysicalKeyCode::Period => Some('.'),
+        PhysicalKeyCode::Slash => Some('/'),
+        PhysicalKeyCode::Space => Some(' '),
+        _ => None,
+    }
 }
 
 /// Handle `App::on_ime` composition commits (dead keys, CJK, emoji picker) on the terminal.

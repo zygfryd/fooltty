@@ -152,6 +152,12 @@ pub(crate) fn write_vt_trailer(
     if modes.contains(TermMode::APP_CURSOR) {
         out.extend_from_slice(b"\x1b[?1h");
     }
+    if modes.contains(TermMode::APP_KEYPAD) {
+        out.extend_from_slice(b"\x1b=");
+    }
+    if modes.contains(TermMode::LINE_FEED_NEW_LINE) {
+        out.extend_from_slice(b"\x1b[20h");
+    }
     if modes.contains(TermMode::BRACKETED_PASTE) {
         out.extend_from_slice(b"\x1b[?2004h");
     }
@@ -175,6 +181,25 @@ pub(crate) fn write_vt_trailer(
     }
     if modes.contains(TermMode::FOCUS_IN_OUT) {
         out.extend_from_slice(b"\x1b[?1004h");
+    }
+    let mut kitty_flags = 0u8;
+    if modes.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        kitty_flags |= 1 << 0;
+    }
+    if modes.contains(TermMode::REPORT_EVENT_TYPES) {
+        kitty_flags |= 1 << 1;
+    }
+    if modes.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        kitty_flags |= 1 << 2;
+    }
+    if modes.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        kitty_flags |= 1 << 3;
+    }
+    if modes.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        kitty_flags |= 1 << 4;
+    }
+    if kitty_flags != 0 {
+        let _ = write!(out, "\x1b[>{kitty_flags}u");
     }
 }
 

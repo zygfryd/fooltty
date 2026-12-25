@@ -251,3 +251,50 @@ fn tracks_mouse_modes_encodings_alternate_scroll_and_snapshot_roundtrip() {
     restored.feed(b"\x1b[?1007h");
     assert!(restored.is_alternate_scroll());
 }
+
+#[test]
+fn tracks_kitty_keyboard_modes_app_keypad_lnm_focus_and_snapshot_roundtrip() {
+    use crate::key_encode::kitty_flags;
+
+    let mut engine = TerminalEngine::new(80, 24);
+    assert_eq!(engine.kitty_keyboard_flags(), 0);
+    assert!(!engine.is_app_keypad());
+    assert!(!engine.is_line_feed_new_line());
+    assert!(!engine.is_focus_reporting());
+
+    // Push Kitty keyboard flags (disambiguate + event types + alternate keys = 7) and query (?u)
+    let ev = engine.feed(b"\x1b[>7u\x1b[?u");
+    assert_eq!(
+        engine.kitty_keyboard_flags(),
+        kitty_flags::DISAMBIGUATE_ESC_CODES
+            | kitty_flags::REPORT_EVENT_TYPES
+            | kitty_flags::REPORT_ALTERNATE_KEYS
+    );
+    assert!(
+        ev.pty_writes.iter().any(|w| w == b"\x1b[?7u"),
+        "CSI ? u query must reply with active Kitty flags, got {:?}",
+        ev.pty_writes
+    );
+
+    // Enable DECKPAM (ESC =), LNM (CSI 20 h), and DECSET 1004 focus reporting
+    engine.feed(b"\x1b=\x1b[20h\x1b[?1004h");
+    assert!(engine.is_app_keypad());
+    assert!(engine.is_line_feed_new_line());
+    assert!(engine.is_focus_reporting());
+
+    // VT snapshot roundtrip preserves all keyboard & focus modes
+    let snap = engine.export_vt_snapshot();
+    let mut restored = TerminalEngine::new(80, 24);
+    restored.restore_vt_snapshot(&snap);
+    assert_eq!(restored.kitty_keyboard_flags(), 7);
+    assert!(restored.is_app_keypad());
+    assert!(restored.is_line_feed_new_line());
+    assert!(restored.is_focus_reporting());
+
+    // Pop/reset Kitty flags and DECKPNM (ESC >)
+    restored.feed(b"\x1b[=0;1u\x1b>\x1b[20l\x1b[?1004l");
+    assert_eq!(restored.kitty_keyboard_flags(), 0);
+    assert!(!restored.is_app_keypad());
+    assert!(!restored.is_line_feed_new_line());
+    assert!(!restored.is_focus_reporting());
+}

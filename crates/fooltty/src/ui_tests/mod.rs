@@ -5,11 +5,12 @@ use term_core::process_info::CallerAttribution;
 use ssh_agent::{PendingSignRequest, RememberDuration, SshKeyDetails};
 
 use crate::fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
-use crate::input::{on_ime, on_key_capture, on_modifier_key};
+use crate::input::{on_ime, on_key_capture, on_key_up_capture, on_modifier_key};
 use crate::on_focus;
 use crate::state::AppState;
 use crate::view::root_view;
 
+mod keyboard;
 mod modals;
 mod mouse;
 mod pty;
@@ -37,6 +38,7 @@ fn make_headless_app() -> Runtime<AppState> {
     let mut rt = App::new(spec)
         .modifier_keys()
         .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture)
         .on_ime(on_ime)
         .on_focus(on_focus)
         .headless_runtime((1000.0, 640.0), Env::new(true, 1.0));
