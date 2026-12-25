@@ -553,15 +553,16 @@ fn session_tab_order_roundtrips_reconciles_and_handles_corrupt_files() {
         SessionTabOrder { tab_ids: vec![4, 2, 1, 3], active_tab_id: None }
     );
 
-    // Corrupt .tab-order falls back cleanly to ascending disk order.
+    // Corrupt tab_order falls back cleanly to ascending disk order.
     let order_path = paths::tab_order_path_in(&base, session);
+    assert_eq!(order_path.file_name().and_then(|n| n.to_str()), Some("tab_order"));
     fs::write(&order_path, b"corrupt-header\n3\n1\n").unwrap();
     assert_eq!(
         list_ordered_session_tab_ids_in(&base, session),
         SessionTabOrder { tab_ids: vec![1, 2, 3, 4], active_tab_id: None }
     );
 
-    // Saving an empty tab order removes the .tab-order file.
+    // Saving an empty tab order removes the tab_order file.
     save_session_tab_order_in(&base, session, &SessionTabOrder::default()).unwrap();
     assert!(!order_path.exists());
 
@@ -582,6 +583,7 @@ fn tab_cwd_is_encrypted_authenticated_and_isolated_per_tab() {
 
     save_tab_cwd_in(&base, session, 1, &master, &secret_dir).unwrap();
     let cwd_path = paths::tab_cwd_path_in(&base, session, 1);
+    assert_eq!(cwd_path.file_name().and_then(|n| n.to_str()), Some("cwd"));
     assert!(cwd_path.exists());
 
     // Plaintext path must never appear on disk.

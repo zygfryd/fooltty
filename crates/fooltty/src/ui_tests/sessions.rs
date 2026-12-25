@@ -711,9 +711,9 @@ fn named_session_restore_preserves_encrypted_per_tab_cwd_and_isolates_deleted_di
     state.feed_tab_output(tab3, b"tab3\r\n");
     state.persist_scrollback_now();
 
-    // Verify encrypted .cwd file does not leak directory names in plaintext.
-    let cwd1_file = term_core::scrollback_store::tab_history_dir_in(&base, session, tab1).join(".cwd");
-    let raw1 = std::fs::read(&cwd1_file).expect("encrypted .cwd file must exist for tab1");
+    // Verify encrypted cwd file does not leak directory names in plaintext.
+    let cwd1_file = term_core::scrollback_store::tab_history_dir_in(&base, session, tab1).join("cwd");
+    let raw1 = std::fs::read(&cwd1_file).expect("encrypted cwd file must exist for tab1");
     assert!(!raw1.windows(10).any(|w| w == b"proj-alpha"));
     drop(state);
 

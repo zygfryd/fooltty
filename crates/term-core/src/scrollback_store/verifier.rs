@@ -1,4 +1,4 @@
-//! Per-session password verifier (`.verifier`) creation, validation, and pristine cleanup.
+//! Per-session password verifier (`verifier`) creation, validation, and pristine cleanup.
 
 use std::fs;
 use std::io;

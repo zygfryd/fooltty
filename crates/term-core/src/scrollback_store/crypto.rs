@@ -431,7 +431,7 @@ fn init_cwd_mac(
     Ok(mac)
 }
 
-/// Atomically encrypt and authenticate a tab's current working directory (`<tab_id>/.cwd`).
+/// Atomically encrypt and authenticate a tab's current working directory (`<tab_id>/cwd`).
 pub fn save_tab_cwd_in(
     state_home: &Path,
     session: &str,

@@ -3,7 +3,10 @@
 //! and 10 MB-uncompressed chunk rotation.
 //!
 //! On-disk layout:
-//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/.verifier`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/verifier`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/lock`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/tab_order`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/cwd`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy` (active)
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.<uncompressed_len>.fthy` (finalized)
 //!

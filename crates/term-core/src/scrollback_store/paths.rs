@@ -7,10 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub(super) const CHUNK_EXTENSION: &str = "fthy";
-pub(super) const VERIFIER_FILE: &str = ".verifier";
-pub(super) const SESSION_LOCK_FILE: &str = ".lock";
-pub(super) const TAB_ORDER_FILE: &str = ".tab-order";
-pub(super) const TAB_CWD_FILE: &str = ".cwd";
+pub(super) const VERIFIER_FILE: &str = "verifier";
+pub(super) const SESSION_LOCK_FILE: &str = "lock";
+pub(super) const TAB_ORDER_FILE: &str = "tab_order";
+pub(super) const TAB_CWD_FILE: &str = "cwd";
 
 pub(super) fn verifier_path_in(state_home: &Path, session: &str) -> PathBuf {
     session_history_dir_in(state_home, session).join(VERIFIER_FILE)
