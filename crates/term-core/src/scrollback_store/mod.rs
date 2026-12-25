@@ -96,6 +96,121 @@ pub fn remove_tab_history_in(state_home: &Path, session: &str, tab_id: u64) {
     crate::shell_history::remove_tab_fish_history(session, tab_id);
 }
 
+const TAB_ORDER_HEADER: &str = "v1";
+const TAB_ORDER_MAX_BYTES: usize = 64 * 1024;
+
+/// Persisted sidebar tab ordering and active tab selection for a named session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionTabOrder {
+    pub tab_ids: Vec<u64>,
+    pub active_tab_id: Option<u64>,
+}
+
+/// Atomically persist the sidebar tab order and active tab for a named session.
+/// When `order.tab_ids` is empty, removes the order file so closed sessions leave no stale order.
+pub fn save_session_tab_order_in(
+    state_home: &Path,
+    session: &str,
+    order: &SessionTabOrder,
+) -> std::io::Result<()> {
+    let path = paths::tab_order_path_in(state_home, session);
+    let mut seen = std::collections::HashSet::with_capacity(order.tab_ids.len());
+    let mut unique_ids = Vec::with_capacity(order.tab_ids.len());
+    for &id in &order.tab_ids {
+        if id > 0 && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+    let active = order.active_tab_id.filter(|id| seen.contains(id));
+    let mut payload = String::with_capacity(16 + unique_ids.len() * 8);
+    payload.push_str(TAB_ORDER_HEADER);
+    payload.push('\n');
+    if let Some(active_id) = active {
+        use std::fmt::Write as _;
+        let _ = writeln!(payload, "active={active_id}");
+    }
+    for id in unique_ids {
+        use std::fmt::Write as _;
+        let _ = writeln!(payload, "{id}");
+    }
+    fs_util::write_private_atomic(&path, payload.as_bytes())
+}
+
+/// Load the persisted tab order for a named session, returning default/empty if missing or corrupt.
+pub fn load_session_tab_order_in(state_home: &Path, session: &str) -> SessionTabOrder {
+    let path = paths::tab_order_path_in(state_home, session);
+    let Ok(bytes) = fs_util::read_bounded_file(&path, TAB_ORDER_MAX_BYTES) else {
+        return SessionTabOrder::default();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return SessionTabOrder::default();
+    };
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some(TAB_ORDER_HEADER) {
+        return SessionTabOrder::default();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut tab_ids = Vec::new();
+    let mut active_tab_id = None;
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("active=") {
+            if let Ok(id) = val.parse::<u64>()
+                && id > 0
+            {
+                active_tab_id = Some(id);
+            }
+            continue;
+        }
+        if let Ok(id) = line.parse::<u64>()
+            && id > 0
+            && seen.insert(id)
+        {
+            tab_ids.push(id);
+        }
+    }
+    let active_tab_id = active_tab_id.filter(|id| seen.contains(id));
+    SessionTabOrder { tab_ids, active_tab_id }
+}
+
+/// List existing on-disk tab IDs for a session reconciled against the saved sidebar order:
+/// - Preserves the saved order for all tabs that still exist on disk.
+/// - Appends any extra on-disk tabs not present in the saved order in ascending numeric order.
+/// - Returns the saved `active_tab_id` if it is among the restored tabs.
+pub fn list_ordered_session_tab_ids_in(state_home: &Path, session: &str) -> SessionTabOrder {
+    let disk_ids = list_session_tab_ids_in(state_home, session);
+    if disk_ids.is_empty() {
+        return SessionTabOrder::default();
+    }
+    let disk_set: std::collections::HashSet<u64> = disk_ids.iter().copied().collect();
+    let saved = load_session_tab_order_in(state_home, session);
+
+    let mut ordered = Vec::with_capacity(disk_ids.len());
+    let mut placed = std::collections::HashSet::with_capacity(disk_ids.len());
+    for id in saved.tab_ids {
+        if disk_set.contains(&id) && placed.insert(id) {
+            ordered.push(id);
+        }
+    }
+    for id in disk_ids {
+        if placed.insert(id) {
+            ordered.push(id);
+        }
+    }
+    let active_tab_id = saved.active_tab_id.filter(|id| placed.contains(id));
+    SessionTabOrder { tab_ids: ordered, active_tab_id }
+}
+
 /// Result of restoring chunks for one tab with a per-tab uncompressed byte budget.
 #[derive(Debug, Default)]
 pub struct LoadedHistory {

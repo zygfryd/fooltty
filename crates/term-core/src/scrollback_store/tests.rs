@@ -507,3 +507,63 @@ fn session_lock_stays_held_across_release_and_adopt_for_exec() {
     drop(reacquired);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_tab_order_roundtrips_reconciles_and_handles_corrupt_files() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-tab-order-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let session = "order-sess";
+
+    // Create on-disk tab dirs 1, 2, 3, 4
+    for id in [1u64, 2, 3, 4] {
+        ensure_tab_history_dir(&tab_history_dir_in(&base, session, id)).unwrap();
+    }
+
+    // Without a saved order file, falls back to ascending numeric order with active=None.
+    assert_eq!(
+        list_ordered_session_tab_ids_in(&base, session),
+        SessionTabOrder { tab_ids: vec![1, 2, 3, 4], active_tab_id: None }
+    );
+
+    // Save custom order [3, 1, 99 (non-existent), 3 (dup)] with active=1:
+    // reconciliation drops missing 99, deduplicates 3, preserves [3, 1], and appends [2, 4].
+    save_session_tab_order_in(
+        &base,
+        session,
+        &SessionTabOrder { tab_ids: vec![3, 1, 99, 3], active_tab_id: Some(1) },
+    )
+    .unwrap();
+    assert_eq!(
+        list_ordered_session_tab_ids_in(&base, session),
+        SessionTabOrder { tab_ids: vec![3, 1, 2, 4], active_tab_id: Some(1) }
+    );
+
+    // Active tab pointing to a removed/missing tab falls back to None.
+    save_session_tab_order_in(
+        &base,
+        session,
+        &SessionTabOrder { tab_ids: vec![4, 2, 99], active_tab_id: Some(99) },
+    )
+    .unwrap();
+    assert_eq!(
+        list_ordered_session_tab_ids_in(&base, session),
+        SessionTabOrder { tab_ids: vec![4, 2, 1, 3], active_tab_id: None }
+    );
+
+    // Corrupt .tab-order falls back cleanly to ascending disk order.
+    let order_path = paths::tab_order_path_in(&base, session);
+    fs::write(&order_path, b"corrupt-header\n3\n1\n").unwrap();
+    assert_eq!(
+        list_ordered_session_tab_ids_in(&base, session),
+        SessionTabOrder { tab_ids: vec![1, 2, 3, 4], active_tab_id: None }
+    );
+
+    // Saving an empty tab order removes the .tab-order file.
+    save_session_tab_order_in(&base, session, &SessionTabOrder::default()).unwrap();
+    assert!(!order_path.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}

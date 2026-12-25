@@ -19,9 +19,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::master_key::MasterKey;
 use crate::scrollback_store::{
-    SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter,
+    SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES, ChunkEncryptWriter, SessionTabOrder,
     create_chunk_writer, derive_tab_key, derive_tab_mac_key, finalize_chunk_file,
-    next_chunk_id_in, prune_old_chunks, remove_tab_history_in,
+    next_chunk_id_in, prune_old_chunks, remove_tab_history_in, save_session_tab_order_in,
     tab_history_chunk_path_in, tab_history_finalized_chunk_path_in,
 };
 
@@ -58,6 +58,11 @@ enum Cmd {
         state_home: PathBuf,
         session: String,
         tab_id: u64,
+    },
+    SaveTabOrder {
+        state_home: PathBuf,
+        session: String,
+        order: SessionTabOrder,
     },
     Flush {
         ack: Sender<bool>,
@@ -430,9 +435,24 @@ fn next_timeout(tabs: &HashMap<TabKey, TabWriter>) -> Duration {
     timeout
 }
 
+fn flush_pending_tab_orders(
+    pending_orders: &mut HashMap<(PathBuf, String), SessionTabOrder>,
+    slot: &ErrorSlot,
+) -> bool {
+    let mut ok = true;
+    for ((state_home, session), order) in pending_orders.drain() {
+        if let Err(err) = save_session_tab_order_in(&state_home, &session, &order) {
+            note_error(slot, format!("failed to persist session tab order: {err}"));
+            ok = false;
+        }
+    }
+    ok
+}
+
 fn process_cmd(
     cmd: Cmd,
     tabs: &mut HashMap<TabKey, TabWriter>,
+    pending_orders: &mut HashMap<(PathBuf, String), SessionTabOrder>,
     should_stop: &mut bool,
     slot: &ErrorSlot,
     queued_bytes: &AtomicUsize,
@@ -515,8 +535,16 @@ fn process_cmd(
             tabs.remove(&(session.clone(), tab_id));
             remove_tab_history_in(&state_home, &session, tab_id);
         }
+        Cmd::SaveTabOrder {
+            state_home,
+            session,
+            order,
+        } => {
+            pending_orders.insert((state_home, session), order);
+        }
         Cmd::Flush { ack } => {
             ok = flush_due(tabs, true, slot);
+            ok &= flush_pending_tab_orders(pending_orders, slot);
             let _ = ack.send(ok);
         }
         Cmd::Shutdown { ack } => {
@@ -529,6 +557,7 @@ fn process_cmd(
                     ok = false;
                 }
             }
+            ok &= flush_pending_tab_orders(pending_orders, slot);
             tabs.clear();
             if let Some(ack) = ack {
                 let _ = ack.send(ok);
@@ -541,6 +570,7 @@ fn process_cmd(
 
 fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot, queued_bytes: Arc<AtomicUsize>) {
     let mut tabs: HashMap<TabKey, TabWriter> = HashMap::new();
+    let mut pending_orders: HashMap<(PathBuf, String), SessionTabOrder> = HashMap::new();
     let mut should_stop = false;
     while !should_stop {
         let timeout = next_timeout(&tabs);
@@ -550,13 +580,27 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot, queued_bytes: Arc<AtomicUsize
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if let Some(cmd) = first {
-            let mut ok = process_cmd(cmd, &mut tabs, &mut should_stop, &slot, &queued_bytes);
+            let mut ok = process_cmd(
+                cmd,
+                &mut tabs,
+                &mut pending_orders,
+                &mut should_stop,
+                &slot,
+                &queued_bytes,
+            );
             if should_stop {
                 let _ = ok;
                 break;
             }
             while let Ok(cmd) = rx.try_recv() {
-                ok &= process_cmd(cmd, &mut tabs, &mut should_stop, &slot, &queued_bytes);
+                ok &= process_cmd(
+                    cmd,
+                    &mut tabs,
+                    &mut pending_orders,
+                    &mut should_stop,
+                    &slot,
+                    &queued_bytes,
+                );
                 if should_stop {
                     break;
                 }
@@ -564,9 +608,11 @@ fn worker_loop(rx: Receiver<Cmd>, slot: ErrorSlot, queued_bytes: Arc<AtomicUsize
             let _ = ok;
         }
         if !should_stop {
+            let _ = flush_pending_tab_orders(&mut pending_orders, &slot);
             let _ = flush_due(&mut tabs, false, &slot);
         }
     }
+    let _ = flush_pending_tab_orders(&mut pending_orders, &slot);
     tabs.clear();
 }
 
@@ -670,6 +716,17 @@ impl ScrollbackSender {
         };
         if self.tx.send(cmd).is_err() {
             note_error(&self.error, "scrollback writer unavailable during remove");
+        }
+    }
+
+    pub fn save_tab_order(&self, state_home: PathBuf, session: &str, order: SessionTabOrder) {
+        let cmd = Cmd::SaveTabOrder {
+            state_home,
+            session: session.to_string(),
+            order,
+        };
+        if self.tx.send(cmd).is_err() {
+            note_error(&self.error, "scrollback writer unavailable during save_tab_order");
         }
     }
 

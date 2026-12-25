@@ -158,6 +158,31 @@ impl AppState {
         }
     }
 
+    pub(super) fn persist_tab_order(&mut self) {
+        let Some(session) = self.session_name.clone() else {
+            return;
+        };
+        if self.master_key.is_none() {
+            return;
+        }
+        let Ok(state_home) = self.history_state_home() else {
+            return;
+        };
+        let Some(sender) = self.ensure_scrollback_sender() else {
+            return;
+        };
+        let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let active_tab_id = tab_ids
+            .iter()
+            .copied()
+            .find(|&id| id == self.active_tab_id);
+        sender.save_tab_order(
+            state_home,
+            &session,
+            scrollback_store::SessionTabOrder { tab_ids, active_tab_id },
+        );
+    }
+
     pub(super) fn attach_persistence_to_tabs(&mut self) {
         let pending: Vec<(u64, Zeroizing<Vec<u8>>)> = self
             .tabs
@@ -168,6 +193,7 @@ impl AppState {
         for (tab_id, prefix) in pending {
             self.register_tab_for_persistence(tab_id, None, prefix);
         }
+        self.persist_tab_order();
     }
 
     /// Flush all previously queued scrollback I/O and wait for the worker to finish.

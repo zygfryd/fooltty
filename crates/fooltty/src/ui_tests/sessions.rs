@@ -592,3 +592,88 @@ fn named_session_shell_history_seed_selection_rules() {
         HistorySeed::None
     );
 }
+
+#[test]
+fn named_session_restore_preserves_tab_order_and_active_tab() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-tab-order-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "ordered-work";
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("order-pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("order-pw");
+    state.submit_startup_password();
+    wait_for_session_restore(&mut state);
+
+    let tab1 = state.tabs[0].id;
+    let tab2 = state.spawn_tab_below_active(None).unwrap();
+    let tab3 = state.spawn_tab_below_active(None).unwrap();
+    // Spawn tab4 directly below tab1 (in the middle) -> [tab1, tab4, tab2, tab3]
+    state.focus_tab(tab1);
+    let tab4 = state.spawn_tab_below_active(None).unwrap();
+    assert_eq!(
+        state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab1, tab4, tab2, tab3]
+    );
+
+    // Drag tab3 to index 0 -> [tab3, tab1, tab4, tab2], and focus tab4
+    state.move_tab(tab3, 0);
+    state.focus_tab(tab4);
+    assert_eq!(
+        state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab3, tab1, tab4, tab2]
+    );
+    assert_eq!(state.active_tab_id, tab4);
+
+    for (id, marker) in [
+        (tab1, "TAB1-MARKER\r\n"),
+        (tab2, "TAB2-MARKER\r\n"),
+        (tab3, "TAB3-MARKER\r\n"),
+        (tab4, "TAB4-MARKER\r\n"),
+    ] {
+        state.feed_tab_output(id, marker.as_bytes());
+    }
+    state.persist_scrollback_now();
+    drop(state);
+
+    // Restore into a fresh session window -> must restore exact order [tab3, tab1, tab4, tab2] & active=tab4
+    let mut restored = AppState::new_headless_named_empty(80, 24, session);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("order-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("order-pw");
+    restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
+
+    assert_eq!(
+        restored.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab3, tab1, tab4, tab2]
+    );
+    assert_eq!(restored.active_tab_id, tab4);
+
+    // Close tab1 and move tab2 to top -> [tab2, tab3, tab4], focus tab3, then restore again
+    restored.close_tab(tab1);
+    restored.move_tab(tab2, 0);
+    restored.focus_tab(tab3);
+    restored.persist_scrollback_now();
+    drop(restored);
+
+    let mut restored2 = AppState::new_headless_named_empty(80, 24, session);
+    restored2.scrollback_state_home = Some(base.clone());
+    restored2.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("order-pw");
+    restored2.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("order-pw");
+    restored2.submit_startup_password();
+    wait_for_session_restore(&mut restored2);
+
+    assert_eq!(
+        restored2.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab2, tab3, tab4]
+    );
+    assert_eq!(restored2.active_tab_id, tab3);
+
+    drop(restored2);
+    let _ = std::fs::remove_dir_all(&base);
+}

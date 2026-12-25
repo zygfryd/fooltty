@@ -16,7 +16,8 @@ use term_core::pty::PtySession;
 use term_core::pty_io::PtyIo;
 use term_core::scrollback_store::{
     SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, adopt_inherited_session_lock,
-    ensure_or_verify_session_verifier, list_session_tab_ids_in, load_tab_history_within_limit,
+    ensure_or_verify_session_verifier, list_ordered_session_tab_ids_in,
+    load_tab_history_within_limit,
 };
 #[cfg(target_os = "linux")]
 use term_core::scrollback_store::release_session_lock_for_exec;
@@ -64,6 +65,7 @@ struct RestoredSession {
     master_key: MasterKey,
     session_lock: Option<std::fs::File>,
     tabs: Vec<RestoredTab>,
+    active_tab_id: Option<u64>,
 }
 
 struct SessionRestoreJob {
@@ -120,6 +122,7 @@ fn perform_session_restore(
     }
 
     let mut tabs = Vec::new();
+    let mut restored_active_tab_id = None;
     let session_lock = match acquire_session_lock(&state_home, session) {
         Ok(lock) => Some(lock),
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -148,7 +151,9 @@ fn perform_session_restore(
             return Err("Session restore cancelled");
         }
         wake();
-        for tab_id in list_session_tab_ids_in(&state_home, session) {
+        let saved_order = list_ordered_session_tab_ids_in(&state_home, session);
+        restored_active_tab_id = saved_order.active_tab_id;
+        for tab_id in saved_order.tab_ids {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Session restore cancelled");
             }
@@ -246,6 +251,7 @@ fn perform_session_restore(
         master_key: key,
         session_lock,
         tabs,
+        active_tab_id: restored_active_tab_id,
     })
 }
 
@@ -521,7 +527,10 @@ impl AppState {
         if self.tabs.is_empty() {
             let _ = self.spawn_tab_below_active(None);
         } else if !had_existing_tabs {
-            self.active_tab_id = self.tabs[0].id;
+            self.active_tab_id = restored
+                .active_tab_id
+                .filter(|id| self.tabs.iter().any(|t| t.id == *id))
+                .unwrap_or(self.tabs[0].id);
             self.sync_pty_dimensions();
         }
         for (tab_id, next_id, transition) in registrations {

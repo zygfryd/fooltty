@@ -9,9 +9,14 @@ use std::path::{Path, PathBuf};
 pub(super) const CHUNK_EXTENSION: &str = "fthy";
 pub(super) const VERIFIER_FILE: &str = ".verifier";
 pub(super) const SESSION_LOCK_FILE: &str = ".lock";
+pub(super) const TAB_ORDER_FILE: &str = ".tab-order";
 
 pub(super) fn verifier_path_in(state_home: &Path, session: &str) -> PathBuf {
     session_history_dir_in(state_home, session).join(VERIFIER_FILE)
+}
+
+pub(super) fn tab_order_path_in(state_home: &Path, session: &str) -> PathBuf {
+    session_history_dir_in(state_home, session).join(TAB_ORDER_FILE)
 }
 
 pub(super) fn chunk_mac_path(path: &Path) -> PathBuf {

@@ -374,6 +374,9 @@ impl AppState {
         }
         self.active_tab_id = tab_id;
         self.context_menu = None;
+        if prev_id != tab_id {
+            self.persist_tab_order();
+        }
         if self.search.open && self.search_refresh_pending() {
             self.refresh_search(false);
         }
@@ -552,6 +555,7 @@ impl AppState {
         self.context_menu = None;
         if register_persistence && self.session_name.is_some() && self.master_key.is_some() {
             self.register_tab_for_persistence(tab_id, None, zeroize::Zeroizing::new(Vec::new()));
+            self.persist_tab_order();
         }
         Ok(tab_id)
     }
@@ -580,6 +584,7 @@ impl AppState {
 
         if self.tabs.is_empty() {
             self.active_tab_id = 0;
+            self.persist_tab_order();
             self.should_close_window = true;
             return;
         }
@@ -587,6 +592,8 @@ impl AppState {
             let next_idx = idx.min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
             self.focus_tab(next_id);
+        } else {
+            self.persist_tab_order();
         }
     }
 
@@ -601,6 +608,7 @@ impl AppState {
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
+        self.persist_tab_order();
     }
 
     /// Resize all tabs' VT engines & PTYs when the window or sidebar width changes (`SIGWINCH`).
