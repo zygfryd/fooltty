@@ -175,7 +175,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
         // Always keep the overlay scrollbar at split length (`top_h`) directly on `container`
         // so it never snaps or drops an active drag when entering/exiting split scrollback.
-        if !is_alt {
+        // Omit the hit zone entirely when there is no history so right-edge terminal cells stay selectable.
+        if !is_alt && (tab.engine.history_size() > 0 || state.scrollbar_dragging) {
             container = container.child(overlay_scrollbar(state, top_h));
         }
     }

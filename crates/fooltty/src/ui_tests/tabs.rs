@@ -416,4 +416,25 @@ fn take_changed_window_title_deduplicates_unchanged_titles() {
     assert_eq!(state.take_changed_window_title(), None);
 }
 
+#[test]
+fn overlay_scrollbar_hit_zone_omitted_without_history() {
+    let mut rt = make_headless_app();
+    assert_eq!(rt.state.active_tab().unwrap().engine.history_size(), 0);
+    assert!(
+        rt.find("overlay-scrollbar").is_none(),
+        "empty-history terminal must not mount an invisible scrollbar hit zone over right-edge cells"
+    );
+
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        for i in 0..80 {
+            tab.engine.feed(format!("line {i}\r\n").as_bytes());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.active_tab().unwrap().engine.history_size() > 0);
+    assert!(rt.find("overlay-scrollbar").is_some());
+}
+
+
 

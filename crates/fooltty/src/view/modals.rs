@@ -6,7 +6,7 @@
 //! Both overlays enforce a 0.5-second input grace period upon opening/focus-stealing and
 //! render clear keyboard focus rings for `Tab`/`Shift+Tab`/arrow navigation.
 
-use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
 use ssh_agent::RememberDuration;
 
 use crate::input::{
@@ -60,37 +60,27 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
 
     let tab_id = tab.id;
     let input_focused = !in_grace && focus == SecureModalFocus::Input;
-    let mut input_el = text_input(&tab.secure_edit, ui_font(13.5))
-        .key(SECURE_INPUT_KEY)
-        .label("Secure input")
-        .single_line()
-        .grow(1.0)
-        .min_w(0.0)
-        .h(32.0)
-        .px(10.0)
-        .radius(5.0)
-        .fill(c.input_bg)
-        .border(
-            if input_focused { 2.0 } else { 1.0 },
-            if input_focused { c.key_cyan } else { c.panel_border },
-        )
-        .color(c.text_primary)
-        .opacity(controls_opacity)
-        .placeholder(
-            if tab.secure_show_plain { "Type response…" } else { "Enter secret…" },
-            c.text_muted,
-        )
-        .on_edit(move |s: &mut AppState| {
-            let idx = s.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
-            &mut s.tabs[idx].secure_edit
-        })
-        .on_submit(|s: &mut AppState, tx: &mut Tx| {
-            if s.is_modal_in_grace() {
-                return;
-            }
-            s.submit_secure_input();
-            sync_focus_for_active_tab(s, tx);
-        });
+    let mut input_el = modal_text_input(
+        &tab.secure_edit,
+        SECURE_INPUT_KEY,
+        "Secure input",
+        if tab.secure_show_plain { "Type response…" } else { "Enter secret…" },
+        input_focused,
+        controls_opacity,
+    )
+    .grow(1.0)
+    .min_w(0.0)
+    .on_edit(move |s: &mut AppState| {
+        let idx = s.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
+        &mut s.tabs[idx].secure_edit
+    })
+    .on_submit(|s: &mut AppState, tx: &mut Tx| {
+        if s.is_modal_in_grace() {
+            return;
+        }
+        s.submit_secure_input();
+        sync_focus_for_active_tab(s, tx);
+    });
 
     if in_grace {
         input_el = input_el.focusable(false);
@@ -424,28 +414,49 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let focus = unlock.focus;
     let input_focused = focus == StartupModalFocus::Input;
 
-    let input_el = text_input(&unlock.password, ui_font(13.5))
-        .key(STARTUP_PASSWORD_KEY)
-        .label("Master password")
-        .single_line()
-        .grow(1.0)
-        .min_w(0.0)
-        .h(32.0)
-        .px(10.0)
-        .radius(5.0)
-        .fill(c.input_bg)
-        .border(
-            if input_focused { 2.0 } else { 1.0 },
-            if input_focused { c.key_cyan } else { c.panel_border },
+    let input_el = modal_text_input(
+        &unlock.password,
+        STARTUP_PASSWORD_KEY,
+        "Master password",
+        if unlock.show_plain { "Type password…" } else { "Enter password…" },
+        input_focused,
+        1.0,
+    )
+    .grow(1.0)
+    .min_w(0.0)
+    .on_focus_change(|s: &mut AppState, focused, _tx: &mut Tx| {
+        if focused && let Some(unlock) = s.startup_unlock.as_mut() {
+            unlock.focus = StartupModalFocus::Input;
+        }
+    })
+    .on_edit(|s: &mut AppState| {
+        &mut s
+            .startup_unlock
+            .as_mut()
+            .expect("startup password modal present")
+            .password
+    })
+    .on_submit(|s: &mut AppState, tx: &mut Tx| {
+        s.submit_startup_password_from_input();
+        sync_focus_for_active_tab(s, tx);
+    })
+    .secure()
+    .revealed(unlock.show_plain);
+
+    let confirm_el = unlock.requires_confirmation.then(|| {
+        let confirm_focused = focus == StartupModalFocus::ConfirmInput;
+        modal_text_input(
+            &unlock.confirm_password,
+            STARTUP_CONFIRM_PASSWORD_KEY,
+            "Confirm master password",
+            "Confirm password…",
+            confirm_focused,
+            1.0,
         )
-        .color(c.text_primary)
-        .placeholder(
-            if unlock.show_plain { "Type password…" } else { "Enter password…" },
-            c.text_muted,
-        )
+        .w_full()
         .on_focus_change(|s: &mut AppState, focused, _tx: &mut Tx| {
             if focused && let Some(unlock) = s.startup_unlock.as_mut() {
-                unlock.focus = StartupModalFocus::Input;
+                unlock.focus = StartupModalFocus::ConfirmInput;
             }
         })
         .on_edit(|s: &mut AppState| {
@@ -453,50 +464,14 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
                 .startup_unlock
                 .as_mut()
                 .expect("startup password modal present")
-                .password
+                .confirm_password
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
-            s.submit_startup_password_from_input();
+            s.submit_startup_password();
             sync_focus_for_active_tab(s, tx);
         })
         .secure()
-        .revealed(unlock.show_plain);
-
-    let confirm_el = unlock.requires_confirmation.then(|| {
-        let confirm_focused = focus == StartupModalFocus::ConfirmInput;
-        text_input(&unlock.confirm_password, ui_font(13.5))
-            .key(STARTUP_CONFIRM_PASSWORD_KEY)
-            .label("Confirm master password")
-            .single_line()
-            .w_full()
-            .h(32.0)
-            .px(10.0)
-            .radius(5.0)
-            .fill(c.input_bg)
-            .border(
-                if confirm_focused { 2.0 } else { 1.0 },
-                if confirm_focused { c.key_cyan } else { c.panel_border },
-            )
-            .color(c.text_primary)
-            .placeholder("Confirm password…", c.text_muted)
-            .on_focus_change(|s: &mut AppState, focused, _tx: &mut Tx| {
-                if focused && let Some(unlock) = s.startup_unlock.as_mut() {
-                    unlock.focus = StartupModalFocus::ConfirmInput;
-                }
-            })
-            .on_edit(|s: &mut AppState| {
-                &mut s
-                    .startup_unlock
-                    .as_mut()
-                    .expect("startup password modal present")
-                    .confirm_password
-            })
-            .on_submit(|s: &mut AppState, tx: &mut Tx| {
-                s.submit_startup_password();
-                sync_focus_for_active_tab(s, tx);
-            })
-            .secure()
-            .revealed(unlock.show_plain)
+        .revealed(unlock.show_plain)
     });
 
     let toggle_focused = focus == StartupModalFocus::ToggleVisibility;
@@ -590,4 +565,30 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     );
 
     Some(modal_backdrop("startup-password-backdrop", 220, card))
+}
+
+fn modal_text_input(
+    edit: &TextEdit,
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    focused: bool,
+    opacity: f32,
+) -> El {
+    let c = chrome();
+    text_input(edit, ui_font(13.5))
+        .key(key)
+        .label(label)
+        .single_line()
+        .h(32.0)
+        .px(10.0)
+        .radius(5.0)
+        .fill(c.input_bg)
+        .border(
+            if focused { 2.0 } else { 1.0 },
+            if focused { c.key_cyan } else { c.panel_border },
+        )
+        .color(c.text_primary)
+        .opacity(opacity)
+        .placeholder(placeholder, c.text_muted)
 }

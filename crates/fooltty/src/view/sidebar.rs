@@ -10,13 +10,13 @@
 use std::time::Duration;
 
 use rune::{
-    Cursor, Cycle, Drag, El, LoopSpec, Phase, ScrollPos, ScrollSpec, Shape, Tx, col, el, row, text,
+    Cursor, Cycle, Drag, El, LoopSpec, Phase, ScrollPos, ScrollSpec, Shape, Tx, col, el, memo,
+    row, text,
 };
 
 use crate::input::TERMINAL_FOCUS_KEY;
 use crate::state::{
-    AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PTY_WRITE_STALL_AFTER, SIDEBAR_DIVIDER_W,
-    TabState,
+    AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SIDEBAR_DIVIDER_W, TabState,
 };
 use crate::view::widgets::spinner_el;
 use crate::view::{chrome, ui_font, ui_font_bold};
@@ -138,11 +138,57 @@ fn drop_indicator(key: String) -> El {
 }
 
 fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) -> El {
-    let c = chrome();
     let tab_id = tab.id;
     let is_active = state.active_tab_id == tab_id;
     let is_hovered = state.hovered_tab_id == Some(tab_id);
     let is_dragging = state.dragging_tab_id == Some(tab_id);
+    let title_str = tab.display_title();
+    let stalled = tab.pty_write_stall_active;
+    let bell_unread = tab.bell_unread;
+    let has_key = tab.has_key_icon();
+
+    memo(
+        format!("tab-row-{tab_id}"),
+        (
+            idx,
+            tab_count,
+            is_active,
+            is_hovered,
+            is_dragging,
+            title_str,
+            stalled,
+            bell_unread,
+            has_key,
+        ),
+        || build_tab_row_view(
+            tab_id,
+            idx,
+            tab_count,
+            is_active,
+            is_hovered,
+            is_dragging,
+            title_str,
+            stalled,
+            bell_unread,
+            has_key,
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tab_row_view(
+    tab_id: u64,
+    idx: usize,
+    tab_count: usize,
+    is_active: bool,
+    is_hovered: bool,
+    is_dragging: bool,
+    title_str: &str,
+    stalled: bool,
+    bell_unread: bool,
+    has_key: bool,
+) -> El {
+    let c = chrome();
 
     let bg = if is_active {
         c.tab_active_bg
@@ -152,7 +198,6 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
         rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
     };
 
-    let title_str = tab.display_title();
     let title_el = text(title_str)
         .key(format!("tab-title-{tab_id}"))
         .font(if is_active { ui_font_bold(12.5) } else { ui_font(12.5) })
@@ -163,7 +208,7 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
 
     let mut icons = row().items_center().gap(4.0).shrink();
 
-    if tab.pty_write_stalled(PTY_WRITE_STALL_AFTER) {
+    if stalled {
         icons = icons.child(spinner_el(
             format!("tab-write-throbber-{tab_id}"),
             14.0,
@@ -173,12 +218,12 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
     }
 
     // Bell status icon (displayed separately alongside key icon on inactive tabs with unread BEL)
-    if tab.bell_unread {
+    if bell_unread {
         icons = icons.child(bell_icon_el(tab_id, c.bell_amber));
     }
 
     // Key status icon (displayed separately whenever password/askpass or SSH sign modal is pending)
-    if tab.has_key_icon() {
+    if has_key {
         icons = icons.child(key_icon_el(tab_id, c.key_cyan));
     }
 
@@ -203,7 +248,6 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
         );
 
     let mut row_el = row()
-        .key(format!("tab-row-{tab_id}"))
         .w_full()
         .h(TAB_ROW_H)
         .px(8.0)
@@ -294,7 +338,7 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
         .child(icons)
         .child(close_btn);
 
-    if tab.has_key_icon() {
+    if has_key {
         row_el = row_el.looping(security_attention_flash());
     }
     if is_active {
