@@ -2,6 +2,7 @@
 //! Linux `--restore-fd=<N>`), Linux `SIGUSR1` live-restart self-pipe, Rune window lifecycle,
 //! and in-place `execve` loop.
 
+mod dump;
 mod fonts;
 mod grid_render;
 mod input;
@@ -142,20 +143,32 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
 }
 
 use std::os::fd::RawFd;
+use std::path::PathBuf;
+
+pub(crate) use dump::DumpKind;
 
 const CLI_USAGE: &str = "\
 Usage: fooltty [OPTIONS]
 
 Options:
-  --session <name>   Enable encrypted scrollback and per-tab shell history for a named session
-  -h, --help         Show this help message and exit
-  -V, --version      Show version information and exit";
+  --session <name>           Enable encrypted scrollback and per-tab shell history for a named session
+  --dump-scrollback [path]   Decrypt scrollback chunk(s) (.fthy, tab dir, or --session/--tab) to stdout
+  --dump-history [path]      Decrypt command history (<tab_id>/history or --session/--tab) to stdout
+  --tab <id>                 Tab ID for --dump-scrollback / --dump-history (inferred from path if omitted)
+  -h, --help                 Show this help message and exit
+  -V, --version              Show version information and exit";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CliAction {
     Askpass(Vec<String>),
     Help,
     Version,
+    Dump {
+        kind: DumpKind,
+        path: Option<PathBuf>,
+        session: Option<String>,
+        tab_id: Option<u64>,
+    },
     Run {
         session: Option<String>,
         restore_fd: Option<RawFd>,
@@ -173,6 +186,16 @@ fn parse_non_negative_fd(flag: &str, raw: &str) -> Result<RawFd, String> {
     Ok(fd)
 }
 
+fn parse_positive_tab_id(raw: &str) -> Result<u64, String> {
+    let id: u64 = raw
+        .parse()
+        .map_err(|_| "--tab requires a positive integer tab id".to_string())?;
+    if id == 0 {
+        return Err("--tab requires a positive integer tab id".into());
+    }
+    Ok(id)
+}
+
 pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     // Section 7: `--askpass` helper mode invoked by SSH_ASKPASS / GIT_ASKPASS / SUDO_ASKPASS.
     // All trailing arguments are prompt text and must be forwarded verbatim.
@@ -181,6 +204,8 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     let mut session: Option<String> = None;
+    let mut tab_id: Option<u64> = None;
+    let mut dump_mode: Option<(DumpKind, Option<PathBuf>)> = None;
     let mut restore_fd: Option<RawFd> = None;
     let mut restore_lock_fd: Option<RawFd> = None;
     let mut show_help = false;
@@ -212,6 +237,38 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 session = Some(trimmed.to_string());
                 i += 2;
             }
+            "--tab" => {
+                if tab_id.is_some() {
+                    return Err("--tab may only be specified once".into());
+                }
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--tab requires a positive integer tab id".to_string())?;
+                tab_id = Some(parse_positive_tab_id(value)?);
+                i += 2;
+            }
+            "--dump-scrollback" | "--dump-history" => {
+                if dump_mode.is_some() {
+                    return Err(
+                        "--dump-scrollback and --dump-history may only be specified once".into(),
+                    );
+                }
+                let kind = if arg == "--dump-scrollback" {
+                    DumpKind::Scrollback
+                } else {
+                    DumpKind::History
+                };
+                if let Some(next) = args.get(i + 1)
+                    && !next.is_empty()
+                    && !next.starts_with('-')
+                {
+                    dump_mode = Some((kind, Some(PathBuf::from(next))));
+                    i += 2;
+                } else {
+                    dump_mode = Some((kind, None));
+                    i += 1;
+                }
+            }
             "--askpass" => {
                 return Err("--askpass must be the first argument".into());
             }
@@ -225,6 +282,40 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("--session requires a non-empty session name".into());
                 }
                 session = Some(trimmed.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--tab=") => {
+                if tab_id.is_some() {
+                    return Err("--tab may only be specified once".into());
+                }
+                let value = &arg["--tab=".len()..];
+                tab_id = Some(parse_positive_tab_id(value)?);
+                i += 1;
+            }
+            _ if arg.starts_with("--dump-scrollback=") => {
+                if dump_mode.is_some() {
+                    return Err(
+                        "--dump-scrollback and --dump-history may only be specified once".into(),
+                    );
+                }
+                let value = &arg["--dump-scrollback=".len()..];
+                if value.is_empty() {
+                    return Err("--dump-scrollback requires a non-empty path".into());
+                }
+                dump_mode = Some((DumpKind::Scrollback, Some(PathBuf::from(value))));
+                i += 1;
+            }
+            _ if arg.starts_with("--dump-history=") => {
+                if dump_mode.is_some() {
+                    return Err(
+                        "--dump-scrollback and --dump-history may only be specified once".into(),
+                    );
+                }
+                let value = &arg["--dump-history=".len()..];
+                if value.is_empty() {
+                    return Err("--dump-history requires a non-empty path".into());
+                }
+                dump_mode = Some((DumpKind::History, Some(PathBuf::from(value))));
                 i += 1;
             }
             #[cfg(target_os = "linux")]
@@ -263,6 +354,22 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if restore_lock_fd.is_some() && restore_fd.is_none() {
         return Err("--restore-lock-fd requires --restore-fd".into());
     }
+    if let Some((kind, path)) = dump_mode {
+        if restore_fd.is_some() || restore_lock_fd.is_some() {
+            return Err("dump options cannot be combined with --restore-fd".into());
+        }
+        if path.is_none() && (session.is_none() || tab_id.is_none()) {
+            let flag = match kind {
+                DumpKind::Scrollback => "--dump-scrollback",
+                DumpKind::History => "--dump-history",
+            };
+            return Err(format!("{flag} without a path requires both --session and --tab"));
+        }
+        return Ok(CliAction::Dump { kind, path, session, tab_id });
+    }
+    if tab_id.is_some() {
+        return Err("--tab can only be used with --dump-scrollback or --dump-history".into());
+    }
     if restore_fd.is_some() && session.is_some() {
         return Err("--restore-fd cannot be combined with --session".into());
     }
@@ -285,6 +392,10 @@ fn main() {
         Ok(CliAction::Version) => {
             println!("fooltty {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
+        }
+        Ok(CliAction::Dump { kind, path, session, tab_id }) => {
+            let code = dump::run_dump_cli(kind, path.as_deref(), session.as_deref(), tab_id);
+            std::process::exit(code);
         }
         Ok(CliAction::Run { session, restore_fd, restore_lock_fd }) => {
             (session, restore_fd, restore_lock_fd)

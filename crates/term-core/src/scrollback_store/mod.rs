@@ -35,8 +35,8 @@ use crate::master_key::MasterKey;
 
 pub use crypto::{
     CMDHIST_MAX_PLAINTEXT_BYTES, LoadedCommandHistory, derive_tab_key, finalize_chunk_file,
-    load_chunk_plaintext, load_tab_cmdhist_in, load_tab_cwd_in, save_tab_cmdhist_in,
-    save_tab_cwd_in, write_chunk_mac,
+    load_chunk_plaintext, load_cmdhist_file, load_tab_cmdhist_in, load_tab_cwd_in,
+    save_tab_cmdhist_in, save_tab_cwd_in, write_chunk_mac,
 };
 pub(crate) use crypto::{
     StagedChunkEncryptWriter, StagedFinalizedChunk, TabCmdHistAppender,
@@ -48,9 +48,10 @@ pub use lock::{
 };
 use paths::{chunk_mac_path, list_chunks_checked};
 pub use paths::{
-    encode_session_segment, list_chunks_in, list_session_tab_ids_in, max_chunk_id_in,
-    next_chunk_id_in, next_tab_id, next_tab_id_in, session_history_dir, session_history_dir_in,
-    tab_cmdhist_path_in, tab_history_chunk_path_in, tab_history_dir_in,
+    decode_session_segment, encode_session_segment, infer_session_and_tab_from_path,
+    list_chunks_in, list_chunks_in_dir, list_session_tab_ids_in, max_chunk_id_in,
+    next_chunk_id_in, next_tab_id, next_tab_id_in, parse_chunk_id_from_path, session_history_dir,
+    session_history_dir_in, tab_cmdhist_path_in, tab_history_chunk_path_in, tab_history_dir_in,
     tab_history_finalized_chunk_path_in, tab_history_path, tab_history_path_in, xdg_state_home,
 };
 pub use verifier::{

@@ -761,4 +761,56 @@ fn tab_cmdhist_compaction_uses_delta_growth_not_large_base_size() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn session_segment_decode_and_path_inference_roundtrip() {
+    for name in ["work", "dev-1_2", "my work/team:42", "zażółć gęślą"] {
+        let enc = encode_session_segment(name);
+        assert_eq!(decode_session_segment(&enc).as_deref(), Some(name));
+    }
+    assert_eq!(decode_session_segment(""), None);
+    assert_eq!(decode_session_segment("%"), None);
+    assert_eq!(decode_session_segment("bad%2"), None);
+    assert_eq!(decode_session_segment("bad%ZZ"), None);
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-path-infer-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let tab_dir = tab_history_dir_in(&base, "my work/1", 7);
+    ensure_tab_history_dir(&tab_dir).unwrap();
+    let chunk_path = tab_history_finalized_chunk_path_in(&base, "my work/1", 7, 3, 512);
+    let hist_path = tab_cmdhist_path_in(&base, "my work/1", 7);
+    fs::write(&chunk_path, b"x").unwrap();
+    fs::write(&hist_path, b"x").unwrap();
+
+    assert_eq!(parse_chunk_id_from_path(&chunk_path), Some(3));
+    assert_eq!(parse_chunk_id_from_path(&hist_path), None);
+    assert_eq!(
+        infer_session_and_tab_from_path(&chunk_path),
+        (Some("my work/1".into()), Some(7))
+    );
+    assert_eq!(
+        infer_session_and_tab_from_path(&hist_path),
+        (Some("my work/1".into()), Some(7))
+    );
+    assert_eq!(
+        infer_session_and_tab_from_path(&tab_dir),
+        (Some("my work/1".into()), Some(7))
+    );
+
+    let outside = base.join("standalone.fthy");
+    fs::write(&outside, b"x").unwrap();
+    assert_eq!(infer_session_and_tab_from_path(&outside), (None, None));
+
+    let master = MasterKey::from_bytes([0x11; 32]);
+    let missing = base.join("does-not-exist");
+    assert_eq!(
+        load_cmdhist_file(&missing, &master, "work", 1).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 

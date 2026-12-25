@@ -1031,23 +1031,17 @@ pub fn save_tab_cmdhist_in<T: AsRef<[u8]>>(
     appender.rewrite_compacted(commands)
 }
 
-/// Load and verify all authenticated frames from a tab's `<tab_id>/history` file.
+/// Load and verify all authenticated frames from an explicit encrypted command history file path.
 ///
-/// Returns `Ok(None)` when no history file exists yet. If a crash left a partial trailing frame
-/// after at least one valid frame, keeps all verified leading frames and reports `valid_file_len`
-/// so the next append truncates only the torn tail.
-pub fn load_tab_cmdhist_in(
-    state_home: &Path,
+/// If a crash left a partial trailing frame after at least one valid frame, keeps all verified
+/// leading frames and reports `valid_file_len`.
+pub fn load_cmdhist_file(
+    path: &Path,
+    master: &MasterKey,
     session: &str,
     tab_id: u64,
-    master: &MasterKey,
-) -> io::Result<Option<LoadedCommandHistory>> {
-    let path = super::paths::tab_cmdhist_path_in(state_home, session, tab_id);
-    let data = match read_bounded_file(&path, CMDHIST_MAX_FILE_BYTES) {
-        Ok(data) => Zeroizing::new(data),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
+) -> io::Result<LoadedCommandHistory> {
+    let data = Zeroizing::new(read_bounded_file(path, CMDHIST_MAX_FILE_BYTES)?);
     if data.len() < CMDHIST_FILE_HEADER_LEN
         || &data[1..CMDHIST_FILE_HEADER_LEN] != CMDHIST_FILE_MAGIC
     {
@@ -1183,10 +1177,29 @@ pub fn load_tab_cmdhist_in(
         trim_commands_to_budget(&mut commands);
     }
 
-    Ok(Some(LoadedCommandHistory {
+    Ok(LoadedCommandHistory {
         commands,
         next_frame_seq: expected_seq,
         valid_file_len: pos as u64,
-    }))
+    })
+}
+
+/// Load and verify all authenticated frames from a tab's `<tab_id>/history` file.
+///
+/// Returns `Ok(None)` when no history file exists yet. If a crash left a partial trailing frame
+/// after at least one valid frame, keeps all verified leading frames and reports `valid_file_len`
+/// so the next append truncates only the torn tail.
+pub fn load_tab_cmdhist_in(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    master: &MasterKey,
+) -> io::Result<Option<LoadedCommandHistory>> {
+    let path = super::paths::tab_cmdhist_path_in(state_home, session, tab_id);
+    match load_cmdhist_file(&path, master, session, tab_id) {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 

@@ -57,6 +57,32 @@ pub fn encode_session_segment(session: &str) -> String {
     out
 }
 
+/// Inverse of [`encode_session_segment`], rejecting malformed percent-escapes or empty names.
+pub fn decode_session_segment(encoded: &str) -> Option<String> {
+    if encoded.is_empty() || encoded == "%" {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    (!decoded.is_empty()).then_some(decoded)
+}
+
 /// Session history directory under an explicit XDG state home (pure, testable).
 pub fn session_history_dir_in(state_home: &Path, session: &str) -> PathBuf {
     state_home
@@ -123,9 +149,51 @@ pub(super) fn parse_chunk_stem(stem: &str) -> Option<(u64, Option<u64>)> {
     (size.to_string() == size_part).then_some((id, Some(size)))
 }
 
+/// Parse `<chunk_id>` from a canonical `<chunk_id>.fthy` or `<chunk_id>.<len>.fthy` path.
+pub fn parse_chunk_id_from_path(path: &Path) -> Option<u64> {
+    if path.extension().and_then(|e| e.to_str()) != Some(CHUNK_EXTENSION) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    parse_chunk_stem(stem).map(|(id, _)| id)
+}
+
 pub(super) fn chunk_uncompressed_size_from_path(path: &Path) -> Option<u64> {
     let stem = path.file_stem()?.to_str()?;
     parse_chunk_stem(stem)?.1
+}
+
+/// Best-effort inference of `(session, tab_id)` from a standard fooltty path of the form
+/// `.../sessions/<encoded-session>/<tab_id>` or `.../sessions/<encoded-session>/<tab_id>/<file>`.
+///
+/// Only canonicalizes the directory portion (never following a symlink at a file leaf).
+pub fn infer_session_and_tab_from_path(path: &Path) -> (Option<String>, Option<u64>) {
+    let dir_candidate = if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        path
+    } else {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        }
+    };
+    let resolved = fs::canonicalize(dir_candidate).unwrap_or_else(|_| dir_candidate.to_path_buf());
+    let tab_id = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_canonical_id);
+    let session = resolved
+        .parent()
+        .filter(|session_dir| {
+            session_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("sessions")
+        })
+        .and_then(|session_dir| session_dir.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(decode_session_segment);
+    (session, tab_id)
 }
 
 fn list_session_tab_ids_checked(state_home: &Path, session: &str) -> io::Result<Vec<u64>> {
@@ -155,12 +223,8 @@ pub fn list_session_tab_ids_in(state_home: &Path, session: &str) -> Vec<u64> {
     list_session_tab_ids_checked(state_home, session).unwrap_or_default()
 }
 
-pub(super) fn list_chunks_checked(
-    state_home: &Path,
-    session: &str,
-    tab_id: u64,
-) -> io::Result<Vec<(u64, PathBuf)>> {
-    let dir = tab_history_dir_in(state_home, session, tab_id);
+/// List canonical `.fthy` scrollback chunk files inside a tab directory in ascending chunk-id order.
+pub fn list_chunks_in_dir(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -169,18 +233,21 @@ pub(super) fn list_chunks_checked(
     let mut chunks = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some(CHUNK_EXTENSION) {
-            continue;
-        }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Some((id, _)) = parse_chunk_stem(stem)
-        {
+        if let Some(id) = parse_chunk_id_from_path(&path) {
             chunks.push((id, path));
         }
     }
     chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     chunks.dedup_by_key(|(id, _)| *id);
     Ok(chunks)
+}
+
+pub(super) fn list_chunks_checked(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+) -> io::Result<Vec<(u64, PathBuf)>> {
+    list_chunks_in_dir(&tab_history_dir_in(state_home, session, tab_id))
 }
 
 /// List canonical chunk files for a tab in ascending chunk-id order.
