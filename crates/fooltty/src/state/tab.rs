@@ -54,6 +54,7 @@ pub struct TabState {
     pub(crate) last_fallback_pgrp: Option<i32>,
     pub(crate) last_fallback_title_secs: f64,
     pub(crate) last_cell_px: (u16, u16),
+    pub(crate) last_mouse_cell: Option<(u16, u16)>,
     pub bell_unread: bool,
     pub termios_password_active: bool,
     pub termios_dismissed: bool,
@@ -66,6 +67,8 @@ pub struct TabState {
     pub exited: bool,
     pub scrollback_registered: bool,
     pub scrollback_pending_prefix: Zeroizing<Vec<u8>>,
+    #[cfg(test)]
+    pub(crate) test_pty_writes: RefCell<Vec<Vec<u8>>>,
 }
 
 impl TabState {
@@ -83,6 +86,7 @@ impl TabState {
             last_fallback_pgrp: None,
             last_fallback_title_secs: f64::NEG_INFINITY,
             last_cell_px: (0, 0),
+            last_mouse_cell: None,
             bell_unread: false,
             termios_password_active: false,
             termios_dismissed: false,
@@ -95,6 +99,8 @@ impl TabState {
             exited: false,
             scrollback_registered: false,
             scrollback_pending_prefix: Zeroizing::new(Vec::new()),
+            #[cfg(test)]
+            test_pty_writes: RefCell::new(Vec::new()),
         }
     }
 
@@ -135,6 +141,8 @@ impl TabState {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.test_pty_writes.borrow_mut().push(bytes.to_vec());
         if let (Some(pty), Some(io)) = (&self.pty, &self.pty_io) {
             let _ = io.send(pty, bytes);
         }
@@ -146,9 +154,16 @@ impl TabState {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.test_pty_writes.borrow_mut().push(bytes.to_vec());
         if let (Some(pty), Some(io)) = (&self.pty, &self.pty_io) {
             let _ = io.send_owned(pty, bytes);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_test_pty_writes(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.test_pty_writes.borrow_mut())
     }
 
     /// Send keyboard/IME input and refresh local password-prompt state.

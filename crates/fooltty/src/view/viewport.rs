@@ -7,16 +7,16 @@
 //!   hidden in alt screen; hover/scroll/keyboard visibility + thumb drag & track click)
 
 use rune::{
-    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Transition, Tx,
-    WheelEvent, col, el, grid,
+    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, PointerEvent, Transition,
+    Tx, WheelEvent, col, el, grid,
 };
 use term_core::terminal::TermCursorShape;
 
 use crate::fonts::CellMetrics;
 use crate::grid_render::{BG_BLACK, GridOverlay, GridPaneSlot};
 use crate::input::{
-    TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
-    on_terminal_wheel,
+    TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_pointer_move,
+    on_terminal_secondary_press, on_terminal_wheel,
 };
 use crate::state::{AppState, SPLIT_DIVIDER_H, TabState};
 use crate::view::{chrome, modals, search};
@@ -42,6 +42,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let is_alt = tab.engine.is_alt_screen();
         let display_offset = tab.engine.display_offset();
         let split_active = !is_alt && display_offset > 0;
+        let mouse_reporting = tab.engine.is_mouse_reporting();
 
         let search_matches = if state.search.open {
             state.search.matches.as_slice()
@@ -87,6 +88,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 0,
                 pane_rows,
                 true,
+                mouse_reporting,
             );
             container = container.child(g);
         } else {
@@ -117,6 +119,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 ),
                 top_start,
                 top_rows,
+                false,
                 false,
             );
 
@@ -165,6 +168,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 bottom_start,
                 bottom_rows,
                 true,
+                mouse_reporting,
             );
 
             container = container
@@ -247,31 +251,52 @@ fn attach_pane_interactions(
     start_grid_line: i32,
     pane_rows: usize,
     is_live_pane: bool,
+    mouse_reporting: bool,
 ) -> El {
-    el.cursor(Cursor::Text)
+    let cursor = if is_live_pane && mouse_reporting {
+        Cursor::Default
+    } else {
+        Cursor::Text
+    };
+    let mut el = el
+        .cursor(cursor)
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             on_terminal_drag(s, drag, tx, start_grid_line, pane_rows, is_live_pane);
         })
         .on_wheel(move |s: &mut AppState, ev: WheelEvent, tx: &mut Tx| {
-            let handled = on_terminal_wheel(s, ev, is_live_pane);
+            let handled = on_terminal_wheel(s, ev, tx, start_grid_line, pane_rows, is_live_pane);
             s.schedule_scrollbar_wake(tx);
             handled
         })
-        .on_secondary_press(move |s: &mut AppState, press: PointerPress, tx: &mut Tx| {
-            // Estimate local pane coordinates from window press coordinates.
-            let local_x = (press.x - s.sidebar_width - crate::state::SIDEBAR_DIVIDER_W).max(0.0);
-            let local_y = if is_live_pane && s.active_tab().is_some_and(|t| t.engine.display_offset() > 0 && !t.engine.is_alt_screen()) {
-                let (_, total_rows, m) = s.compute_grid_dims();
-                let (top_rows, _) = s.compute_split_rows(total_rows, m.cell_h);
-                (press.y - (top_rows as f32) * m.cell_h).max(0.0)
-            } else {
-                press.y.max(0.0)
-            };
-            on_terminal_secondary_press(s, press, local_x, local_y, tx, start_grid_line, pane_rows);
-        })
-        .on_middle_press(|s: &mut AppState, tx: &mut Tx| {
+        .on_secondary_press_local(move |s: &mut AppState, ev: PointerEvent, tx: &mut Tx| {
+            on_terminal_secondary_press(s, ev, tx, start_grid_line, pane_rows, is_live_pane);
+        });
+
+    if is_live_pane {
+        el = el
+            .pointer_buttons([
+                PointerButton::Middle,
+                PointerButton::Secondary,
+                PointerButton::Back,
+                PointerButton::Forward,
+            ])
+            .on_pointer_move_local(move |s: &mut AppState, ev: PointerEvent, tx: &mut Tx| {
+                on_terminal_pointer_move(s, ev, tx, start_grid_line, pane_rows);
+            })
+            .on_hover_change(|s: &mut AppState, hovering, tx: &mut Tx| {
+                if !hovering
+                    && let Some(tab) = s.active_tab_mut()
+                {
+                    tab.last_mouse_cell = None;
+                }
+                tx.live_only();
+            });
+    } else {
+        el = el.on_middle_press(|s: &mut AppState, tx: &mut Tx| {
             on_terminal_middle_press(s, tx);
-        })
+        });
+    }
+    el
 }
 
 fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El {

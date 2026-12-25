@@ -13,7 +13,8 @@ mod pointer;
 use modals::{handle_secure_modal_key, handle_ssh_modal_key, handle_startup_password_key};
 use pointer::paste_into_active_tab;
 pub use pointer::{
-    on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press, on_terminal_wheel,
+    on_terminal_drag, on_terminal_middle_press, on_terminal_pointer_move,
+    on_terminal_secondary_press, on_terminal_wheel,
 };
 
 pub const TERMINAL_FOCUS_KEY: &str = "terminal-viewport";

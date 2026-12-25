@@ -452,6 +452,23 @@ impl TerminalEngine {
     }
 
     #[inline]
+    pub fn is_utf8_mouse(&self) -> bool {
+        self.term.mode().contains(TermMode::UTF8_MOUSE)
+    }
+
+    #[inline]
+    pub fn mouse_encoding(&self) -> crate::key_encode::MouseEncoding {
+        let mode = self.term.mode();
+        if mode.contains(TermMode::SGR_MOUSE) {
+            crate::key_encode::MouseEncoding::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            crate::key_encode::MouseEncoding::Utf8
+        } else {
+            crate::key_encode::MouseEncoding::Legacy
+        }
+    }
+
+    #[inline]
     pub fn is_mouse_drag_reporting(&self) -> bool {
         self.term.mode().contains(TermMode::MOUSE_DRAG)
             || self.term.mode().contains(TermMode::MOUSE_MOTION)
@@ -460,6 +477,11 @@ impl TerminalEngine {
     #[inline]
     pub fn is_mouse_motion_reporting(&self) -> bool {
         self.term.mode().contains(TermMode::MOUSE_MOTION)
+    }
+
+    #[inline]
+    pub fn is_alternate_scroll(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
     #[inline]

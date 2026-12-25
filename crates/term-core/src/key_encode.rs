@@ -59,7 +59,7 @@ impl KeyMods {
     }
 }
 
-/// Mouse button for SGR / X10 mouse reporting.
+/// Mouse button for SGR / UTF-8 / legacy X10 mouse reporting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MouseButton {
     Left,
@@ -67,7 +67,22 @@ pub enum MouseButton {
     Right,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
+    Back,
+    Forward,
     None,
+}
+
+/// Wire encoding for terminal mouse reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MouseEncoding {
+    /// Legacy X10 / normal single-byte coordinate encoding (`DECSET 1000`, cols/rows `<= 223`).
+    Legacy,
+    /// UTF-8 extended coordinate encoding (`DECSET 1005`, cols/rows `<= 2015`).
+    Utf8,
+    /// SGR extended decimal coordinate encoding (`DECSET 1006`, unlimited grid coordinates).
+    Sgr,
 }
 
 /// Mouse event action.
@@ -260,6 +275,20 @@ pub fn encode_mouse(
     mods: KeyMods,
     sgr: bool,
 ) -> Vec<u8> {
+    let encoding = if sgr { MouseEncoding::Sgr } else { MouseEncoding::Legacy };
+    encode_mouse_with_encoding(button, action, col, row, mods, encoding)
+}
+
+/// Encode a mouse event using the active terminal [`MouseEncoding`] (`Sgr`, `Utf8`, or `Legacy`).
+/// `col` and `row` are 0-based cell coordinates.
+pub fn encode_mouse_with_encoding(
+    button: MouseButton,
+    action: MouseAction,
+    col: u16,
+    row: u16,
+    mods: KeyMods,
+    encoding: MouseEncoding,
+) -> Vec<u8> {
     let mut cb: u8 = match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
@@ -267,6 +296,10 @@ pub fn encode_mouse(
         MouseButton::None => 3,
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
+        MouseButton::WheelLeft => 66,
+        MouseButton::WheelRight => 67,
+        MouseButton::Back => 128,
+        MouseButton::Forward => 129,
     };
     if matches!(action, MouseAction::Motion) {
         cb |= 32;
@@ -284,23 +317,63 @@ pub fn encode_mouse(
     let cx = col.saturating_add(1);
     let cy = row.saturating_add(1);
 
-    if sgr {
-        let suffix = match action {
-            MouseAction::Release => 'm',
-            MouseAction::Press | MouseAction::Motion => 'M',
-        };
-        format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes()
-    } else {
-        let legacy_cb = if matches!(action, MouseAction::Release) {
-            (cb & !3) | 3
-        } else {
-            cb
-        };
-        if cx <= 223 && cy <= 223 {
-            vec![0x1b, b'[', b'M', legacy_cb.saturating_add(32), (cx as u8) + 32, (cy as u8) + 32]
-        } else {
-            Vec::new()
+    match encoding {
+        MouseEncoding::Sgr => {
+            let suffix = match action {
+                MouseAction::Release => 'm',
+                MouseAction::Press | MouseAction::Motion => 'M',
+            };
+            format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes()
         }
+        MouseEncoding::Utf8 => {
+            if matches!(button, MouseButton::Back | MouseButton::Forward) {
+                return Vec::new();
+            }
+            // xterm DECSET 1005 encodes (coord + 32) as UTF-8 up to U+07FF (coord <= 2015).
+            if cx > 2015 || cy > 2015 {
+                return Vec::new();
+            }
+            let legacy_cb = if matches!(action, MouseAction::Release) {
+                (cb & !3) | 3
+            } else {
+                cb
+            };
+            let mut out = Vec::with_capacity(9);
+            out.extend_from_slice(b"\x1b[M");
+            push_utf8_mouse_coord(&mut out, u32::from(legacy_cb));
+            push_utf8_mouse_coord(&mut out, u32::from(cx));
+            push_utf8_mouse_coord(&mut out, u32::from(cy));
+            out
+        }
+        MouseEncoding::Legacy => {
+            if matches!(button, MouseButton::Back | MouseButton::Forward) {
+                return Vec::new();
+            }
+            let legacy_cb = if matches!(action, MouseAction::Release) {
+                (cb & !3) | 3
+            } else {
+                cb
+            };
+            if cx <= 223 && cy <= 223 {
+                vec![
+                    0x1b,
+                    b'[',
+                    b'M',
+                    legacy_cb.saturating_add(32),
+                    (cx as u8) + 32,
+                    (cy as u8) + 32,
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn push_utf8_mouse_coord(out: &mut Vec<u8>, val: u32) {
+    if let Some(ch) = char::from_u32(val + 32) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
 }
 

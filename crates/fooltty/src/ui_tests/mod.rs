@@ -11,6 +11,7 @@ use crate::state::AppState;
 use crate::view::root_view;
 
 mod modals;
+mod mouse;
 mod pty;
 mod render;
 mod search;

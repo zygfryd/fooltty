@@ -97,6 +97,7 @@ pub struct AppState {
     pub scrollbar_dragging: bool,
     pub scrollbar_visible_until: f64,
     pub wheel_accum_px: f32,
+    pub wheel_accum_x_px: f32,
 
     // Scrollback search UI (Section 4)
     pub search: SearchUi,
@@ -210,6 +211,7 @@ impl AppState {
             scrollbar_dragging: false,
             scrollbar_visible_until: 0.0,
             wheel_accum_px: 0.0,
+            wheel_accum_x_px: 0.0,
             search: SearchUi::default(),
             modal_last_id: ActiveModalId::None,
             modal_grace_until: 0.0,

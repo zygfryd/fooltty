@@ -197,3 +197,57 @@ fn render_rows_matches_snapshot_rows_including_out_of_bounds() {
         assert_eq!(r.cells, converted);
     }
 }
+
+#[test]
+fn tracks_mouse_modes_encodings_alternate_scroll_and_snapshot_roundtrip() {
+    use crate::key_encode::MouseEncoding;
+
+    let mut engine = TerminalEngine::new(80, 24);
+    assert!(!engine.is_mouse_reporting());
+    assert!(!engine.is_mouse_drag_reporting());
+    assert!(!engine.is_mouse_motion_reporting());
+    assert_eq!(engine.mouse_encoding(), MouseEncoding::Legacy);
+    assert!(engine.is_alternate_scroll(), "DECSET 1007 defaults to enabled");
+
+    // DECSET 1000 (click), 1002 (drag), 1003 (any-event motion)
+    engine.feed(b"\x1b[?1000h");
+    assert!(engine.is_mouse_reporting());
+    assert!(!engine.is_mouse_drag_reporting());
+    assert!(!engine.is_mouse_motion_reporting());
+
+    engine.feed(b"\x1b[?1002h");
+    assert!(engine.is_mouse_drag_reporting());
+    assert!(!engine.is_mouse_motion_reporting());
+
+    engine.feed(b"\x1b[?1003h");
+    assert!(engine.is_mouse_drag_reporting());
+    assert!(engine.is_mouse_motion_reporting());
+
+    // DECSET 1005 (UTF-8) vs DECSET 1006 (SGR)
+    engine.feed(b"\x1b[?1005h");
+    assert!(engine.is_utf8_mouse());
+    assert_eq!(engine.mouse_encoding(), MouseEncoding::Utf8);
+
+    engine.feed(b"\x1b[?1006h");
+    assert!(engine.is_sgr_mouse());
+    assert_eq!(engine.mouse_encoding(), MouseEncoding::Sgr);
+
+    // Disable 1006 -> falls back to 1005 (or Legacy if 1005 was replaced by alacritty_terminal)
+    engine.feed(b"\x1b[?1006l\x1b[?1005h");
+    assert_eq!(engine.mouse_encoding(), MouseEncoding::Utf8);
+
+    // DECSET 1007 toggle
+    engine.feed(b"\x1b[?1007l");
+    assert!(!engine.is_alternate_scroll());
+
+    // Snapshot roundtrip must preserve 1003, 1005, and disabled 1007
+    let snap = engine.export_vt_snapshot();
+    let mut restored = TerminalEngine::new(80, 24);
+    restored.restore_vt_snapshot(&snap);
+    assert!(restored.is_mouse_motion_reporting());
+    assert_eq!(restored.mouse_encoding(), MouseEncoding::Utf8);
+    assert!(!restored.is_alternate_scroll());
+
+    restored.feed(b"\x1b[?1007h");
+    assert!(restored.is_alternate_scroll());
+}

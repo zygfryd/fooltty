@@ -164,8 +164,14 @@ pub(crate) fn write_vt_trailer(
     if modes.contains(TermMode::MOUSE_MOTION) {
         out.extend_from_slice(b"\x1b[?1003h");
     }
+    if modes.contains(TermMode::UTF8_MOUSE) {
+        out.extend_from_slice(b"\x1b[?1005h");
+    }
     if modes.contains(TermMode::SGR_MOUSE) {
         out.extend_from_slice(b"\x1b[?1006h");
+    }
+    if !modes.contains(TermMode::ALTERNATE_SCROLL) {
+        out.extend_from_slice(b"\x1b[?1007l");
     }
     if modes.contains(TermMode::FOCUS_IN_OUT) {
         out.extend_from_slice(b"\x1b[?1004h");
