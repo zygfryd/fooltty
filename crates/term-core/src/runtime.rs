@@ -125,22 +125,21 @@ pub fn generate_tab_token() -> String {
     random_hex(32).expect("OS CSPRNG unavailable")
 }
 
-/// Create a tiny `0700` executable wrapper script inside the `0700` runtime dir so
-/// `SSH_ASKPASS`, `GIT_ASKPASS`, and `SUDO_ASKPASS` (which execute a path directly without
-/// argument splitting) invoke `<current_exe> --askpass "$@"`.
-pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
-    verify_private_dir(runtime_dir, current_uid())?;
-    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
-    let script_path = runtime_dir.join("ask");
-    let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
-    let content = format!("#!/bin/sh\nexec '{exe_escaped}' --askpass \"$@\"\n");
-
+/// Atomically write a private file inside `dir` using a random temporary filename,
+/// `O_NOFOLLOW`, `create_new`, explicit `fchmod(mode)`, and rename.
+pub(crate) fn write_private_file_atomic(
+    dir: &Path,
+    file_name: &str,
+    mode: u32,
+    content: &[u8],
+) -> io::Result<PathBuf> {
+    let target = dir.join(file_name);
     for _ in 0..RUNTIME_DIR_ATTEMPTS {
-        let temp_path = runtime_dir.join(format!(".ask-{}", random_hex(8)?));
+        let temp_path = dir.join(format!(".{file_name}-{}", random_hex(8)?));
         let mut file = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o700)
+            .mode(mode)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temp_path)
         {
@@ -149,9 +148,9 @@ pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
             Err(err) => return Err(err),
         };
         let write_result = (|| -> io::Result<()> {
-            file.write_all(content.as_bytes())?;
+            file.write_all(content)?;
             file.flush()?;
-            let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -162,14 +161,25 @@ pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
             let _ = fs::remove_file(&temp_path);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&temp_path, &script_path) {
+        if let Err(err) = fs::rename(&temp_path, &target) {
             let _ = fs::remove_file(&temp_path);
             return Err(err);
         }
-        return Ok(script_path);
+        return Ok(target);
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "could not allocate a temporary askpass script",
+        format!("could not allocate temporary private file for {file_name}"),
     ))
+}
+
+/// Create a tiny `0700` executable wrapper script inside the `0700` runtime dir so
+/// `SSH_ASKPASS`, `GIT_ASKPASS`, and `SUDO_ASKPASS` (which execute a path directly without
+/// argument splitting) invoke `<current_exe> --askpass "$@"`.
+pub fn ensure_askpass_helper_script(runtime_dir: &Path) -> io::Result<PathBuf> {
+    verify_private_dir(runtime_dir, current_uid())?;
+    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
+    let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
+    let content = format!("#!/bin/sh\nexec '{exe_escaped}' --askpass \"$@\"\n");
+    write_private_file_atomic(runtime_dir, "ask", 0o700, content.as_bytes())
 }

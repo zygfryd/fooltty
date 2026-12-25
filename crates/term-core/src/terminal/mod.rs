@@ -130,6 +130,7 @@ pub struct TermEvents {
 
 #[derive(Default)]
 struct SharedEventSink {
+    has_events: std::sync::atomic::AtomicBool,
     events: Mutex<TermEvents>,
     palette: ColorPalette,
     cell_px: Mutex<(u16, u16)>,
@@ -142,13 +143,14 @@ struct ProxyListener(Arc<SharedEventSink>);
 impl EventListener for ProxyListener {
     fn send_event(&self, event: Event) {
         let mut ev = self.0.events.lock().unwrap();
+        let mut recorded = true;
         match event {
             Event::Bell => ev.bell = true,
             Event::Title(t) => ev.title_changed = Some(Some(t)),
             Event::ResetTitle => ev.title_changed = Some(None),
             Event::PtyWrite(s) => ev.pty_writes.push(s.into_bytes()),
             // OSC 52 clipboard writes are intentionally ignored.
-            Event::ClipboardStore(_, _) => {}
+            Event::ClipboardStore(_, _) => recorded = false,
             Event::ColorRequest(idx, fmt) => {
                 let rgb = match idx {
                     0..=15 => self.0.palette.ansi[idx],
@@ -171,7 +173,12 @@ impl EventListener for ProxyListener {
                 });
                 ev.pty_writes.push(resp.into_bytes());
             }
-            _ => {}
+            _ => recorded = false,
+        }
+        if recorded {
+            self.0
+                .has_events
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -273,6 +280,7 @@ impl TerminalEngine {
         let rows = rows.max(2);
         let palette = ColorPalette::default();
         let sink = Arc::new(SharedEventSink {
+            has_events: std::sync::atomic::AtomicBool::new(false),
             events: Mutex::new(TermEvents::default()),
             palette: palette.clone(),
             cell_px: Mutex::new((9, 19)),
@@ -304,15 +312,26 @@ impl TerminalEngine {
         if bytes.is_empty() {
             return TermEvents::default();
         }
-        if let Some(cwd) = self.osc7.feed(bytes) {
+        let osc7_cwd = self.osc7.feed(bytes);
+        if let Some(ref cwd) = osc7_cwd {
             self.osc7_cwd = Some(cwd.clone());
-            self.sink.events.lock().unwrap().cwd_changed = Some(cwd);
         }
 
         self.processor.advance(&mut self.term, bytes);
         self.generation = self.generation.wrapping_add(1);
 
-        let mut events = std::mem::take(&mut *self.sink.events.lock().unwrap());
+        let mut events = if self
+            .sink
+            .has_events
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            std::mem::take(&mut *self.sink.events.lock().unwrap())
+        } else {
+            TermEvents::default()
+        };
+        if let Some(cwd) = osc7_cwd {
+            events.cwd_changed = Some(cwd);
+        }
         if let Some(ref title_opt) = events.title_changed {
             self.title = title_opt.clone();
         }

@@ -232,6 +232,32 @@ impl PtyWriteQueue {
         true
     }
 
+    fn push_and_wake(&self, data: Zeroizing<Vec<u8>>, offset: usize) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = self.push_locked(&mut state, data, offset);
+        drop(state);
+        if ok {
+            self.signal_wake();
+        } else {
+            self.report_overflow();
+        }
+        ok
+    }
+
+    fn try_write_direct(pty: &PtySession, bytes: &[u8]) -> Result<usize, ()> {
+        let mut written = 0usize;
+        while written < bytes.len() && written < MAX_PTY_WRITE_QUEUE_BYTES {
+            match pty.try_write(&bytes[written..]) {
+                Ok(0) => return Err(()),
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(written)
+    }
+
     fn enqueue(&self, pty: &PtySession, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return true;
@@ -239,15 +265,10 @@ impl PtyWriteQueue {
         if self.has_queued.load(Ordering::Acquire) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.queued_bytes > 0 {
-                if bytes.len() > MAX_PTY_WRITE_QUEUE_BYTES
-                    || state.queued_bytes.saturating_add(bytes.len()) > MAX_PTY_WRITE_QUEUE_BYTES
-                    || state.chunks.len() >= MAX_PTY_WRITE_CHUNKS
-                {
-                    drop(state);
-                    self.report_overflow();
-                    return false;
-                }
-                let ok = self.push_locked(&mut state, Zeroizing::new(bytes.to_vec()), 0);
+                let ok = bytes.len() <= MAX_PTY_WRITE_QUEUE_BYTES
+                    && state.queued_bytes.saturating_add(bytes.len()) <= MAX_PTY_WRITE_QUEUE_BYTES
+                    && state.chunks.len() < MAX_PTY_WRITE_CHUNKS
+                    && self.push_locked(&mut state, Zeroizing::new(bytes.to_vec()), 0);
                 drop(state);
                 if ok {
                     self.signal_wake();
@@ -258,37 +279,19 @@ impl PtyWriteQueue {
             }
         }
 
-        let mut remaining = bytes;
-        let mut direct_written = 0usize;
-        while !remaining.is_empty() && direct_written < MAX_PTY_WRITE_QUEUE_BYTES {
-            match pty.try_write(remaining) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    direct_written += n;
-                    remaining = &remaining[n..];
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
-        if remaining.is_empty() {
+        let Ok(written) = Self::try_write_direct(pty, bytes) else {
+            return false;
+        };
+        if written == bytes.len() {
             self.overflow_reported.store(false, Ordering::Relaxed);
             return true;
         }
+        let remaining = &bytes[written..];
         if remaining.len() > MAX_PTY_WRITE_QUEUE_BYTES {
             self.report_overflow();
             return false;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ok = self.push_locked(&mut state, Zeroizing::new(remaining.to_vec()), 0);
-        drop(state);
-        if !ok {
-            self.report_overflow();
-            return false;
-        }
-        self.signal_wake();
-        true
+        self.push_and_wake(Zeroizing::new(remaining.to_vec()), 0)
     }
 
     fn enqueue_owned(&self, pty: &PtySession, mut bytes: Zeroizing<Vec<u8>>) -> bool {
@@ -309,18 +312,9 @@ impl PtyWriteQueue {
             }
         }
 
-        let mut written = 0usize;
-        while written < bytes.len() && written < MAX_PTY_WRITE_QUEUE_BYTES {
-            match pty.try_write(&bytes[written..]) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    written += n;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
+        let Ok(written) = Self::try_write_direct(pty, &bytes) else {
+            return false;
+        };
         if written == bytes.len() {
             self.overflow_reported.store(false, Ordering::Relaxed);
             return true;
@@ -332,23 +326,14 @@ impl PtyWriteQueue {
         }
         let (chunk_data, offset) =
             if bytes.capacity() > PTY_WRITE_COMPACT_MIN_CAP && remaining * 4 < bytes.capacity() {
-                let compacted = Zeroizing::new(bytes[written..].to_vec());
-                (compacted, 0)
+                (Zeroizing::new(bytes[written..].to_vec()), 0)
             } else {
                 if written > 0 {
                     bytes[..written].zeroize();
                 }
                 (bytes, written)
             };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ok = self.push_locked(&mut state, chunk_data, offset);
-        drop(state);
-        if !ok {
-            self.report_overflow();
-            return false;
-        }
-        self.signal_wake();
-        true
+        self.push_and_wake(chunk_data, offset)
     }
 
     /// Attempt to flush queued input; returns true while bytes still remain queued.

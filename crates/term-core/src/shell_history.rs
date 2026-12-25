@@ -7,19 +7,15 @@
 //!   (without touching `XDG_DATA_HOME`, cleaned up on tab close and pristine session reset).
 
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use crate::process_info::current_uid;
 use crate::pty::{PtySpawnConfig, default_shell};
-use crate::runtime::verify_private_dir;
+use crate::runtime::{verify_private_dir, write_private_file_atomic};
 use crate::scrollback_store::ensure_tab_history_dir;
-use crate::util::random_hex;
-
-const WRITE_ATTEMPTS: usize = 16;
 
 const BASH_RC_SCRIPT: &str = r#"# fooltty per-tab bash startup wrapper (emulates login shell, isolates HISTFILE)
 if [ -r /etc/profile ]; then
@@ -147,18 +143,7 @@ pub fn detect_shell(program: &str) -> Option<SupportedShell> {
 
 /// Resolve the XDG data home (`$XDG_DATA_HOME` if absolute, else `$HOME/.local/share`).
 pub fn xdg_data_home() -> io::Result<PathBuf> {
-    if let Some(value) = std::env::var_os("XDG_DATA_HOME") {
-        let path = PathBuf::from(value);
-        if !path.as_os_str().is_empty() && path.is_absolute() {
-            return Ok(path);
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set/absolute"))?;
-    Ok(home.join(".local").join("share"))
+    crate::util::xdg_base_dir("XDG_DATA_HOME", "share")
 }
 
 /// Encode `session` into an injective ASCII `[A-Za-z0-9_]` sequence containing no `__`.
@@ -295,7 +280,8 @@ fn configure_bash(
     runtime_dir: &Path,
     tab_dir: &Path,
 ) -> io::Result<()> {
-    let rc_path = write_private_runtime_file(runtime_dir, "bashrc", 0o600, BASH_RC_SCRIPT)?;
+    let rc_path =
+        write_private_file_atomic(runtime_dir, "bashrc", 0o600, BASH_RC_SCRIPT.as_bytes())?;
     let hist_path = tab_dir.join("bash_history");
     let hist_str = hist_path.to_string_lossy().into_owned();
     cfg.env.insert("HISTFILE".into(), hist_str.clone());
@@ -318,10 +304,14 @@ fn configure_zsh(
     }
     verify_private_dir(&zdot_dir, uid)?;
 
-    write_private_runtime_file(&zdot_dir, ".zshenv", 0o600, ZSH_ENV_SCRIPT)?;
-    write_private_runtime_file(&zdot_dir, ".zprofile", 0o600, ZSH_PROFILE_SCRIPT)?;
-    write_private_runtime_file(&zdot_dir, ".zshrc", 0o600, ZSH_RC_SCRIPT)?;
-    write_private_runtime_file(&zdot_dir, ".zlogin", 0o600, ZSH_LOGIN_SCRIPT)?;
+    for (name, script) in [
+        (".zshenv", ZSH_ENV_SCRIPT),
+        (".zprofile", ZSH_PROFILE_SCRIPT),
+        (".zshrc", ZSH_RC_SCRIPT),
+        (".zlogin", ZSH_LOGIN_SCRIPT),
+    ] {
+        write_private_file_atomic(&zdot_dir, name, 0o600, script.as_bytes())?;
+    }
 
     let zdot_str = zdot_dir.to_string_lossy().into_owned();
     let orig_zdot = cfg
@@ -341,52 +331,6 @@ fn configure_zsh(
     cfg.env.insert("ZDOTDIR".into(), zdot_str.clone());
     cfg.env.insert("FOOLTTY_ZDOTDIR".into(), zdot_str);
     Ok(())
-}
-
-fn write_private_runtime_file(
-    dir: &Path,
-    file_name: &str,
-    mode: u32,
-    content: &str,
-) -> io::Result<PathBuf> {
-    let target = dir.join(file_name);
-    for _ in 0..WRITE_ATTEMPTS {
-        let temp_path = dir.join(format!(".{file_name}-{}", random_hex(8)?));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp_path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        };
-        let write_res = (|| -> io::Result<()> {
-            file.write_all(content.as_bytes())?;
-            file.flush()?;
-            let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&temp_path, &target) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        return Ok(target);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("could not allocate temporary runtime file for {file_name}"),
-    ))
 }
 
 #[cfg(test)]

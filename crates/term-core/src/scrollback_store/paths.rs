@@ -22,18 +22,7 @@ pub(super) fn chunk_mac_path(path: &Path) -> PathBuf {
 
 /// Resolve the XDG state home (`$XDG_STATE_HOME` if absolute, else `$HOME/.local/state`).
 pub fn xdg_state_home() -> io::Result<PathBuf> {
-    if let Some(value) = std::env::var_os("XDG_STATE_HOME") {
-        let path = PathBuf::from(value);
-        if !path.as_os_str().is_empty() && path.is_absolute() {
-            return Ok(path);
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set/absolute"))?;
-    Ok(home.join(".local").join("state"))
+    crate::util::xdg_base_dir("XDG_STATE_HOME", "state")
 }
 
 /// Percent-encode a session name into a single safe path component.

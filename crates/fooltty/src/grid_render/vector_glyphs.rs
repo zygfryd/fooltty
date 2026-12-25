@@ -242,6 +242,8 @@ fn draw_box_arms(
 
     let cx = snap(x0 + cw * 0.5 - light_w * 0.5, scale);
     let cy = snap(y0 + ch * 0.5 - light_w * 0.5, scale);
+    let heavy_x = snap(x0 + cw * 0.5 - heavy_w * 0.5, scale);
+    let heavy_y = snap(y0 + ch * 0.5 - heavy_w * 0.5, scale);
     let x1 = x0 + cw;
     let y1 = y0 + ch;
 
@@ -254,32 +256,29 @@ fn draw_box_arms(
 
     let hub_l = match (arms.up, arms.down) {
         (Arm::Double, _) | (_, Arm::Double) => cx - dbl_gap,
-        (Arm::Heavy, _) | (_, Arm::Heavy) => snap(x0 + cw * 0.5 - heavy_w * 0.5, scale),
+        (Arm::Heavy, _) | (_, Arm::Heavy) => heavy_x,
         _ => cx,
     };
     let hub_r = match (arms.up, arms.down) {
         (Arm::Double, _) | (_, Arm::Double) => cx + light_w + dbl_gap,
-        (Arm::Heavy, _) | (_, Arm::Heavy) => snap(x0 + cw * 0.5 - heavy_w * 0.5, scale) + heavy_w,
+        (Arm::Heavy, _) | (_, Arm::Heavy) => heavy_x + heavy_w,
         _ => cx + light_w,
     };
     let hub_t = match (arms.left, arms.right) {
         (Arm::Double, _) | (_, Arm::Double) => cy - dbl_gap,
-        (Arm::Heavy, _) | (_, Arm::Heavy) => snap(y0 + ch * 0.5 - heavy_w * 0.5, scale),
+        (Arm::Heavy, _) | (_, Arm::Heavy) => heavy_y,
         _ => cy,
     };
     let hub_b = match (arms.left, arms.right) {
         (Arm::Double, _) | (_, Arm::Double) => cy + light_w + dbl_gap,
-        (Arm::Heavy, _) | (_, Arm::Heavy) => snap(y0 + ch * 0.5 - heavy_w * 0.5, scale) + heavy_w,
+        (Arm::Heavy, _) | (_, Arm::Heavy) => heavy_y + heavy_w,
         _ => cy + light_w,
     };
 
     match arms.left {
         Arm::None => {}
         Arm::Light => rect(x0, cy, hub_r, cy + light_w),
-        Arm::Heavy => {
-            let yt = snap(y0 + ch * 0.5 - heavy_w * 0.5, scale);
-            rect(x0, yt, hub_r, yt + heavy_w);
-        }
+        Arm::Heavy => rect(x0, heavy_y, hub_r, heavy_y + heavy_w),
         Arm::Double => {
             let end_top = if arms.up == Arm::Double { hub_l + light_w } else { hub_r };
             let end_bot = if arms.down == Arm::Double { hub_l + light_w } else { hub_r };
@@ -291,10 +290,7 @@ fn draw_box_arms(
     match arms.right {
         Arm::None => {}
         Arm::Light => rect(hub_l, cy, x1, cy + light_w),
-        Arm::Heavy => {
-            let yt = snap(y0 + ch * 0.5 - heavy_w * 0.5, scale);
-            rect(hub_l, yt, x1, yt + heavy_w);
-        }
+        Arm::Heavy => rect(hub_l, heavy_y, x1, heavy_y + heavy_w),
         Arm::Double => {
             let start_top = if arms.up == Arm::Double { hub_r - light_w } else { hub_l };
             let start_bot = if arms.down == Arm::Double { hub_r - light_w } else { hub_l };
@@ -306,10 +302,7 @@ fn draw_box_arms(
     match arms.up {
         Arm::None => {}
         Arm::Light => rect(cx, y0, cx + light_w, hub_b),
-        Arm::Heavy => {
-            let xl = snap(x0 + cw * 0.5 - heavy_w * 0.5, scale);
-            rect(xl, y0, xl + heavy_w, hub_b);
-        }
+        Arm::Heavy => rect(heavy_x, y0, heavy_x + heavy_w, hub_b),
         Arm::Double => {
             let end_l = if arms.left == Arm::Double { hub_t + light_w } else { hub_b };
             let end_r = if arms.right == Arm::Double { hub_t + light_w } else { hub_b };
@@ -321,10 +314,7 @@ fn draw_box_arms(
     match arms.down {
         Arm::None => {}
         Arm::Light => rect(cx, hub_t, cx + light_w, y1),
-        Arm::Heavy => {
-            let xl = snap(x0 + cw * 0.5 - heavy_w * 0.5, scale);
-            rect(xl, hub_t, xl + heavy_w, y1);
-        }
+        Arm::Heavy => rect(heavy_x, hub_t, heavy_x + heavy_w, y1),
         Arm::Double => {
             let start_l = if arms.left == Arm::Double { hub_b - light_w } else { hub_t };
             let start_r = if arms.right == Arm::Double { hub_b - light_w } else { hub_t };
