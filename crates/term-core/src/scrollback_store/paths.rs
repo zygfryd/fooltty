@@ -11,6 +11,7 @@ pub(super) const VERIFIER_FILE: &str = "verifier";
 pub(super) const SESSION_LOCK_FILE: &str = "lock";
 pub(super) const TAB_ORDER_FILE: &str = "tab_order";
 pub(super) const TAB_CWD_FILE: &str = "cwd";
+pub(super) const TAB_CMDHIST_FILE: &str = "history";
 
 pub(super) fn verifier_path_in(state_home: &Path, session: &str) -> PathBuf {
     session_history_dir_in(state_home, session).join(VERIFIER_FILE)
@@ -22,6 +23,11 @@ pub(super) fn tab_order_path_in(state_home: &Path, session: &str) -> PathBuf {
 
 pub(super) fn tab_cwd_path_in(state_home: &Path, session: &str, tab_id: u64) -> PathBuf {
     tab_history_dir_in(state_home, session, tab_id).join(TAB_CWD_FILE)
+}
+
+/// Shell-independent, append-only encrypted command history path for a tab (`<tab_id>/history`).
+pub fn tab_cmdhist_path_in(state_home: &Path, session: &str, tab_id: u64) -> PathBuf {
+    tab_history_dir_in(state_home, session, tab_id).join(TAB_CMDHIST_FILE)
 }
 
 pub(super) fn chunk_mac_path(path: &Path) -> PathBuf {

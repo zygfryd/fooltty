@@ -69,6 +69,8 @@ pub struct TabState {
     pub exited: bool,
     pub scrollback_registered: bool,
     pub scrollback_pending_prefix: Zeroizing<Vec<u8>>,
+    pub shell_history: Option<term_core::shell_history::TabShellHistory>,
+    pub shell_history_initial_sync: Option<term_core::shell_history::InitialHistorySync>,
     #[cfg(test)]
     pub(crate) test_pty_writes: RefCell<Vec<Vec<u8>>>,
 }
@@ -103,6 +105,8 @@ impl TabState {
             exited: false,
             scrollback_registered: false,
             scrollback_pending_prefix: Zeroizing::new(Vec::new()),
+            shell_history: None,
+            shell_history_initial_sync: None,
             #[cfg(test)]
             test_pty_writes: RefCell::new(Vec::new()),
         }

@@ -426,7 +426,9 @@ impl AppState {
         forced_id: Option<u64>,
         register_persistence: bool,
     ) -> io::Result<u64> {
-        let active_tab_id = self.active_tab().map(|t| t.id);
+        let active_seed_source = self
+            .active_tab()
+            .map(|t| (t.id, t.shell_history.as_ref().map(|h| h.live_path.clone())));
         let cwd = match forced_id {
             Some(_) => explicit_cwd,
             None => explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd)),
@@ -450,9 +452,9 @@ impl AppState {
         };
         let token = generate_tab_token();
 
-        let (pty, pty_io, ssh_proxy, fallback_title) =
+        let (pty, pty_io, ssh_proxy, fallback_title, configured_shell_history) =
             if self.headless_no_pty {
-                (None, None, None, format!("tab-{tab_id}"))
+                (None, None, None, format!("tab-{tab_id}"), None)
             } else {
                 let mut env = HashMap::new();
                 if let (Some(askpass), Some(helper)) =
@@ -490,35 +492,33 @@ impl AppState {
                     env,
                     ..PtySpawnConfig::default()
                 };
-                if let (Some(session), Some(_), Ok(state_home)) = (
+                let mut configured_hist = None;
+                if let (Some(session), Some(master), Ok(state_home)) = (
                     self.session_name.as_deref(),
                     self.master_key.as_ref(),
                     self.history_state_home(),
                 ) {
-                    let tab_dir = term_core::scrollback_store::tab_history_dir_in(
-                        &state_home,
-                        session,
-                        tab_id,
-                    );
-                    let mut seed_tab_dir = PathBuf::new();
                     let seed = history_seed_for_spawn(
                         forced_id,
-                        active_tab_id,
-                        &state_home,
-                        session,
-                        &mut seed_tab_dir,
+                        active_seed_source
+                            .as_ref()
+                            .map(|(id, path)| (*id, path.as_deref())),
                     );
-                    if let Err(err) = term_core::shell_history::configure_tab_shell_history(
+                    match term_core::shell_history::configure_tab_shell_history(
                         &mut cfg,
                         &self.runtime_dir,
-                        &tab_dir,
+                        &state_home,
                         session,
                         tab_id,
+                        master,
                         seed,
                     ) {
-                        eprintln!(
-                            "fooltty: warning: could not configure per-tab shell history for tab {tab_id}: {err}"
-                        );
+                        Ok(configured) => configured_hist = configured,
+                        Err(err) => {
+                            eprintln!(
+                                "fooltty: warning: could not configure per-tab shell history for tab {tab_id}: {err}"
+                            );
+                        }
                     }
                 }
                 let pty = PtySession::spawn(&cfg).map_err(|e| io::Error::other(e.to_string()))?;
@@ -530,7 +530,7 @@ impl AppState {
                 }
                 let fb = pty.fallback_title();
                 let io = PtyIo::spawn(&pty, self.wake_callback());
-                (Some(pty), Some(io), proxy, fb)
+                (Some(pty), Some(io), proxy, fb, configured_hist)
             };
 
         let mut tab = TabState::new(
@@ -544,6 +544,10 @@ impl AppState {
                 fallback_title,
             },
         );
+        if let Some(configured) = configured_shell_history {
+            tab.shell_history = Some(configured.history);
+            tab.shell_history_initial_sync = configured.initial_sync;
+        }
         if self.headless_no_pty
             && forced_id.is_none()
             && let Some(dir) = cwd.as_ref().filter(|p| p.is_dir())
@@ -590,7 +594,11 @@ impl AppState {
         }
         let mut removed = self.tabs.remove(idx);
         removed.cancel_inflight_modals();
+        let live_hist = removed.shell_history.take();
         drop(removed);
+        if let Some(sh) = live_hist {
+            term_core::shell_history::remove_live_history_file(&sh);
+        }
 
         if self.tabs.is_empty() {
             self.active_tab_id = 0;
@@ -705,17 +713,32 @@ impl Drop for AppState {
         self.session_restore = None;
         self.drain_readers_to_writer();
         if let Some(mut writer) = self.scrollback_writer.take() {
-            writer.shutdown();
+            if self.pending_live_restart {
+                writer.shutdown_for_live_restart();
+            } else {
+                writer.shutdown();
+            }
         }
         self.session_lock = None;
         // Wipe the in-memory key/password promptly on shutdown.
         self.master_key = None;
         self.startup_unlock = None;
-        // Ensure tabs & servers drop before removing runtime_dir.
+        // Ensure tabs & servers drop before removing live history files & runtime_dir.
+        let leftover_live_hists: Vec<_> = if self.pending_live_restart {
+            Vec::new()
+        } else {
+            self.tabs
+                .iter_mut()
+                .filter_map(|t| t.shell_history.take())
+                .collect()
+        };
         self.tabs.clear();
         self.askpass_server = None;
         self.ssh_hub = None;
         if !self.pending_live_restart {
+            for sh in leftover_live_hists {
+                term_core::shell_history::remove_live_history_file(&sh);
+            }
             let _ = std::fs::remove_dir_all(&self.runtime_dir);
         }
     }
@@ -752,19 +775,14 @@ pub fn click_count_to_selection_kind(clicks: u32) -> SelectionKind {
 /// - First tab of a new named session (no active tab yet): seed from the user's global histfile.
 pub(crate) fn history_seed_for_spawn<'a>(
     forced_id: Option<u64>,
-    active_tab_id: Option<u64>,
-    state_home: &std::path::Path,
-    session: &str,
-    seed_dir_slot: &'a mut PathBuf,
+    active_tab: Option<(u64, Option<&'a std::path::Path>)>,
 ) -> term_core::shell_history::HistorySeed<'a> {
     if forced_id.is_some() {
         term_core::shell_history::HistorySeed::None
-    } else if let Some(source_id) = active_tab_id {
-        *seed_dir_slot =
-            term_core::scrollback_store::tab_history_dir_in(state_home, session, source_id);
+    } else if let Some((source_id, live_path)) = active_tab {
         term_core::shell_history::HistorySeed::Tab {
-            tab_dir: seed_dir_slot.as_path(),
             tab_id: source_id,
+            live_path,
         }
     } else {
         term_core::shell_history::HistorySeed::Global

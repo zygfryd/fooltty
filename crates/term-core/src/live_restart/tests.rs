@@ -37,6 +37,7 @@ fn test_tab(
         ssh_proxy_listener_fd: None,
         ssh_proxy_socket_path: PathBuf::from(format!("/tmp/t-test/s{tab_id}")),
         bell_unread: false,
+        shell_history: None,
         scrollback_prefix,
         pending_writes,
         vt: engine.export_vt_snapshot(),
@@ -145,6 +146,10 @@ fn memfd_roundtrip_preserves_window_layout_and_vt_state() {
             ssh_proxy_listener_fd: Some(12),
             ssh_proxy_socket_path: PathBuf::from("/tmp/t-1000-1234/s3"),
             bell_unread: true,
+            shell_history: Some(crate::shell_history::TabShellHistory {
+                shell: crate::shell_history::SupportedShell::Bash,
+                live_path: PathBuf::from("/tmp/t-1000-1234/h/t3.bash"),
+            }),
             scrollback_prefix: b"\x1b[24;1H".to_vec(),
             pending_writes: b"pending input".to_vec(),
             vt: engine.export_vt_snapshot(),
@@ -161,6 +166,13 @@ fn memfd_roundtrip_preserves_window_layout_and_vt_state() {
     assert_eq!(restored.tabs.len(), 1);
     assert_eq!(restored.tabs[0].vt.title.as_deref(), Some("live-session"));
     assert!(restored.tabs[0].bell_unread);
+    assert_eq!(
+        restored.tabs[0].shell_history,
+        Some(crate::shell_history::TabShellHistory {
+            shell: crate::shell_history::SupportedShell::Bash,
+            live_path: PathBuf::from("/tmp/t-1000-1234/h/t3.bash"),
+        })
+    );
     assert_eq!(restored.tabs[0].scrollback_prefix, b"\x1b[24;1H");
     assert_eq!(restored.tabs[0].pending_writes, b"pending input");
     assert_eq!(
@@ -205,6 +217,7 @@ fn memfd_uses_binary_channel_and_light_zstd_compression() {
             ssh_proxy_listener_fd: None,
             ssh_proxy_socket_path: PathBuf::from("/tmp/t-test/s1"),
             bell_unread: false,
+            shell_history: None,
             scrollback_prefix: vec![b'A'; 64 * 1024],
             pending_writes: vec![b'B'; 64 * 1024],
             vt: engine.export_vt_snapshot(),

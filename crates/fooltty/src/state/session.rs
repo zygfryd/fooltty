@@ -33,6 +33,8 @@ impl AppState {
                 tab.scrollback_registered = false;
                 tab.scrollback_pending_prefix.zeroize();
                 tab.scrollback_pending_prefix.clear();
+                tab.shell_history = None;
+                tab.shell_history_initial_sync = None;
             }
         } else {
             self.session_name = name;
@@ -155,9 +157,17 @@ impl AppState {
             start_chunk_id,
             initial_prefix,
         );
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+        let shell_history = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.scrollback_registered = true;
             tab.scrollback_pending_prefix = tab_prefix;
+            tab.shell_history
+                .clone()
+                .map(|h| (h, tab.shell_history_initial_sync))
+        } else {
+            None
+        };
+        if let Some((history, initial_sync)) = shell_history {
+            sender.watch_shell_history(&session, tab_id, &master, history, initial_sync);
         }
     }
 

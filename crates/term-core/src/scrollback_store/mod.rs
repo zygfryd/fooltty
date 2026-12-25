@@ -7,6 +7,7 @@
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/lock`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/tab_order`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/cwd`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/history`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy` (active)
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.<uncompressed_len>.fthy` (finalized)
 //!
@@ -33,10 +34,14 @@ use zeroize::Zeroizing;
 use crate::master_key::MasterKey;
 
 pub use crypto::{
-    ChunkEncryptWriter, create_chunk_writer, derive_tab_key, finalize_chunk_file,
-    load_chunk_plaintext, load_tab_cwd_in, save_tab_cwd_in, write_chunk_mac,
+    CMDHIST_MAX_PLAINTEXT_BYTES, LoadedCommandHistory, derive_tab_key, finalize_chunk_file,
+    load_chunk_plaintext, load_tab_cmdhist_in, load_tab_cwd_in, save_tab_cmdhist_in,
+    save_tab_cwd_in, write_chunk_mac,
 };
-pub(crate) use crypto::derive_tab_mac_key;
+pub(crate) use crypto::{
+    StagedChunkEncryptWriter, StagedFinalizedChunk, TabCmdHistAppender,
+    create_staged_chunk_writer, derive_tab_mac_key,
+};
 use crypto::{finalized_chunk_size, load_chunk_plaintext_with_keys};
 pub use lock::{
     acquire_session_lock, adopt_inherited_session_lock, release_session_lock_for_exec,
@@ -45,8 +50,8 @@ use paths::{chunk_mac_path, list_chunks_checked};
 pub use paths::{
     encode_session_segment, list_chunks_in, list_session_tab_ids_in, max_chunk_id_in,
     next_chunk_id_in, next_tab_id, next_tab_id_in, session_history_dir, session_history_dir_in,
-    tab_history_chunk_path_in, tab_history_dir_in, tab_history_finalized_chunk_path_in,
-    tab_history_path, tab_history_path_in, xdg_state_home,
+    tab_cmdhist_path_in, tab_history_chunk_path_in, tab_history_dir_in,
+    tab_history_finalized_chunk_path_in, tab_history_path, tab_history_path_in, xdg_state_home,
 };
 pub use verifier::{
     ensure_or_verify_session_verifier, session_requires_new_password_confirmation,
@@ -96,7 +101,6 @@ pub fn ensure_tab_history_dir(path: &Path) -> std::io::Result<()> {
 pub fn remove_tab_history_in(state_home: &Path, session: &str, tab_id: u64) {
     let dir = tab_history_dir_in(state_home, session, tab_id);
     let _ = fs::remove_dir_all(dir);
-    crate::shell_history::remove_tab_fish_history(session, tab_id);
 }
 
 const TAB_ORDER_HEADER: &str = "v1";

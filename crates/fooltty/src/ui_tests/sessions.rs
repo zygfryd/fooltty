@@ -563,32 +563,33 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
 
 #[test]
 fn named_session_shell_history_seed_selection_rules() {
-    use term_core::scrollback_store::tab_history_dir_in;
     use term_core::shell_history::HistorySeed;
 
-    let state_home = std::path::Path::new("/tmp/fooltty-seed-rule-test");
-    let mut slot = std::path::PathBuf::new();
+    let live_path = std::path::Path::new("/tmp/fooltty-seed-rule-test/h/t7.bash");
 
     // Brand-new session (no active tab yet) seeds from global histfile.
     assert_eq!(
-        crate::state::history_seed_for_spawn(None, None, state_home, "work", &mut slot),
+        crate::state::history_seed_for_spawn(None, None),
         HistorySeed::Global
     );
 
     // New tab spawned while tab 7 is active seeds from tab 7's isolated history.
-    let expected_dir = tab_history_dir_in(state_home, "work", 7);
     assert_eq!(
-        crate::state::history_seed_for_spawn(None, Some(7), state_home, "work", &mut slot),
-        HistorySeed::Tab { tab_dir: &expected_dir, tab_id: 7 }
+        crate::state::history_seed_for_spawn(None, Some((7, Some(live_path)))),
+        HistorySeed::Tab { tab_id: 7, live_path: Some(live_path) }
+    );
+    assert_eq!(
+        crate::state::history_seed_for_spawn(None, Some((7, None))),
+        HistorySeed::Tab { tab_id: 7, live_path: None }
     );
 
     // Restoring an existing tab never seeds from global or another tab.
     assert_eq!(
-        crate::state::history_seed_for_spawn(Some(2), Some(1), state_home, "work", &mut slot),
+        crate::state::history_seed_for_spawn(Some(2), Some((1, Some(live_path)))),
         HistorySeed::None
     );
     assert_eq!(
-        crate::state::history_seed_for_spawn(Some(1), None, state_home, "work", &mut slot),
+        crate::state::history_seed_for_spawn(Some(1), None),
         HistorySeed::None
     );
 }
@@ -767,3 +768,102 @@ fn named_session_restore_preserves_encrypted_per_tab_cwd_and_isolates_deleted_di
     drop(live_restored);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn named_session_encrypts_live_shell_history_and_restores_across_cold_restart() {
+    use std::os::unix::fs::DirBuilderExt;
+    use term_core::scrollback_store::{tab_cmdhist_path_in, tab_history_dir_in};
+    use term_core::shell_history::{SupportedShell, detect_shell};
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-cmdhist-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let rt1 = base.join("rt1");
+    let rt2 = base.join("rt2");
+    std::fs::DirBuilder::new().mode(0o700).create(&rt1).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&rt2).unwrap();
+    let session = "cmdhist-e2e";
+
+    let mut live = AppState::new_live(rt1.clone());
+    live.scrollback_state_home = Some(base.clone());
+    live.set_session_name(Some(session.into()));
+    live.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("hist-pw");
+    live.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("hist-pw");
+    live.submit_startup_password();
+    wait_for_session_restore(&mut live);
+
+    let tab_id = live.tabs[0].id;
+    let default_supported = detect_shell(&term_core::pty::default_shell()).is_some();
+    let Some(sh) = live.tabs[0].shell_history.clone() else {
+        assert!(
+            !default_supported,
+            "supported default shell should have configured tab shell_history"
+        );
+        drop(live);
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+    let live_path = sh.live_path.clone();
+    assert!(
+        live_path.starts_with(&rt1),
+        "live histfile must live inside runtime_dir: {}",
+        live_path.display()
+    );
+
+    // Write a marker command into the live histfile as the running shell would.
+    let marker_body = match sh.shell {
+        SupportedShell::Bash => "echo SUPER_SECRET_E2E_CMD\n",
+        SupportedShell::Zsh => ": 1700000000:0;echo SUPER_SECRET_E2E_CMD\n",
+    };
+    if let Some(parent) = live_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&live_path, marker_body).unwrap();
+    // Ensure a tab dir exists and flush/drop gracefully.
+    live.feed_tab_output(tab_id, b"hello\r\n");
+    live.persist_scrollback_now();
+    drop(live);
+
+    // After graceful shutdown: live file is gone, encrypted <tab_id>/history exists, no plaintext in tab_dir.
+    assert!(
+        !live_path.exists(),
+        "graceful shutdown must unlink ephemeral live histfile"
+    );
+    let tab_dir = tab_history_dir_in(&base, session, tab_id);
+    assert!(!tab_dir.join("bash_history").exists());
+    assert!(!tab_dir.join("zsh_history").exists());
+    let enc_path = tab_cmdhist_path_in(&base, session, tab_id);
+    assert_eq!(enc_path.file_name().and_then(|n| n.to_str()), Some("history"));
+    let raw = std::fs::read(&enc_path).expect("encrypted command history log must exist");
+    assert!(
+        !raw.windows(16).any(|w| w == b"SUPER_SECRET_E2E"),
+        "encrypted command history must not leak plaintext on disk"
+    );
+
+    // Cold restore into a brand-new runtime_dir decrypts the snapshot into the new live histfile.
+    let mut restored = AppState::new_live(rt2);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.set_session_name(Some(session.into()));
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("hist-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("hist-pw");
+    restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
+
+    let restored_sh = restored.tabs[0]
+        .shell_history
+        .as_ref()
+        .expect("restored tab has shell_history");
+    let restored_body = std::fs::read_to_string(&restored_sh.live_path)
+        .expect("cold restore must materialize decrypted live histfile");
+    assert!(
+        restored_body.contains("SUPER_SECRET_E2E_CMD"),
+        "restored live histfile missing command: {restored_body:?}"
+    );
+
+    drop(restored);
+    let _ = std::fs::remove_dir_all(&base);
+}
+

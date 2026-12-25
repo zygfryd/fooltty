@@ -58,6 +58,8 @@ pub struct SavedTabState {
     pub ssh_proxy_listener_fd: Option<RawFd>,
     pub ssh_proxy_socket_path: PathBuf,
     pub bell_unread: bool,
+    #[serde(default)]
+    pub shell_history: Option<crate::shell_history::TabShellHistory>,
     #[serde(skip)]
     pub scrollback_prefix: Vec<u8>,
     #[serde(skip)]
@@ -65,7 +67,7 @@ pub struct SavedTabState {
     pub vt: VtSnapshot,
 }
 
-pub const LIVE_RESTART_FORMAT_VERSION: u32 = 5;
+pub const LIVE_RESTART_FORMAT_VERSION: u32 = 6;
 
 fn parse_fd_arg(args: &[String], prefix: &str) -> Option<RawFd> {
     for arg in args {

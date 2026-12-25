@@ -385,6 +385,8 @@ impl AppState {
                 },
             );
             tab.bell_unread = st.bell_unread;
+            tab.shell_history = st.shell_history;
+            tab.shell_history_initial_sync = None;
             tab.scrollback_pending_prefix = Zeroizing::new(st.scrollback_prefix);
             if !pending_writes.is_empty() {
                 tab.write_pty_owned(pending_writes);
@@ -605,6 +607,7 @@ impl AppState {
                 ssh_proxy_listener_fd,
                 ssh_proxy_socket_path,
                 bell_unread: tab.bell_unread,
+                shell_history: tab.shell_history.clone(),
                 scrollback_prefix: tab.scrollback_pending_prefix.to_vec(),
                 pending_writes,
                 vt: tab.engine.export_vt_snapshot(),

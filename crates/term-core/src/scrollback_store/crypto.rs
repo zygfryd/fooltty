@@ -2,7 +2,7 @@
 //! and zstd chunk decoding.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -82,125 +82,15 @@ pub(super) fn init_chunk_mac(
     Ok(mac)
 }
 
-/// Append-only encrypting writer for a chunk file. The CTR stream continues across writes.
-pub struct ChunkEncryptWriter {
-    path: PathBuf,
-    mac_path: PathBuf,
-    file: fs::File,
-    cipher: Ctr128BE<Aes128>,
-    scratch: Zeroizing<Vec<u8>>,
-    mac: Hmac<Sha256>,
-    ciphertext_len: u64,
-}
-
-impl ChunkEncryptWriter {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn mac_tag(&self) -> [u8; 32] {
-        let clone = self.mac.clone();
-        let tag = clone.finalize().into_bytes();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&tag);
-        out
-    }
-
-    pub fn ciphertext_len(&self) -> u64 {
-        self.ciphertext_len
-    }
-
-    /// Persist the current chunk MAC sidecar using this writer's cached sidecar path.
-    pub fn write_mac(&self) -> io::Result<()> {
-        let tag = self.mac_tag();
-        write_chunk_mac_to_path(&self.mac_path, self.ciphertext_len, &tag)
-    }
-
-    /// Flush chunk data to stable storage without closing the writer.
-    pub fn sync_data(&self) -> io::Result<()> {
-        self.file.sync_data()
-    }
-
-    /// Flush and fsync the current chunk, finishing it permanently.
-    pub fn finish(mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.sync_all()?;
-        Ok(())
-    }
-}
-
-impl Write for ChunkEncryptWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.scratch.clear();
-        self.scratch.extend_from_slice(buf);
-        self.cipher.apply_keystream(&mut self.scratch);
-        self.file.write_all(&self.scratch)?;
-        self.mac.update(&self.scratch);
-        self.ciphertext_len += self.scratch.len() as u64;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-/// Create a new chunk file with a fresh random IV and return its append-only encrypting writer.
-pub fn create_chunk_writer(
-    path: &Path,
-    enc_key: &[u8; TAB_KEY_LEN],
-    mac_key: &[u8; 32],
-    session: &str,
-    tab_id: u64,
-    chunk_id: u64,
-) -> io::Result<ChunkEncryptWriter> {
-    let Some(parent) = path.parent() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk path"));
-    };
-    create_private_dir_all(parent)?;
-    let mut iv = [0u8; CHUNK_IV_LEN];
-    getrandom::getrandom(&mut iv)
-        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let mut header = [0u8; CHUNK_HEADER_LEN];
-    header[0] = SCROLLBACK_FILE_VERSION;
-    header[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
-    header[1 + SCROLLBACK_FILE_MAGIC.len()..].copy_from_slice(&iv);
-    file.write_all(&header)?;
-    file.flush()?;
-    let cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, &iv)
-        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
-    let mac = init_chunk_mac(mac_key, session, tab_id, chunk_id, &header)?;
-    Ok(ChunkEncryptWriter {
-        path: path.to_path_buf(),
-        mac_path: chunk_mac_path(path),
-        file,
-        cipher,
-        scratch: Zeroizing::new(Vec::new()),
-        mac,
-        ciphertext_len: 0,
-    })
-}
-
-fn write_chunk_mac_to_path(mac_path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::Result<()> {
+/// Persist the current chunk MAC sidecar after a successful append.
+pub fn write_chunk_mac(path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::Result<()> {
     let mut payload = [0u8; MAC_FILE_LEN];
     payload[0] = MAC_VERSION;
     payload[1..1 + MAC_MAGIC.len()].copy_from_slice(MAC_MAGIC);
     payload[1 + MAC_MAGIC.len()..1 + MAC_MAGIC.len() + 8]
         .copy_from_slice(&ciphertext_len.to_le_bytes());
     payload[1 + MAC_MAGIC.len() + 8..].copy_from_slice(tag);
-    write_private_atomic(mac_path, &payload)
-}
-
-/// Persist the current chunk MAC sidecar after a successful append.
-pub fn write_chunk_mac(path: &Path, ciphertext_len: u64, tag: &[u8; 32]) -> io::Result<()> {
-    write_chunk_mac_to_path(&chunk_mac_path(path), ciphertext_len, tag)
+    write_private_atomic(&chunk_mac_path(path), &payload)
 }
 
 /// Publish a finished chunk under its size-bearing final path.
@@ -511,3 +401,792 @@ pub fn load_tab_cwd_in(
     }
     Some(PathBuf::from(OsStr::from_bytes(&plain)))
 }
+
+const MAX_RETAINED_STAGED_CT_CAP: usize = 512 * 1024;
+const SHRINK_STAGED_CT_CAP: usize = 64 * 1024;
+
+/// In-memory staging encrypting writer for an active scrollback chunk.
+///
+/// Compressed bytes are encrypted with AES-128-CTR, folded into the running HMAC-SHA256, and
+/// buffered in memory without touching `state_home`. Periodic checkpoints or flushes append only
+/// the unsynced ciphertext tail via [`Self::sync_to_disk`], and chunk rotation / shutdown finalize
+/// via [`Self::into_finalized`].
+pub(crate) struct StagedChunkEncryptWriter {
+    chunk_id: u64,
+    header: [u8; CHUNK_HEADER_LEN],
+    file: Option<fs::File>,
+    active_path: Option<PathBuf>,
+    cipher: Ctr128BE<Aes128>,
+    mac: Hmac<Sha256>,
+    ciphertext_len: u64,
+    synced_ct_len: u64,
+    pending_ct: Vec<u8>,
+}
+
+/// A finished zstd+AES-CTR chunk held in memory until the next durable checkpoint or pruned if
+/// superseded by newer chunks exceeding the restore budget.
+pub(crate) struct StagedFinalizedChunk {
+    pub(crate) chunk_id: u64,
+    pub(crate) uncompressed_len: u64,
+    header: [u8; CHUNK_HEADER_LEN],
+    file: Option<fs::File>,
+    active_path: Option<PathBuf>,
+    synced_ct_len: u64,
+    pending_ct: Vec<u8>,
+    ciphertext_len: u64,
+    mac_tag: [u8; 32],
+}
+
+fn open_staged_chunk_file(active_path: &Path, header: &[u8; CHUNK_HEADER_LEN]) -> io::Result<fs::File> {
+    let Some(parent) = active_path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk path"));
+    };
+    create_private_dir_all(parent)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(active_path)?;
+    fs::set_permissions(active_path, fs::Permissions::from_mode(0o600))?;
+    file.write_all(header)?;
+    file.flush()?;
+    Ok(file)
+}
+
+pub(crate) fn create_staged_chunk_writer(
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    chunk_id: u64,
+) -> io::Result<StagedChunkEncryptWriter> {
+    let mut iv = [0u8; CHUNK_IV_LEN];
+    getrandom::getrandom(&mut iv)
+        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
+    let mut header = [0u8; CHUNK_HEADER_LEN];
+    header[0] = SCROLLBACK_FILE_VERSION;
+    header[1..1 + SCROLLBACK_FILE_MAGIC.len()].copy_from_slice(SCROLLBACK_FILE_MAGIC);
+    header[1 + SCROLLBACK_FILE_MAGIC.len()..].copy_from_slice(&iv);
+    let cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, &iv)
+        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+    let mac = init_chunk_mac(mac_key, session, tab_id, chunk_id, &header)?;
+    Ok(StagedChunkEncryptWriter {
+        chunk_id,
+        header,
+        file: None,
+        active_path: None,
+        cipher,
+        mac,
+        ciphertext_len: 0,
+        synced_ct_len: 0,
+        pending_ct: Vec::new(),
+    })
+}
+
+impl StagedChunkEncryptWriter {
+    pub(crate) fn chunk_id(&self) -> u64 {
+        self.chunk_id
+    }
+
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_ct.len()
+    }
+
+    pub(crate) fn has_unsynced_data(&self) -> bool {
+        !self.pending_ct.is_empty()
+    }
+
+    pub(crate) fn mac_tag(&self) -> [u8; 32] {
+        let clone = self.mac.clone();
+        let tag = clone.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&tag);
+        out
+    }
+
+    /// Append any unsynced ciphertext tail to `active_path`, sync data, and update the MAC sidecar.
+    /// On error, unsynced ciphertext remains buffered so a subsequent retry is lossless.
+    pub(crate) fn sync_to_disk(&mut self, active_path: &Path) -> io::Result<()> {
+        if self.pending_ct.is_empty() {
+            return Ok(());
+        }
+        let mut created_now = false;
+        if self.file.is_none() || self.active_path.as_deref() != Some(active_path) {
+            if self.file.is_some() && self.synced_ct_len > 0 {
+                return Err(io::Error::other("cannot relocate partially synced scrollback chunk"));
+            }
+            let file = open_staged_chunk_file(active_path, &self.header)?;
+            self.file = Some(file);
+            self.active_path = Some(active_path.to_path_buf());
+            created_now = true;
+        }
+        let write_res = (|| -> io::Result<()> {
+            let file = self.file.as_mut().expect("chunk file opened above");
+            file.seek(SeekFrom::Start(CHUNK_HEADER_LEN as u64 + self.synced_ct_len))?;
+            file.write_all(&self.pending_ct)?;
+            file.flush()?;
+            file.sync_data()?;
+            let tag = self.mac_tag();
+            write_chunk_mac(active_path, self.ciphertext_len, &tag)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            if created_now {
+                self.file = None;
+                self.active_path = None;
+                let _ = fs::remove_file(active_path);
+                let _ = fs::remove_file(chunk_mac_path(active_path));
+            }
+            return Err(err);
+        }
+        self.synced_ct_len = self.ciphertext_len;
+        self.pending_ct.clear();
+        if self.pending_ct.capacity() > MAX_RETAINED_STAGED_CT_CAP {
+            self.pending_ct.shrink_to(SHRINK_STAGED_CT_CAP);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_on_disk(&mut self) {
+        self.file = None;
+        if let Some(path) = self.active_path.take() {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(chunk_mac_path(&path));
+        }
+    }
+
+    pub(crate) fn into_finalized(self, uncompressed_len: u64) -> StagedFinalizedChunk {
+        let mac_tag = self.mac_tag();
+        StagedFinalizedChunk {
+            chunk_id: self.chunk_id,
+            uncompressed_len,
+            header: self.header,
+            file: self.file,
+            active_path: self.active_path,
+            synced_ct_len: self.synced_ct_len,
+            pending_ct: self.pending_ct,
+            ciphertext_len: self.ciphertext_len,
+            mac_tag,
+        }
+    }
+}
+
+impl Write for StagedChunkEncryptWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let start = self.pending_ct.len();
+        self.pending_ct.extend_from_slice(buf);
+        self.cipher.apply_keystream(&mut self.pending_ct[start..]);
+        self.mac.update(&self.pending_ct[start..]);
+        self.ciphertext_len += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl StagedFinalizedChunk {
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_ct.len()
+    }
+
+    /// Write any remaining unsynced ciphertext and publish this chunk under `final_path`.
+    pub(crate) fn publish_to_disk(&mut self, active_path: &Path, final_path: &Path) -> io::Result<()> {
+        let mut created_now = false;
+        if self.file.is_none() || self.active_path.as_deref() != Some(active_path) {
+            if self.file.is_some() && self.synced_ct_len > 0 {
+                return Err(io::Error::other("cannot relocate partially synced scrollback chunk"));
+            }
+            let file = open_staged_chunk_file(active_path, &self.header)?;
+            self.file = Some(file);
+            self.active_path = Some(active_path.to_path_buf());
+            created_now = true;
+        }
+        let write_res = (|| -> io::Result<()> {
+            let file = self.file.as_mut().expect("chunk file opened above");
+            if !self.pending_ct.is_empty() {
+                file.seek(SeekFrom::Start(CHUNK_HEADER_LEN as u64 + self.synced_ct_len))?;
+                file.write_all(&self.pending_ct)?;
+            }
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            if created_now {
+                self.file = None;
+                self.active_path = None;
+                let _ = fs::remove_file(active_path);
+                let _ = fs::remove_file(chunk_mac_path(active_path));
+            }
+            return Err(err);
+        }
+        // Detach the handle before finalizing; on success it drops at function exit, and on
+        // failure for an already-synced chunk we restore it so the next retry can reuse it.
+        let mut closed_file = self.file.take();
+        if let Err(err) =
+            finalize_chunk_file(active_path, final_path, self.ciphertext_len, &self.mac_tag)
+        {
+            if created_now {
+                drop(closed_file.take());
+                self.active_path = None;
+                let _ = fs::remove_file(active_path);
+                let _ = fs::remove_file(chunk_mac_path(active_path));
+            } else {
+                self.file = closed_file;
+            }
+            return Err(err);
+        }
+        self.synced_ct_len = self.ciphertext_len;
+        self.pending_ct.clear();
+        self.active_path = None;
+        Ok(())
+    }
+
+    /// Drop in-memory staging buffers and any open handle without unlinking an already-synced
+    /// on-disk file (leaving durable cleanup to `prune_old_chunks` once a newer chunk publishes).
+    pub(crate) fn discard_memory_only(&mut self) {
+        self.file = None;
+        self.pending_ct.clear();
+        self.active_path = None;
+    }
+
+    pub(crate) fn discard(&mut self) {
+        self.file = None;
+        self.pending_ct.clear();
+        if let Some(path) = self.active_path.take() {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(chunk_mac_path(&path));
+        }
+    }
+}
+
+const CMDHIST_FILE_VERSION: u8 = 1;
+const CMDHIST_FILE_MAGIC: &[u8; 8] = b"FTTYCMD1";
+const CMDHIST_FILE_HEADER_LEN: usize = 1 + CMDHIST_FILE_MAGIC.len();
+const CMDHIST_ENC_INFO_LABEL: &[u8; 25] = b"fooltty-tab-cmdhist-enc-1";
+const CMDHIST_MAC_INFO_LABEL: &[u8; 25] = b"fooltty-tab-cmdhist-mac-1";
+const CMDHIST_FRAME_PREFIX_LEN: usize = 8 + CHUNK_IV_LEN + 4;
+const CMDHIST_TAG_LEN: usize = 32;
+pub const CMDHIST_MAX_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+const CMDHIST_MAX_FILE_BYTES: usize = CMDHIST_MAX_PLAINTEXT_BYTES + 4 * 1024 * 1024;
+const CMDHIST_COMPACT_GROWTH_BYTES: u64 = 2 * 1024 * 1024;
+const CMDHIST_COMPACT_MAX_FRAMES: u64 = 1024;
+const CMDHIST_COMPACT_HARD_LIMIT_BYTES: u64 = (CMDHIST_MAX_FILE_BYTES - 2 * 1024 * 1024) as u64;
+const CMDHIST_ZSTD_LEVEL: i32 = 3;
+
+/// Decoded command history loaded from a tab's append-only encrypted `history` file.
+#[derive(Debug, Default)]
+pub struct LoadedCommandHistory {
+    /// Canonical shell-independent command entries in chronological order (oldest first).
+    pub commands: Vec<Zeroizing<Vec<u8>>>,
+    /// Next frame sequence number to assign when appending new frames.
+    pub next_frame_seq: u64,
+    /// Valid authenticated byte length of the on-disk file (excluding any torn trailing frame).
+    pub valid_file_len: u64,
+}
+
+/// Append-only encrypted writer for a tab's `<tab_id>/history` file.
+///
+/// Each flush appends one self-authenticated frame (`[seq][iv][ct_len][ciphertext][hmac]`) with
+/// a single `write_all` + `sync_data` and no sidecar or rename. Full atomic compaction runs only
+/// when the shell replaces/truncates its live histfile or delta growth crosses compaction limits.
+pub(crate) struct TabCmdHistAppender {
+    path: PathBuf,
+    session: String,
+    tab_id: u64,
+    enc_key: Zeroizing<[u8; TAB_KEY_LEN]>,
+    mac_key: Zeroizing<[u8; 32]>,
+    file: Option<fs::File>,
+    next_frame_seq: u64,
+    valid_file_len: u64,
+    appended_bytes: u64,
+}
+
+pub(crate) fn derive_tab_cmdhist_keys(
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+) -> (Zeroizing<[u8; TAB_KEY_LEN]>, Zeroizing<[u8; 32]>) {
+    let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
+    let mut enc_key = Zeroizing::new([0u8; TAB_KEY_LEN]);
+    let mut enc_info = [0u8; 33];
+    enc_info[..25].copy_from_slice(CMDHIST_ENC_INFO_LABEL);
+    enc_info[25..].copy_from_slice(&tab_id.to_le_bytes());
+    hkdf.expand(&enc_info, &mut enc_key[..])
+        .expect("HKDF expand output length is valid");
+
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    let mut mac_info = [0u8; 33];
+    mac_info[..25].copy_from_slice(CMDHIST_MAC_INFO_LABEL);
+    mac_info[25..].copy_from_slice(&tab_id.to_le_bytes());
+    hkdf.expand(&mac_info, &mut mac_key[..])
+        .expect("HKDF expand output length is valid");
+    (enc_key, mac_key)
+}
+
+fn cmdhist_file_header() -> [u8; CMDHIST_FILE_HEADER_LEN] {
+    let mut header = [0u8; CMDHIST_FILE_HEADER_LEN];
+    header[0] = CMDHIST_FILE_VERSION;
+    header[1..].copy_from_slice(CMDHIST_FILE_MAGIC);
+    header
+}
+
+fn init_cmdhist_frame_mac(
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    file_header: &[u8; CMDHIST_FILE_HEADER_LEN],
+    frame_seq: u64,
+    iv: &[u8],
+    ct_len: u32,
+) -> io::Result<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+        .map_err(|_| io::Error::other("invalid tab cmdhist MAC key"))?;
+    mac.update(file_header);
+    mac.update(&(session.len() as u64).to_le_bytes());
+    mac.update(session.as_bytes());
+    mac.update(&tab_id.to_le_bytes());
+    mac.update(&frame_seq.to_le_bytes());
+    mac.update(iv);
+    mac.update(&ct_len.to_le_bytes());
+    Ok(mac)
+}
+
+/// Encode canonical commands as repeated `[len: u32 LE][cmd bytes]`, capping total bytes to
+/// `CMDHIST_MAX_PLAINTEXT_BYTES` by keeping the newest commands.
+fn encode_cmdhist_records<T: AsRef<[u8]>>(commands: &[T]) -> Zeroizing<Vec<u8>> {
+    let mut start = commands.len();
+    let mut total_bytes = 0usize;
+    for (idx, cmd) in commands.iter().enumerate().rev() {
+        let len = cmd.as_ref().len();
+        let rec_len = 4usize.saturating_add(len);
+        if total_bytes.saturating_add(rec_len) > CMDHIST_MAX_PLAINTEXT_BYTES {
+            break;
+        }
+        total_bytes += rec_len;
+        start = idx;
+    }
+    let mut encoded = Zeroizing::new(Vec::with_capacity(total_bytes));
+    for cmd in &commands[start..] {
+        let bytes = cmd.as_ref();
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        encoded.extend_from_slice(&len.to_le_bytes());
+        encoded.extend_from_slice(&bytes[..len as usize]);
+    }
+    encoded
+}
+
+fn decode_cmdhist_records(
+    raw: &[u8],
+    out: &mut Vec<Zeroizing<Vec<u8>>>,
+    total_cmd_bytes: &mut usize,
+) -> io::Result<()> {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if pos + 4 > raw.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated command history record length",
+            ));
+        }
+        let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos.checked_add(len).is_none_or(|end| end > raw.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated command history record body",
+            ));
+        }
+        *total_cmd_bytes = total_cmd_bytes.saturating_add(4 + len);
+        out.push(Zeroizing::new(raw[pos..pos + len].to_vec()));
+        pos += len;
+    }
+    Ok(())
+}
+
+fn trim_commands_to_budget(commands: &mut Vec<Zeroizing<Vec<u8>>>) {
+    let mut total = 0usize;
+    let mut keep_from = commands.len();
+    for (idx, cmd) in commands.iter().enumerate().rev() {
+        let rec_len = 4usize.saturating_add(cmd.len());
+        if total.saturating_add(rec_len) > CMDHIST_MAX_PLAINTEXT_BYTES {
+            break;
+        }
+        total += rec_len;
+        keep_from = idx;
+    }
+    if keep_from > 0 {
+        commands.drain(..keep_from);
+    }
+}
+
+fn build_cmdhist_frame<T: AsRef<[u8]>>(
+    session: &str,
+    tab_id: u64,
+    enc_key: &[u8; TAB_KEY_LEN],
+    mac_key: &[u8; 32],
+    frame_seq: u64,
+    commands: &[T],
+) -> io::Result<Vec<u8>> {
+    let encoded = encode_cmdhist_records(commands);
+    let mut compressed = Zeroizing::new(Vec::new());
+    {
+        let mut encoder = zstd::stream::write::Encoder::new(&mut *compressed, CMDHIST_ZSTD_LEVEL)?;
+        encoder.write_all(&encoded)?;
+        encoder.finish()?;
+    }
+    let ct_len = u32::try_from(compressed.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command history frame too large"))?;
+
+    let mut iv = [0u8; CHUNK_IV_LEN];
+    getrandom::getrandom(&mut iv)
+        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
+
+    let file_header = cmdhist_file_header();
+    let mut frame =
+        Vec::with_capacity(CMDHIST_FRAME_PREFIX_LEN + compressed.len() + CMDHIST_TAG_LEN);
+    frame.extend_from_slice(&frame_seq.to_le_bytes());
+    frame.extend_from_slice(&iv);
+    frame.extend_from_slice(&ct_len.to_le_bytes());
+    let ct_start = frame.len();
+    frame.extend_from_slice(&compressed);
+
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(enc_key, &iv)
+        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+    cipher.apply_keystream(&mut frame[ct_start..]);
+
+    let mut mac = init_cmdhist_frame_mac(
+        mac_key,
+        session,
+        tab_id,
+        &file_header,
+        frame_seq,
+        &iv,
+        ct_len,
+    )?;
+    mac.update(&frame[ct_start..]);
+    let tag = mac.finalize().into_bytes();
+    frame.extend_from_slice(&tag);
+    Ok(frame)
+}
+
+impl TabCmdHistAppender {
+    pub(crate) fn new(
+        state_home: &Path,
+        session: &str,
+        tab_id: u64,
+        master: &MasterKey,
+        next_frame_seq: u64,
+        valid_file_len: u64,
+    ) -> Self {
+        let (enc_key, mac_key) = derive_tab_cmdhist_keys(master, session, tab_id);
+        Self {
+            path: super::paths::tab_cmdhist_path_in(state_home, session, tab_id),
+            session: session.to_string(),
+            tab_id,
+            enc_key,
+            mac_key,
+            file: None,
+            next_frame_seq,
+            valid_file_len,
+            appended_bytes: 0,
+        }
+    }
+
+    /// Whether delta frames accumulated since the last compaction justify rewriting a single
+    /// compacted base frame. Never triggers when only the compacted base frame (`seq == 0`) exists,
+    /// avoiding repeated full rewrites when the base history itself is large.
+    pub(crate) fn should_compact(&self) -> bool {
+        self.next_frame_seq > 1
+            && (self.appended_bytes >= CMDHIST_COMPACT_GROWTH_BYTES
+                || self.next_frame_seq >= CMDHIST_COMPACT_MAX_FRAMES
+                || self.valid_file_len >= CMDHIST_COMPACT_HARD_LIMIT_BYTES)
+    }
+
+    /// Append one self-authenticated encrypted frame to `<tab_id>/history` without rewriting the
+    /// file or creating a sidecar.
+    pub(crate) fn append_commands<T: AsRef<[u8]>>(&mut self, commands: &[T]) -> io::Result<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let frame = build_cmdhist_frame(
+            &self.session,
+            self.tab_id,
+            &self.enc_key,
+            &self.mac_key,
+            self.next_frame_seq,
+            commands,
+        )?;
+        let mut created_now = false;
+        if self.file.is_none() {
+            if self.next_frame_seq == 0 && self.valid_file_len == 0 {
+                let Some(parent) = self.path.parent() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid command history path",
+                    ));
+                };
+                create_private_dir_all(parent)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&self.path)?;
+                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+                let header = cmdhist_file_header();
+                file.write_all(&header)?;
+                self.valid_file_len = header.len() as u64;
+                self.file = Some(file);
+                created_now = true;
+            } else {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&self.path)?;
+                let meta = file.metadata()?;
+                if !meta.file_type().is_file() || meta.len() < self.valid_file_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "command history file shrunk unexpectedly",
+                    ));
+                }
+                if meta.len() > self.valid_file_len {
+                    // Clean up any torn trailing frame from an earlier crash before appending.
+                    file.set_len(self.valid_file_len)?;
+                }
+                self.file = Some(file);
+            }
+        }
+        let write_res = (|| -> io::Result<()> {
+            let file = self.file.as_mut().expect("history file opened above");
+            file.seek(SeekFrom::Start(self.valid_file_len))?;
+            file.write_all(&frame)?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            if created_now {
+                self.file = None;
+                self.valid_file_len = 0;
+                let _ = fs::remove_file(&self.path);
+            } else if let Some(file) = self.file.as_mut() {
+                let _ = file.set_len(self.valid_file_len);
+            }
+            return Err(err);
+        }
+        if created_now && let Some(parent) = self.path.parent() {
+            sync_parent_dir_or_warn(parent, &self.path);
+        }
+        let frame_len = frame.len() as u64;
+        self.valid_file_len += frame_len;
+        self.appended_bytes = self.appended_bytes.saturating_add(frame_len);
+        self.next_frame_seq = self.next_frame_seq.saturating_add(1);
+        Ok(())
+    }
+
+    /// Atomically replace `<tab_id>/history` with a single compacted frame (`frame_seq = 0`).
+    /// Used on initial seed persistence, shell histfile truncation/compaction, or log compaction.
+    pub(crate) fn rewrite_compacted<T: AsRef<[u8]>>(&mut self, commands: &[T]) -> io::Result<()> {
+        self.file = None;
+        let header = cmdhist_file_header();
+        let mut payload = Vec::with_capacity(header.len() + 256);
+        payload.extend_from_slice(&header);
+        let next_seq = if commands.is_empty() {
+            0
+        } else {
+            let frame = build_cmdhist_frame(
+                &self.session,
+                self.tab_id,
+                &self.enc_key,
+                &self.mac_key,
+                0,
+                commands,
+            )?;
+            payload.extend_from_slice(&frame);
+            1
+        };
+        write_private_atomic(&self.path, &payload)?;
+        self.next_frame_seq = next_seq;
+        self.valid_file_len = payload.len() as u64;
+        self.appended_bytes = 0;
+        Ok(())
+    }
+}
+
+/// Atomically write a compacted, shell-independent encrypted `<tab_id>/history` file.
+pub fn save_tab_cmdhist_in<T: AsRef<[u8]>>(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    master: &MasterKey,
+    commands: &[T],
+) -> io::Result<()> {
+    let mut appender = TabCmdHistAppender::new(state_home, session, tab_id, master, 0, 0);
+    appender.rewrite_compacted(commands)
+}
+
+/// Load and verify all authenticated frames from a tab's `<tab_id>/history` file.
+///
+/// Returns `Ok(None)` when no history file exists yet. If a crash left a partial trailing frame
+/// after at least one valid frame, keeps all verified leading frames and reports `valid_file_len`
+/// so the next append truncates only the torn tail.
+pub fn load_tab_cmdhist_in(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    master: &MasterKey,
+) -> io::Result<Option<LoadedCommandHistory>> {
+    let path = super::paths::tab_cmdhist_path_in(state_home, session, tab_id);
+    let data = match read_bounded_file(&path, CMDHIST_MAX_FILE_BYTES) {
+        Ok(data) => Zeroizing::new(data),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if data.len() < CMDHIST_FILE_HEADER_LEN
+        || &data[1..CMDHIST_FILE_HEADER_LEN] != CMDHIST_FILE_MAGIC
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid command history header",
+        ));
+    }
+    if data[0] != CMDHIST_FILE_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported command history file version {}", data[0]),
+        ));
+    }
+    let mut file_header = [0u8; CMDHIST_FILE_HEADER_LEN];
+    file_header.copy_from_slice(&data[..CMDHIST_FILE_HEADER_LEN]);
+
+    let (enc_key, mac_key) = derive_tab_cmdhist_keys(master, session, tab_id);
+    let mut pos = CMDHIST_FILE_HEADER_LEN;
+    let mut expected_seq = 0u64;
+    let mut commands = Vec::new();
+    let mut total_cmd_bytes = 0usize;
+
+    while pos < data.len() {
+        let frame_res = (|| -> io::Result<(usize, Zeroizing<Vec<u8>>)> {
+            if pos + CMDHIST_FRAME_PREFIX_LEN + CMDHIST_TAG_LEN > data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated command history frame header",
+                ));
+            }
+            let seq = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            if seq != expected_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "command history frame sequence mismatch",
+                ));
+            }
+            let iv = &data[pos + 8..pos + 8 + CHUNK_IV_LEN];
+            let ct_len = u32::from_le_bytes(
+                data[pos + 8 + CHUNK_IV_LEN..pos + CMDHIST_FRAME_PREFIX_LEN]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let ct_start = pos + CMDHIST_FRAME_PREFIX_LEN;
+            let ct_end = ct_start
+                .checked_add(ct_len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+            let frame_end = ct_end
+                .checked_add(CMDHIST_TAG_LEN)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+            if frame_end > data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated command history frame body",
+                ));
+            }
+            let ciphertext = &data[ct_start..ct_end];
+            let tag = &data[ct_end..frame_end];
+
+            let mut mac = init_cmdhist_frame_mac(
+                &mac_key,
+                session,
+                tab_id,
+                &file_header,
+                seq,
+                iv,
+                ct_len as u32,
+            )?;
+            mac.update(ciphertext);
+            mac.verify_slice(tag).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "command history authentication failed")
+            })?;
+
+            let mut compressed = Zeroizing::new(ciphertext.to_vec());
+            let mut cipher = Ctr128BE::<Aes128>::new_from_slices(&enc_key[..], iv)
+                .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+            cipher.apply_keystream(&mut compressed);
+
+            let decoder = zstd::stream::Decoder::new(compressed.as_slice()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("command history decode failed: {err}"),
+                )
+            })?;
+            let mut raw = Zeroizing::new(Vec::new());
+            let mut limited = decoder.take(CMDHIST_MAX_PLAINTEXT_BYTES as u64 + 1);
+            let mut buf = Zeroizing::new([0u8; 64 * 1024]);
+            loop {
+                match limited.read(&mut buf[..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if raw.len() + n > CMDHIST_MAX_PLAINTEXT_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "command history frame too large",
+                            ));
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    Err(err) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("command history decode failed: {err}"),
+                        ));
+                    }
+                }
+            }
+            Ok((frame_end, raw))
+        })();
+
+        match frame_res {
+            Ok((frame_end, raw)) => {
+                decode_cmdhist_records(&raw, &mut commands, &mut total_cmd_bytes)?;
+                pos = frame_end;
+                expected_seq = expected_seq.saturating_add(1);
+            }
+            Err(err) => {
+                // If at least one frame verified cleanly and only a torn trailing frame remains,
+                // keep the verified prefix (power-loss recovery); otherwise fail closed.
+                if expected_seq > 0 {
+                    eprintln!(
+                        "fooltty: warning: ignoring incomplete trailing command history frame for tab {tab_id}: {err}"
+                    );
+                    break;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    if total_cmd_bytes > CMDHIST_MAX_PLAINTEXT_BYTES {
+        trim_commands_to_budget(&mut commands);
+    }
+
+    Ok(Some(LoadedCommandHistory {
+        commands,
+        next_frame_seq: expected_seq,
+        valid_file_len: pos as u64,
+    }))
+}
+

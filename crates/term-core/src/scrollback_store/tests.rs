@@ -18,19 +18,15 @@ fn write_chunk(
     let key = derive_tab_key(master, session, tab_id);
     let mac_key = derive_tab_mac_key(master, session, tab_id);
     let writer =
-        create_chunk_writer(path, &key, &mac_key, session, tab_id, chunk_id).unwrap();
+        create_staged_chunk_writer(&key, &mac_key, session, tab_id, chunk_id).unwrap();
     let mut encoder = zstd::stream::write::Encoder::new(writer, 3).unwrap();
     for part in parts {
         encoder.write_all(part).unwrap();
         encoder.flush().unwrap();
-        let w = encoder.get_ref();
-        write_chunk_mac(path, w.ciphertext_len(), &w.mac_tag()).unwrap();
+        encoder.get_mut().sync_to_disk(path).unwrap();
     }
-    let writer = encoder.finish().unwrap();
-    let tag = writer.mac_tag();
-    let len = writer.ciphertext_len();
-    writer.finish().unwrap();
-    write_chunk_mac(path, len, &tag).unwrap();
+    let mut writer = encoder.finish().unwrap();
+    writer.sync_to_disk(path).unwrap();
 }
 
 #[test]
@@ -334,12 +330,11 @@ fn finalized_chunks_reject_partial_zstd_streams() {
     let write_partial = |path: &Path, chunk_id: u64| {
         let key = derive_tab_key(&master, session, 1);
         let mac_key = derive_tab_mac_key(&master, session, 1);
-        let writer = create_chunk_writer(path, &key, &mac_key, session, 1, chunk_id).unwrap();
+        let writer = create_staged_chunk_writer(&key, &mac_key, session, 1, chunk_id).unwrap();
         let mut encoder = zstd::stream::write::Encoder::new(writer, 3).unwrap();
         encoder.write_all(b"partial data").unwrap();
         encoder.flush().unwrap();
-        let w = encoder.get_ref();
-        write_chunk_mac(path, w.ciphertext_len(), &w.mac_tag()).unwrap();
+        encoder.get_mut().sync_to_disk(path).unwrap();
         drop(encoder);
     };
 
@@ -611,3 +606,159 @@ fn tab_cwd_is_encrypted_authenticated_and_isolated_per_tab() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn tab_cmdhist_is_append_only_encrypted_authenticated_and_crash_safe() {
+    use std::os::unix::fs::MetadataExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-tab-cmdhist-crypto-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let session = "cmdhist-sess";
+    let master = MasterKey::from_bytes([0x42; 32]);
+    let wrong_master = MasterKey::from_bytes([0x99; 32]);
+
+    let path = tab_cmdhist_path_in(&base, session, 1);
+    assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("history"));
+    assert!(load_tab_cmdhist_in(&base, session, 1, &master).unwrap().is_none());
+
+    // Append frame 0, then append frame 1 in place (must preserve inode, no rewrite).
+    let mut appender = TabCmdHistAppender::new(&base, session, 1, &master, 0, 0);
+    appender
+        .append_commands(&[
+            b"export SECRET_TOKEN=hunter2".as_slice(),
+            b"echo super-secret-command".as_slice(),
+        ])
+        .unwrap();
+    let ino0 = fs::metadata(&path).unwrap().ino();
+    let len0 = fs::metadata(&path).unwrap().len();
+
+    appender
+        .append_commands(&[b"echo appended-in-place".as_slice()])
+        .unwrap();
+    let ino1 = fs::metadata(&path).unwrap().ino();
+    let len1 = fs::metadata(&path).unwrap().len();
+    assert_eq!(ino0, ino1, "incremental frame append must not rewrite/replace the file");
+    assert!(len1 > len0);
+
+    // Plaintext command content must never appear on disk.
+    let raw = fs::read(&path).unwrap();
+    assert!(!raw.windows(12).any(|w| w == b"super-secret"));
+    assert!(!raw.windows(7).any(|w| w == b"hunter2"));
+    assert!(!raw.windows(17).any(|w| w == b"appended-in-place"));
+
+    // Roundtrip loads both frames in chronological order.
+    let loaded = load_tab_cmdhist_in(&base, session, 1, &master)
+        .unwrap()
+        .expect("encrypted command history exists");
+    assert_eq!(loaded.next_frame_seq, 2);
+    assert_eq!(loaded.valid_file_len, len1);
+    let cmds: Vec<&[u8]> = loaded.commands.iter().map(|c| c.as_slice()).collect();
+    assert_eq!(
+        cmds,
+        vec![
+            b"export SECRET_TOKEN=hunter2".as_slice(),
+            b"echo super-secret-command".as_slice(),
+            b"echo appended-in-place".as_slice(),
+        ]
+    );
+
+    // Wrong master key fails authentication.
+    assert!(load_tab_cmdhist_in(&base, session, 1, &wrong_master).is_err());
+
+    // Cross-tab and cross-session copies fail domain-separated key & MAC check.
+    let tab2_path = tab_cmdhist_path_in(&base, session, 2);
+    ensure_tab_history_dir(tab2_path.parent().unwrap()).unwrap();
+    fs::copy(&path, &tab2_path).unwrap();
+    assert!(load_tab_cmdhist_in(&base, session, 2, &master).is_err());
+
+    let other_sess_path = tab_cmdhist_path_in(&base, "other-sess", 1);
+    ensure_tab_history_dir(other_sess_path.parent().unwrap()).unwrap();
+    fs::copy(&path, &other_sess_path).unwrap();
+    assert!(load_tab_cmdhist_in(&base, "other-sess", 1, &master).is_err());
+
+    // Simulated power-loss torn trailing frame after frame 1: verified prefix recovers cleanly
+    // and the next append truncates the torn tail and writes frame 2.
+    let mut torn = raw.clone();
+    torn.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03]);
+    fs::write(&path, &torn).unwrap();
+    let recovered = load_tab_cmdhist_in(&base, session, 1, &master)
+        .unwrap()
+        .expect("verified frames before torn tail must recover");
+    assert_eq!(recovered.next_frame_seq, 2);
+    assert_eq!(recovered.valid_file_len, len1);
+    assert_eq!(recovered.commands.len(), 3);
+
+    let mut resumed = TabCmdHistAppender::new(
+        &base,
+        session,
+        1,
+        &master,
+        recovered.next_frame_seq,
+        recovered.valid_file_len,
+    );
+    resumed
+        .append_commands(&[b"echo after-crash-recovery".as_slice()])
+        .unwrap();
+    let after = load_tab_cmdhist_in(&base, session, 1, &master).unwrap().unwrap();
+    assert_eq!(after.next_frame_seq, 3);
+    assert_eq!(after.commands.len(), 4);
+    assert_eq!(&**after.commands[3], b"echo after-crash-recovery");
+
+    // Tampering with frame 0 fails closed (cannot recover when frame 0 is invalid).
+    let mut bad_frame0 = raw.clone();
+    bad_frame0[20] ^= 0xff;
+    fs::write(&path, &bad_frame0).unwrap();
+    assert!(load_tab_cmdhist_in(&base, session, 1, &master).is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tab_cmdhist_compaction_uses_delta_growth_not_large_base_size() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-tab-cmdhist-compact-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let session = "compact-sess";
+    let master = MasterKey::from_bytes([0x55; 32]);
+
+    // Simulate a large (>4 MiB) already-compacted base frame (`next_frame_seq = 1`) resumed on
+    // disk, and verify small delta appends do NOT trigger compaction on every sync.
+    let large_base_len = 5 * 1024 * 1024u64;
+    let hist_path = tab_cmdhist_path_in(&base, session, 1);
+    ensure_tab_history_dir(hist_path.parent().unwrap()).unwrap();
+    fs::File::create(&hist_path).unwrap().set_len(large_base_len).unwrap();
+    let mut appender = TabCmdHistAppender::new(&base, session, 1, &master, 1, large_base_len);
+    assert!(!appender.should_compact());
+    appender.append_commands(&[b"echo after-large-base".as_slice()]).unwrap();
+    assert!(
+        !appender.should_compact(),
+        "small delta on top of >4 MiB base must not trigger compaction thrashing"
+    );
+
+    // Even after many small appends (under 2 MiB growth and < 1024 frames), compaction stays off.
+    appender.rewrite_compacted(&[b"echo seed".as_slice()]).unwrap();
+    assert!(!appender.should_compact());
+    for i in 0..10u32 {
+        let cmd = format!("echo cmd-{i}");
+        appender.append_commands(&[cmd.as_bytes()]).unwrap();
+    }
+    assert!(!appender.should_compact());
+
+    // Crossing the frame threshold triggers compaction once and resets cleanly after rewrite.
+    for i in 10..1024u32 {
+        let cmd = format!("echo cmd-{i}");
+        appender.append_commands(&[cmd.as_bytes()]).unwrap();
+    }
+    assert!(appender.should_compact());
+    appender.rewrite_compacted(&[b"echo compacted".as_slice()]).unwrap();
+    assert!(!appender.should_compact());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+
