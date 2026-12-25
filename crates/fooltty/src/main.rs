@@ -176,6 +176,7 @@ pub(crate) enum CliAction {
     },
 }
 
+#[cfg(target_os = "linux")]
 fn parse_non_negative_fd(flag: &str, raw: &str) -> Result<RawFd, String> {
     let fd: RawFd = raw
         .parse()
@@ -206,8 +207,10 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut session: Option<String> = None;
     let mut tab_id: Option<u64> = None;
     let mut dump_mode: Option<(DumpKind, Option<PathBuf>)> = None;
-    let mut restore_fd: Option<RawFd> = None;
-    let mut restore_lock_fd: Option<RawFd> = None;
+    #[cfg(target_os = "linux")]
+    let (mut restore_fd, mut restore_lock_fd): (Option<RawFd>, Option<RawFd>) = (None, None);
+    #[cfg(not(target_os = "linux"))]
+    let (restore_fd, restore_lock_fd): (Option<RawFd>, Option<RawFd>) = (None, None);
     let mut show_help = false;
     let mut show_version = false;
 

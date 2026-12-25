@@ -192,6 +192,7 @@ impl TabState {
             .and_then(|io| io.pending_remaining(threshold))
     }
 
+    #[cfg(target_os = "linux")]
     pub fn take_pending_pty_writes(&self) -> Vec<u8> {
         self.pty_io
             .as_ref()
