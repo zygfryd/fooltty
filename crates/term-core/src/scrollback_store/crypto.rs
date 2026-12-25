@@ -10,7 +10,7 @@ use aes::Aes128;
 use ctr::Ctr128BE;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -72,7 +72,7 @@ pub(super) fn init_chunk_mac(
     chunk_id: u64,
     header: &[u8],
 ) -> io::Result<Hmac<Sha256>> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(mac_key)
         .map_err(|_| io::Error::other("invalid chunk MAC key"))?;
     mac.update(header);
     mac.update(&(session.len() as u64).to_le_bytes());
@@ -312,7 +312,7 @@ fn init_cwd_mac(
     tab_id: u64,
     header: &[u8],
 ) -> io::Result<Hmac<Sha256>> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(mac_key)
         .map_err(|_| io::Error::other("invalid tab cwd MAC key"))?;
     mac.update(header);
     mac.update(&(session.len() as u64).to_le_bytes());
@@ -339,7 +339,7 @@ pub fn save_tab_cwd_in(
     let (enc_key, mac_key) = derive_tab_cwd_keys(master, session, tab_id);
 
     let mut iv = [0u8; CHUNK_IV_LEN];
-    getrandom::getrandom(&mut iv)
+    getrandom::fill(&mut iv)
         .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
 
     let mut payload = Zeroizing::new(Vec::with_capacity(CWD_HEADER_LEN + raw.len() + CWD_TAG_LEN));
@@ -462,7 +462,7 @@ pub(crate) fn create_staged_chunk_writer(
     chunk_id: u64,
 ) -> io::Result<StagedChunkEncryptWriter> {
     let mut iv = [0u8; CHUNK_IV_LEN];
-    getrandom::getrandom(&mut iv)
+    getrandom::fill(&mut iv)
         .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
     let mut header = [0u8; CHUNK_HEADER_LEN];
     header[0] = SCROLLBACK_FILE_VERSION;
@@ -743,7 +743,7 @@ fn init_cmdhist_frame_mac(
     iv: &[u8],
     ct_len: u32,
 ) -> io::Result<Hmac<Sha256>> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(mac_key)
         .map_err(|_| io::Error::other("invalid tab cmdhist MAC key"))?;
     mac.update(file_header);
     mac.update(&(session.len() as u64).to_le_bytes());
@@ -842,7 +842,7 @@ fn build_cmdhist_frame<T: AsRef<[u8]>>(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command history frame too large"))?;
 
     let mut iv = [0u8; CHUNK_IV_LEN];
-    getrandom::getrandom(&mut iv)
+    getrandom::fill(&mut iv)
         .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
 
     let file_header = cmdhist_file_header();

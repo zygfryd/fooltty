@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -27,7 +27,7 @@ fn derive_verifier_key(master: &MasterKey, session: &str) -> Zeroizing<[u8; 32]>
 
 fn verifier_mac(master: &MasterKey, session: &str) -> Zeroizing<[u8; 32]> {
     let key = derive_verifier_key(master, session);
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key[..])
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key[..])
         .expect("HMAC accepts any key length");
     mac.update(b"fooltty-session-verifier-v2\0");
     mac.update(session.as_bytes());
@@ -48,7 +48,7 @@ fn verify_verifier_contents(master: &MasterKey, session: &str, data: &[u8]) -> R
         return Err("corrupted session verifier".into());
     }
     let key = derive_verifier_key(master, session);
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key[..])
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key[..])
         .map_err(|_| "invalid verifier key".to_string())?;
     mac.update(b"fooltty-session-verifier-v2\0");
     mac.update(session.as_bytes());

@@ -16,7 +16,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// Read `byte_len` bytes from the OS CSPRNG and return them as lowercase hexadecimal.
 pub(crate) fn random_hex(byte_len: usize) -> io::Result<String> {
     let mut bytes = vec![0u8; byte_len];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|err| io::Error::other(format!("OS CSPRNG unavailable: {err}")))?;
     Ok(hex_encode(&bytes))
 }

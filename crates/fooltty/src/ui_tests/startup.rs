@@ -491,8 +491,7 @@ fn named_session_shows_session_name_and_prompts_for_password() {
     assert_eq!(rt.state.window_title("bash"), "bash — work");
     assert!(
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .any(|n| n.text().is_some_and(|t| t.content == "work")),
         "sidebar header should display the session name"
     );

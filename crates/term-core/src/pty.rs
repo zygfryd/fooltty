@@ -382,8 +382,12 @@ pub fn clear_cloexec_for_exec(fd: RawFd) {
 
 /// Toggle `FD_CLOEXEC` on a file descriptor.
 pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
     loop {
-        let flags = match fcntl(fd, FcntlArg::F_GETFD) {
+        let flags = match fcntl(borrowed, FcntlArg::F_GETFD) {
             Ok(flags) => flags,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => return Err(err.into()),
@@ -393,7 +397,7 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
             return Ok(());
         }
         fd_flags.set(FdFlag::FD_CLOEXEC, cloexec);
-        match fcntl(fd, FcntlArg::F_SETFD(fd_flags)) {
+        match fcntl(borrowed, FcntlArg::F_SETFD(fd_flags)) {
             Ok(_) => return Ok(()),
             Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => return Err(err.into()),
@@ -402,8 +406,12 @@ pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
 }
 
 pub fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
     loop {
-        let flags = match fcntl(fd, FcntlArg::F_GETFL) {
+        let flags = match fcntl(borrowed, FcntlArg::F_GETFL) {
             Ok(flags) => flags,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => return Err(err.into()),
@@ -413,7 +421,7 @@ pub fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
             return Ok(());
         }
         oflags.set(OFlag::O_NONBLOCK, nonblocking);
-        match fcntl(fd, FcntlArg::F_SETFL(oflags)) {
+        match fcntl(borrowed, FcntlArg::F_SETFL(oflags)) {
             Ok(_) => return Ok(()),
             Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => return Err(err.into()),

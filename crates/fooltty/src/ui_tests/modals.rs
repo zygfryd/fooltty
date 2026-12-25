@@ -60,8 +60,7 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
     assert_eq!(rt.state.active_tab().unwrap().secure_edit.text, "");
     let secure_text = |rt: &Runtime<AppState>| {
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("secure-input"))
             .and_then(|n| n.text())
             .map(|t| t.content.to_string())
