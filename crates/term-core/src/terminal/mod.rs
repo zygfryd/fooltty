@@ -474,34 +474,29 @@ impl TerminalEngine {
         (point.column.0 as u16, point.line.0.max(0) as u16, shape, visible)
     }
 
+    /// Zero-allocation view of a single signed grid line.
+    #[inline]
+    pub fn render_row(&self, grid_line: i32) -> RowView<'_> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (grid.screen_lines() as i32) - 1;
+        let row = (grid_line >= min_line && grid_line <= max_line).then(|| &grid[Line(grid_line)]);
+        RowView {
+            grid_line,
+            row,
+            cols,
+            palette: &self.palette,
+        }
+    }
+
     /// Zero-allocation iterator over `count` rows starting at signed grid line `start_line`.
     pub fn render_rows(
         &self,
         start_line: i32,
         count: usize,
     ) -> impl Iterator<Item = RowView<'_>> {
-        let grid = self.term.grid();
-        let cols = grid.columns();
-        let min_line = -(grid.history_size() as i32);
-        let max_line = (grid.screen_lines() as i32) - 1;
-        let palette = &self.palette;
-        (0..count).map(move |idx| {
-            let line_num = start_line + idx as i32;
-            if line_num < min_line || line_num > max_line {
-                return RowView {
-                    grid_line: line_num,
-                    row: None,
-                    cols,
-                    palette,
-                };
-            }
-            RowView {
-                grid_line: line_num,
-                row: Some(&grid[Line(line_num)]),
-                cols,
-                palette,
-            }
-        })
+        (0..count).map(move |idx| self.render_row(start_line + idx as i32))
     }
 
     /// Snapshot `count` rows starting at signed grid line `start_line`.

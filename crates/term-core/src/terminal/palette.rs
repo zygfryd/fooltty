@@ -188,7 +188,7 @@ fn dim_rgb(c: RgbColor) -> RgbColor {
 }
 
 /// Cursor rendering shape mapped from `DECSCUSR`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TermCursorShape {
     Block,
     Underline,
@@ -210,7 +210,7 @@ impl From<CursorShape> for TermCursorShape {
 }
 
 /// Underline style for a cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnderlineStyle {
     None,
     Single,

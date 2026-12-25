@@ -10,15 +10,15 @@ use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerPress, Transition, Tx,
     WheelEvent, col, el, grid,
 };
-use term_core::terminal::{TermCursorShape, TerminalEngine};
+use term_core::terminal::TermCursorShape;
 
 use crate::fonts::CellMetrics;
-use crate::grid_render::{BG_BLACK, GridOverlay, build_grid_rows_from_engine};
+use crate::grid_render::{BG_BLACK, GridOverlay, GridPaneSlot};
 use crate::input::{
     TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_secondary_press,
     on_terminal_wheel,
 };
-use crate::state::{AppState, SPLIT_DIVIDER_H};
+use crate::state::{AppState, SPLIT_DIVIDER_H, TabState};
 use crate::view::{chrome, modals, search};
 
 const SCROLLBAR_W: f32 = 10.0;
@@ -74,12 +74,13 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let g = attach_pane_interactions(
                 pane_grid(
                     "live-grid",
-                    &tab.engine,
+                    tab,
                     0,
                     pane_rows,
                     metrics,
                     scale,
                     &overlay,
+                    GridPaneSlot::Live,
                     false,
                     caret,
                 ),
@@ -104,12 +105,13 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let top_grid = attach_pane_interactions(
                 pane_grid(
                     "scrollback-grid",
-                    &tab.engine,
+                    tab,
                     top_start,
                     top_rows,
                     metrics,
                     scale,
                     &top_overlay,
+                    GridPaneSlot::Scrollback,
                     true,
                     None,
                 ),
@@ -150,12 +152,13 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let bot_grid = attach_pane_interactions(
                 pane_grid(
                     "live-tail-grid",
-                    &tab.engine,
+                    tab,
                     bottom_start,
                     bottom_rows,
                     metrics,
                     scale,
                     &bot_overlay,
+                    GridPaneSlot::Live,
                     false,
                     caret,
                 ),
@@ -199,17 +202,26 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
 #[allow(clippy::too_many_arguments)]
 fn pane_grid(
     key: &'static str,
-    engine: &TerminalEngine,
+    tab: &TabState,
     start_line: i32,
     row_count: usize,
     metrics: CellMetrics,
     scale: f32,
     overlay: &GridOverlay<'_>,
+    pane_slot: GridPaneSlot,
     full_height: bool,
     caret: Option<(u16, u16)>,
 ) -> El {
-    let cols = engine.cols().max(2);
-    let rows = build_grid_rows_from_engine(engine, start_line, row_count, metrics, scale, overlay);
+    let cols = tab.engine.cols().max(2);
+    let rows = tab.grid_cache.borrow_mut().build_rows(
+        &tab.engine,
+        start_line,
+        row_count,
+        metrics,
+        scale,
+        overlay,
+        pane_slot,
+    );
     let mut g = grid(cols, metrics.cell_w, metrics.cell_h, rows)
         .key(key)
         .w_full()

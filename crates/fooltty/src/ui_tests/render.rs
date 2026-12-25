@@ -296,3 +296,40 @@ fn block_cursor_is_empty_xor_border_preserving_underlying_character() {
     }
 }
 
+#[test]
+fn cached_grid_rows_achieve_zero_reshapes_on_idle_and_scroll_frames() {
+    let mut rt = make_headless_app();
+    rt.update(|s, _| {
+        let tab = s.active_tab_mut().unwrap();
+        for i in 0..80 {
+            tab.engine.feed(
+                format!("\x1b[32m[{i:03}]\x1b[0m build output line with \x1b[1mbold\x1b[0m text\r\n")
+                    .as_bytes(),
+            );
+        }
+        tab.engine.feed(b"user@host $ ");
+    });
+    // Initial frame shapes the visible rows.
+    rt.frame(1.0 / 60.0);
+
+    // Idle frame (e.g. scrollbar fade / hover repaint): zero reshapes!
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.stats.shaped, 0,
+        "idle repaint with cached GridRows must reshape 0 layouts"
+    );
+
+    // Typing one character on the prompt line reshapes at most the edited row (not all 30+ rows).
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.feed(b"a");
+    });
+    rt.frame(3.0 / 60.0);
+    assert!(
+        rt.stats.shaped <= 2,
+        "typing 1 char should only reshape the prompt row, got {}",
+        rt.stats.shaped
+    );
+}
+
+

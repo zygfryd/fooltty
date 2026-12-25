@@ -1,5 +1,6 @@
 //! Per-tab state (`TabState`) and FD-safe `AskpassTabBinding` construction.
 
+use std::cell::RefCell;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +14,8 @@ use term_core::pty_io::{PtyIo, PtyMsg};
 use ssh_agent::{RememberDuration, TabSignQueue, TabSshAgentProxy};
 use term_core::terminal::TerminalEngine;
 use zeroize::Zeroizing;
+
+use crate::grid_render::GridRowCache;
 
 /// OS/process resources attached to a tab when it is created or restored.
 pub struct TabRuntime {
@@ -39,6 +42,7 @@ impl Default for TabRuntime {
 pub struct TabState {
     pub id: u64,
     pub engine: TerminalEngine,
+    pub grid_cache: RefCell<GridRowCache>,
     pub pty: Option<PtySession>,
     pub pty_io: Option<PtyIo>,
     pub pty_write_stall_active: bool,
@@ -68,6 +72,7 @@ impl TabState {
         Self {
             id,
             engine,
+            grid_cache: RefCell::new(GridRowCache::new()),
             pty: runtime.pty,
             pty_io: runtime.pty_io,
             pty_write_stall_active: false,

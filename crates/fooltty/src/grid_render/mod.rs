@@ -2,6 +2,7 @@
 //! with coalesced background fills, selection & search match highlights, wide/combining pinned
 //! cells, and cell-fitted vector glyphs delegated to `vector_glyphs`.
 
+mod cache;
 mod vector_glyphs;
 
 use std::rc::Rc;
@@ -13,6 +14,8 @@ use term_core::terminal::{
 };
 
 use crate::fonts::{CellMetrics, terminal_text_style};
+pub use cache::{GridPaneSlot, GridRowCache};
+use cache::RowOverlayKey;
 use vector_glyphs::{draw_cell_vector_glyph, draw_cursor_shape};
 
 pub const BG_BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -20,6 +23,7 @@ pub const BG_BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 const SELECTION_BG_RGB: RgbColor = RgbColor::new(38, 79, 138);
 const SEARCH_MATCH_BG_RGB: RgbColor = RgbColor::new(120, 92, 22);
 const SEARCH_ACTIVE_BG_RGB: RgbColor = RgbColor::new(230, 148, 24);
+const DEFAULT_CURSOR_RGB: RgbColor = RgbColor::new(0xff, 0xff, 0xff);
 
 #[inline]
 pub fn selection_bg() -> Color {
@@ -44,14 +48,13 @@ pub fn search_active_fg() -> Color {
 #[cfg(test)]
 #[inline]
 pub fn cursor_color() -> Color {
-    rgb_to_color(term_core::terminal::ColorPalette::default().cursor)
+    rgb_to_color(DEFAULT_CURSOR_RGB)
 }
 
 /// Cursor outline colour XORed with the cell background so the border stays visible
 /// regardless of the underlying background colour while leaving the interior untouched.
 #[inline]
-pub fn cursor_xor_color(bg: RgbColor) -> Color {
-    let cursor = term_core::terminal::ColorPalette::default().cursor;
+pub fn cursor_xor_color_for(cursor: RgbColor, bg: RgbColor) -> Color {
     let xr = cursor.r ^ bg.r;
     let xg = cursor.g ^ bg.g;
     let xb = cursor.b ^ bg.b;
@@ -98,6 +101,7 @@ impl<'a> Default for GridOverlay<'a> {
 }
 
 /// Build `Vec<Rc<GridRow>>` directly from `TerminalEngine` without intermediate row/cell cloning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_grid_rows_from_engine(
     engine: &TerminalEngine,
     start_line: i32,
@@ -107,14 +111,16 @@ pub fn build_grid_rows_from_engine(
     overlay: &GridOverlay<'_>,
 ) -> Vec<Rc<GridRow>> {
     let base_style = terminal_text_style();
-    let default_fg = rgb_to_color(engine.palette().fg);
+    let palette = engine.palette();
+    let default_fg = rgb_to_color(palette.fg);
+    let cursor_rgb = palette.cursor;
     let mut out = Vec::with_capacity(count);
 
     for row in engine.render_rows(start_line, count) {
         let grid_line = row.grid_line();
         let row_matches = matches_for_line(overlay.search_matches, grid_line);
+        let row_overlay = RowOverlayKey::for_line(grid_line, row.cols(), overlay, row_matches);
         out.push(Rc::new(build_single_row(
-            grid_line,
             row.cols(),
             row.wraps(),
             row.has_wrap_spacer(),
@@ -123,8 +129,8 @@ pub fn build_grid_rows_from_engine(
             scale,
             base_style,
             default_fg,
-            overlay,
-            row_matches,
+            cursor_rgb,
+            &row_overlay,
         )));
     }
     out
@@ -144,6 +150,8 @@ pub fn build_grid_rows(
 
     for row in rows {
         let row_matches = matches_for_line(overlay.search_matches, row.grid_line);
+        let row_overlay =
+            RowOverlayKey::for_line(row.grid_line, row.cells.len(), overlay, row_matches);
         let cells = row.cells.iter().map(|cell| CellView {
             ch: cell.ch,
             zerowidth: cell.zerowidth.as_slice(),
@@ -161,7 +169,6 @@ pub fn build_grid_rows(
             hyperlink: cell.hyperlink.as_deref().map(CellLink::Borrowed),
         });
         out.push(Rc::new(build_single_row(
-            row.grid_line,
             row.cells.len(),
             row.wraps,
             row.has_wrap_spacer,
@@ -170,8 +177,8 @@ pub fn build_grid_rows(
             scale,
             base_style,
             default_fg,
-            overlay,
-            row_matches,
+            DEFAULT_CURSOR_RGB,
+            &row_overlay,
         )));
     }
     out
@@ -184,7 +191,14 @@ fn matches_for_line(matches: &[SearchMatch], line: i32) -> &[SearchMatch] {
     if lo < hi { &matches[lo..hi] } else { &[] }
 }
 
-fn line_col_bounds(grid_line: i32, cols: usize, start_line: i32, start_col: usize, end_line: i32, end_col: usize) -> Option<(usize, usize)> {
+fn line_col_bounds(
+    grid_line: i32,
+    cols: usize,
+    start_line: i32,
+    start_col: usize,
+    end_line: i32,
+    end_col: usize,
+) -> Option<(usize, usize)> {
     if cols == 0 || grid_line < start_line || grid_line > end_line {
         return None;
     }
@@ -218,7 +232,6 @@ impl PendingSpan {
 
 #[allow(clippy::too_many_arguments)]
 fn build_single_row<'a>(
-    grid_line: i32,
     cols: usize,
     wraps: bool,
     has_wrap_spacer: bool,
@@ -227,8 +240,8 @@ fn build_single_row<'a>(
     scale: f32,
     base_style: TextStyle,
     default_fg: Color,
-    overlay: &GridOverlay<'_>,
-    row_matches: &[SearchMatch],
+    cursor_rgb: RgbColor,
+    row_overlay: &RowOverlayKey,
 ) -> GridRow {
     let mut line_text = String::with_capacity(cols + 16);
     let mut reading_text: Option<String> = None;
@@ -240,31 +253,11 @@ fn build_single_row<'a>(
     let mut shape = Shape::new();
     let mut has_shape = false;
 
-    let cursor_col = overlay
-        .cursor
-        .filter(|&(cline, _, _, _)| cline == grid_line)
-        .map(|(_, ccol, _, _)| usize::from(ccol));
-    let row_sel = overlay.selection.and_then(|sel| {
-        let (a, b) = sel.ordered();
-        line_col_bounds(grid_line, cols, a.line, a.col, b.line, b.col)
-    });
-    let row_active_match = overlay
-        .active_match
-        .and_then(|idx| overlay.search_matches.get(idx))
-        .and_then(|m| line_col_bounds(grid_line, cols, m.start.line, m.start.col, m.end.line, m.end.col));
-    let matched_cols = if row_matches.is_empty() || cols == 0 {
-        None
-    } else {
-        let mut matched = vec![false; cols];
-        for m in row_matches {
-            if let Some((start, end)) =
-                line_col_bounds(grid_line, cols, m.start.line, m.start.col, m.end.line, m.end.col)
-            {
-                matched[start..=end].fill(true);
-            }
-        }
-        Some(matched)
-    };
+    let cursor_col = row_overlay.cursor.map(|(ccol, _, _)| usize::from(ccol));
+    let row_sel = row_overlay.selection;
+    let row_active_match = row_overlay.active_match;
+    let search_ranges = row_overlay.search_ranges_slice();
+    let mut match_cursor = 0usize;
 
     let mut cur_fill: Option<(u16, Color)> = None;
     let mut cur_span: Option<PendingSpan> = None;
@@ -275,8 +268,13 @@ fn build_single_row<'a>(
         let is_selected = row_sel.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
         let is_active_match =
             row_active_match.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
-        let is_search_match =
-            !is_active_match && matched_cols.as_ref().is_some_and(|matched| matched[col_idx]);
+        while match_cursor < search_ranges.len() && search_ranges[match_cursor].1 < col_idx {
+            match_cursor += 1;
+        }
+        let is_search_match = !is_active_match
+            && search_ranges
+                .get(match_cursor)
+                .is_some_and(|&(c0, c1)| col_idx >= c0 && col_idx <= c1);
 
         let mut fg = rgb_to_color(cell.fg);
         let (bg, bg_rgb) = if is_active_match {
@@ -443,15 +441,11 @@ fn build_single_row<'a>(
         }
     }
 
-    if let Some((cline, ccol, cshape, visible)) = overlay.cursor
-        && visible
-        && cline == grid_line
-        && usize::from(ccol) < cols
-    {
+    if let Some((ccol, cshape, focused)) = row_overlay.cursor {
         let effective_shape =
-            if !overlay.focused { TermCursorShape::HollowBlock } else { cshape };
-        let mut border_color = cursor_xor_color(cursor_bg.unwrap_or(RgbColor::BLACK));
-        if !overlay.focused {
+            if !focused { TermCursorShape::HollowBlock } else { cshape };
+        let mut border_color = cursor_xor_color_for(cursor_rgb, cursor_bg.unwrap_or(RgbColor::BLACK));
+        if !focused {
             border_color.a = 0.45;
         }
         if draw_cursor_shape(

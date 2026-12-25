@@ -520,6 +520,7 @@ impl AppState {
                 Ok(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.engine = engine;
+                        tab.grid_cache.borrow_mut().clear();
                     }
                     registrations.push((id, next_chunk_id, transition));
                 }

@@ -236,3 +236,70 @@ fn build_grid_rows_from_engine_matches_snapshot_and_coalesces_spans() {
     assert_eq!(from_engine[0].spans()[1].start, 6);
     assert_eq!(from_engine[0].spans()[1].end, 11);
 }
+
+#[test]
+fn grid_row_cache_reuses_rc_across_idle_typing_scrolling_and_overlays() {
+    let mut engine = TerminalEngine::new(40, 6);
+    for i in 0..12 {
+        engine.feed(format!("line-{i:02}: hello world\r\n").as_bytes());
+    }
+    engine.feed(b"prompt> ");
+    let m = CellMetrics::measure(1.0);
+    let mut cache = GridRowCache::new();
+    let overlay = GridOverlay {
+        cursor: Some((5, 8, TermCursorShape::Block, true)),
+        focused: true,
+        ..GridOverlay::default()
+    };
+
+    // 1. Identical frame reuses every Rc<GridRow> pointer (line fast path).
+    let f1 = cache.build_rows(&engine, 0, 6, m, 1.0, &overlay, GridPaneSlot::Live);
+    let f2 = cache.build_rows(&engine, 0, 6, m, 1.0, &overlay, GridPaneSlot::Live);
+    for (a, b) in f1.iter().zip(f2.iter()) {
+        assert!(Rc::ptr_eq(a, b), "unchanged frame must reuse exact Rc<GridRow>");
+    }
+
+    // 2. Typing on the prompt row only rebuilds that row; all earlier rows keep the same Rc.
+    engine.feed(b"ls");
+    let overlay2 = GridOverlay {
+        cursor: Some((5, 10, TermCursorShape::Block, true)),
+        focused: true,
+        ..GridOverlay::default()
+    };
+    let f3 = cache.build_rows(&engine, 0, 6, m, 1.0, &overlay2, GridPaneSlot::Live);
+    for r in 0..5 {
+        assert!(Rc::ptr_eq(&f1[r], &f3[r]), "unmodified row {r} must keep Rc<GridRow>");
+    }
+    assert!(!Rc::ptr_eq(&f1[5], &f3[5]), "edited prompt row must rebuild");
+
+    // 3. Scrolling up by 1 line shifts rows down by 1 slot and reuses Rc<GridRow> pointers!
+    let top_before = cache.build_rows(&engine, -4, 4, m, 1.0, &GridOverlay::default(), GridPaneSlot::Scrollback);
+    let top_scrolled = cache.build_rows(&engine, -5, 4, m, 1.0, &GridOverlay::default(), GridPaneSlot::Scrollback);
+    for i in 0..3 {
+        assert!(
+            Rc::ptr_eq(&top_before[i], &top_scrolled[i + 1]),
+            "scroll-shifted row {i} must reuse exact Rc<GridRow> for Rune DrawnRow translation"
+        );
+    }
+
+    // 4. Adding a search match only invalidates the matched line and matches uncached output.
+    let matches = vec![SearchMatch {
+        start: GridPos::new(1, 0),
+        end: GridPos::new(1, 4),
+    }];
+    let search_overlay = GridOverlay {
+        search_matches: &matches,
+        active_match: Some(0),
+        cursor: Some((5, 10, TermCursorShape::Block, true)),
+        focused: true,
+        ..GridOverlay::default()
+    };
+    let f4 = cache.build_rows(&engine, 0, 6, m, 1.0, &search_overlay, GridPaneSlot::Live);
+    let uncached = build_grid_rows_from_engine(&engine, 0, 6, m, 1.0, &search_overlay);
+    assert!(!Rc::ptr_eq(&f3[1], &f4[1]), "matched row must invalidate");
+    assert!(Rc::ptr_eq(&f3[0], &f4[0]), "unmatched row 0 must keep Rc<GridRow>");
+    assert!(Rc::ptr_eq(&f3[2], &f4[2]), "unmatched row 2 must keep Rc<GridRow>");
+    assert_eq!(f4[1].text(), uncached[1].text());
+    assert_eq!(f4[1].fills.len(), uncached[1].fills.len());
+}
+
