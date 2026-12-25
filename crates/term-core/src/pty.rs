@@ -546,20 +546,5 @@ pub fn is_fd_termios_password_prompt(fd: BorrowedFd<'_>) -> bool {
     }
 }
 
-/// Helper to spawn a new independent process of the current binary (Section 1: one window per process).
-pub fn spawn_new_window_process() -> io::Result<()> {
-    let exe = crate::live_restart::resolve_upgrade_exe_path(std::env::current_exe()?);
-    let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    let _ = std::thread::Builder::new()
-        .name(format!("fooltty-win-reap-{pid}"))
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

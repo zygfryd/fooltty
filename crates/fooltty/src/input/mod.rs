@@ -6,7 +6,6 @@ use term_core::key_encode::{
     KeyEncodeInput, KeyEncodeModes, KeyEncodeMods, KeyEventKind, TermKey, TermModifierKey,
     encode_key_ex, kitty_flags,
 };
-use term_core::pty::spawn_new_window_process;
 
 use crate::state::{ActiveModalId, AppState, SecureModalFocus, StartupModalFocus};
 
@@ -203,12 +202,6 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             } else {
                 sync_focus_for_active_tab(state, tx);
             }
-            return true;
-        }
-
-        // New independent window process: Ctrl+Shift+N or Cmd+N on macOS (Section 1)
-        if is_shortcut_char(ev, tx, 'n', is_mac, true) {
-            let _ = spawn_new_window_process();
             return true;
         }
 
