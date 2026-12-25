@@ -560,3 +560,35 @@ fn session_lock_blocks_second_instance_and_password_confirmation_mismatch_reject
     drop(second);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn named_session_shell_history_seed_selection_rules() {
+    use term_core::scrollback_store::tab_history_dir_in;
+    use term_core::shell_history::HistorySeed;
+
+    let state_home = std::path::Path::new("/tmp/fooltty-seed-rule-test");
+    let mut slot = std::path::PathBuf::new();
+
+    // Brand-new session (no active tab yet) seeds from global histfile.
+    assert_eq!(
+        crate::state::history_seed_for_spawn(None, None, state_home, "work", &mut slot),
+        HistorySeed::Global
+    );
+
+    // New tab spawned while tab 7 is active seeds from tab 7's isolated history.
+    let expected_dir = tab_history_dir_in(state_home, "work", 7);
+    assert_eq!(
+        crate::state::history_seed_for_spawn(None, Some(7), state_home, "work", &mut slot),
+        HistorySeed::Tab { tab_dir: &expected_dir, tab_id: 7 }
+    );
+
+    // Restoring an existing tab never seeds from global or another tab.
+    assert_eq!(
+        crate::state::history_seed_for_spawn(Some(2), Some(1), state_home, "work", &mut slot),
+        HistorySeed::None
+    );
+    assert_eq!(
+        crate::state::history_seed_for_spawn(Some(1), None, state_home, "work", &mut slot),
+        HistorySeed::None
+    );
+}

@@ -389,6 +389,7 @@ impl AppState {
         forced_id: Option<u64>,
         register_persistence: bool,
     ) -> io::Result<u64> {
+        let active_tab_id = self.active_tab().map(|t| t.id);
         let cwd = explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd));
         let (cols, rows, m) = self.compute_grid_dims();
         let tab_id = match forced_id {
@@ -459,12 +460,21 @@ impl AppState {
                         session,
                         tab_id,
                     );
+                    let mut seed_tab_dir = PathBuf::new();
+                    let seed = history_seed_for_spawn(
+                        forced_id,
+                        active_tab_id,
+                        &state_home,
+                        session,
+                        &mut seed_tab_dir,
+                    );
                     if let Err(err) = term_core::shell_history::configure_tab_shell_history(
                         &mut cfg,
                         &self.runtime_dir,
                         &tab_dir,
                         session,
                         tab_id,
+                        seed,
                     ) {
                         eprintln!(
                             "fooltty: warning: could not configure per-tab shell history for tab {tab_id}: {err}"
@@ -671,5 +681,30 @@ pub fn click_count_to_selection_kind(clicks: u32) -> SelectionKind {
         0 | 1 => SelectionKind::Simple,
         2 => SelectionKind::Word,
         _ => SelectionKind::Line,
+    }
+}
+
+/// Choose how a spawned named-session tab's isolated shell command history should be seeded:
+/// - Restored tabs (`forced_id.is_some()`): never seed (keep existing persisted history).
+/// - New tab with an active tab: seed from the active tab's isolated history.
+/// - First tab of a new named session (no active tab yet): seed from the user's global histfile.
+pub(crate) fn history_seed_for_spawn<'a>(
+    forced_id: Option<u64>,
+    active_tab_id: Option<u64>,
+    state_home: &std::path::Path,
+    session: &str,
+    seed_dir_slot: &'a mut PathBuf,
+) -> term_core::shell_history::HistorySeed<'a> {
+    if forced_id.is_some() {
+        term_core::shell_history::HistorySeed::None
+    } else if let Some(source_id) = active_tab_id {
+        *seed_dir_slot =
+            term_core::scrollback_store::tab_history_dir_in(state_home, session, source_id);
+        term_core::shell_history::HistorySeed::Tab {
+            tab_dir: seed_dir_slot.as_path(),
+            tab_id: source_id,
+        }
+    } else {
+        term_core::shell_history::HistorySeed::Global
     }
 }
