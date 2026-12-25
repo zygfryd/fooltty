@@ -15,9 +15,7 @@ use std::sync::Mutex;
 
 use rune::{AppSpec, Tx, Waker};
 use term_core::askpass::run_askpass_helper;
-use term_core::live_restart::{LiveRestartState, parse_restore_fd_arg};
-#[cfg(target_os = "linux")]
-use term_core::live_restart::parse_restore_lock_fd_arg;
+use term_core::live_restart::LiveRestartState;
 
 use fonts::{BUNDLED_FONTS, TERMINAL_FONT_FAMILY};
 use input::{
@@ -143,46 +141,156 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
         .run();
 }
 
-fn parse_session_arg(args: &[String]) -> Result<Option<String>, String> {
-    let mut session = None;
+use std::os::fd::RawFd;
+
+const CLI_USAGE: &str = "\
+Usage: fooltty [OPTIONS]
+
+Options:
+  --session <name>   Enable encrypted scrollback and per-tab shell history for a named session
+  -h, --help         Show this help message and exit
+  -V, --version      Show version information and exit";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CliAction {
+    Askpass(Vec<String>),
+    Help,
+    Version,
+    Run {
+        session: Option<String>,
+        restore_fd: Option<RawFd>,
+        restore_lock_fd: Option<RawFd>,
+    },
+}
+
+fn parse_non_negative_fd(flag: &str, raw: &str) -> Result<RawFd, String> {
+    let fd: RawFd = raw
+        .parse()
+        .map_err(|_| format!("{flag} requires a non-negative file descriptor integer"))?;
+    if fd < 0 {
+        return Err(format!("{flag} requires a non-negative file descriptor integer"));
+    }
+    Ok(fd)
+}
+
+pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    // Section 7: `--askpass` helper mode invoked by SSH_ASKPASS / GIT_ASKPASS / SUDO_ASKPASS.
+    // All trailing arguments are prompt text and must be forwarded verbatim.
+    if args.get(1).map(String::as_str) == Some("--askpass") {
+        return Ok(CliAction::Askpass(args[2..].to_vec()));
+    }
+
+    let mut session: Option<String> = None;
+    let mut restore_fd: Option<RawFd> = None;
+    let mut restore_lock_fd: Option<RawFd> = None;
+    let mut show_help = false;
+    let mut show_version = false;
+
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
-        let value = if arg == "--session" {
-            let value = args
-                .get(i + 1)
-                .ok_or_else(|| "--session requires a session name".to_string())?;
-            i += 2;
-            value
-        } else if let Some(value) = arg.strip_prefix("--session=") {
-            i += 1;
-            value
-        } else {
-            i += 1;
-            continue;
-        };
-        let value = value.trim();
-        if value.is_empty() || value.starts_with("--") {
-            return Err("--session requires a non-empty session name".into());
+        match arg.as_str() {
+            "-h" | "--help" => {
+                show_help = true;
+                i += 1;
+            }
+            "-V" | "--version" => {
+                show_version = true;
+                i += 1;
+            }
+            "--session" => {
+                if session.is_some() {
+                    return Err("--session may only be specified once".into());
+                }
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--session requires a session name".to_string())?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err("--session requires a non-empty session name".into());
+                }
+                session = Some(trimmed.to_string());
+                i += 2;
+            }
+            "--askpass" => {
+                return Err("--askpass must be the first argument".into());
+            }
+            _ if arg.starts_with("--session=") => {
+                if session.is_some() {
+                    return Err("--session may only be specified once".into());
+                }
+                let value = &arg["--session=".len()..];
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err("--session requires a non-empty session name".into());
+                }
+                session = Some(trimmed.to_string());
+                i += 1;
+            }
+            #[cfg(target_os = "linux")]
+            _ if arg.starts_with("--restore-fd=") => {
+                if restore_fd.is_some() {
+                    return Err("--restore-fd may only be specified once".into());
+                }
+                let raw = &arg["--restore-fd=".len()..];
+                restore_fd = Some(parse_non_negative_fd("--restore-fd", raw)?);
+                i += 1;
+            }
+            #[cfg(target_os = "linux")]
+            _ if arg.starts_with("--restore-lock-fd=") => {
+                if restore_lock_fd.is_some() {
+                    return Err("--restore-lock-fd may only be specified once".into());
+                }
+                let raw = &arg["--restore-lock-fd=".len()..];
+                restore_lock_fd = Some(parse_non_negative_fd("--restore-lock-fd", raw)?);
+                i += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown option: {arg}"));
+            }
+            _ => {
+                return Err(format!("unexpected argument: {arg}"));
+            }
         }
-        session = Some(value.to_string());
     }
-    Ok(session)
+
+    if show_help {
+        return Ok(CliAction::Help);
+    }
+    if show_version {
+        return Ok(CliAction::Version);
+    }
+    if restore_lock_fd.is_some() && restore_fd.is_none() {
+        return Err("--restore-lock-fd requires --restore-fd".into());
+    }
+    if restore_fd.is_some() && session.is_some() {
+        return Err("--restore-fd cannot be combined with --session".into());
+    }
+
+    Ok(CliAction::Run { session, restore_fd, restore_lock_fd })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Section 7: `--askpass` helper mode invoked by SSH_ASKPASS / GIT_ASKPASS / SUDO_ASKPASS.
-    if args.get(1).map(String::as_str) == Some("--askpass") {
-        let code = run_askpass_helper(&args[2..]);
-        std::process::exit(code);
-    }
-
-    let session_name = match parse_session_arg(&args) {
-        Ok(session) => session,
+    let (session_name, restore_fd, restore_lock_fd) = match parse_cli_args(&args) {
+        Ok(CliAction::Askpass(prompt_args)) => {
+            let code = run_askpass_helper(&prompt_args);
+            std::process::exit(code);
+        }
+        Ok(CliAction::Help) => {
+            println!("{CLI_USAGE}");
+            std::process::exit(0);
+        }
+        Ok(CliAction::Version) => {
+            println!("fooltty {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Ok(CliAction::Run { session, restore_fd, restore_lock_fd }) => {
+            (session, restore_fd, restore_lock_fd)
+        }
         Err(err) => {
-            eprintln!("fooltty: {err}");
+            eprintln!("fooltty: {err}\n\n{CLI_USAGE}");
             std::process::exit(2);
         }
     };
@@ -190,8 +298,8 @@ fn main() {
     // Section 9: Linux live restart restore via `--restore-fd=<N>`.
     #[cfg(target_os = "linux")]
     let mut restored: Option<LiveRestartState> = {
-        let mut inherited_lock_fd = parse_restore_lock_fd_arg(&args);
-        let mut restored = parse_restore_fd_arg(&args).and_then(|fd| {
+        let mut inherited_lock_fd = restore_lock_fd;
+        let mut restored = restore_fd.and_then(|fd| {
             unsafe { term_core::live_restart::linux::read_state_from_memfd(fd) }.ok()
         });
         if let Some(state) = restored.as_mut() {
@@ -204,7 +312,7 @@ fn main() {
     };
     #[cfg(not(target_os = "linux"))]
     let restored: Option<LiveRestartState> = {
-        let _ = parse_restore_fd_arg(&args);
+        let _ = (restore_fd, restore_lock_fd);
         None
     };
 

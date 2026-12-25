@@ -141,21 +141,61 @@ fn startup_password_prompt_blocks_input_and_derives_in_memory_key() {
 }
 
 #[test]
-fn session_cli_arg_parses_space_and_equals_forms() {
+fn cli_args_parse_valid_modes_and_reject_unknown_or_malformed() {
+    use crate::{CliAction, parse_cli_args};
+
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
     assert_eq!(
-        crate::parse_session_arg(&["fooltty".into()]).unwrap(),
-        None
+        parse_cli_args(&s(&["fooltty"])).unwrap(),
+        CliAction::Run { session: None, restore_fd: None, restore_lock_fd: None }
     );
     assert_eq!(
-        crate::parse_session_arg(&["fooltty".into(), "--session".into(), "work".into()]).unwrap(),
-        Some("work".into())
+        parse_cli_args(&s(&["fooltty", "--session", "work"])).unwrap(),
+        CliAction::Run { session: Some("work".into()), restore_fd: None, restore_lock_fd: None }
     );
     assert_eq!(
-        crate::parse_session_arg(&["fooltty".into(), "--session=dev".into()]).unwrap(),
-        Some("dev".into())
+        parse_cli_args(&s(&["fooltty", "--session=dev"])).unwrap(),
+        CliAction::Run { session: Some("dev".into()), restore_fd: None, restore_lock_fd: None }
     );
-    assert!(crate::parse_session_arg(&["fooltty".into(), "--session".into()]).is_err());
-    assert!(crate::parse_session_arg(&["fooltty".into(), "--session=".into()]).is_err());
+    assert_eq!(parse_cli_args(&s(&["fooltty", "-h"])).unwrap(), CliAction::Help);
+    assert_eq!(parse_cli_args(&s(&["fooltty", "--help"])).unwrap(), CliAction::Help);
+    assert_eq!(parse_cli_args(&s(&["fooltty", "-V"])).unwrap(), CliAction::Version);
+    assert_eq!(parse_cli_args(&s(&["fooltty", "--version"])).unwrap(), CliAction::Version);
+    assert_eq!(
+        parse_cli_args(&s(&["fooltty", "--askpass", "-p", "Enter passphrase:"])).unwrap(),
+        CliAction::Askpass(s(&["-p", "Enter passphrase:"]))
+    );
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        parse_cli_args(&s(&["fooltty", "--restore-fd=17", "--restore-lock-fd=23"])).unwrap(),
+        CliAction::Run { session: None, restore_fd: Some(17), restore_lock_fd: Some(23) }
+    );
+
+    // Reject unknown flags, typos, positional args, duplicates, and malformed values
+    for bad in [
+        &["fooltty", "--unknown"][..],
+        &["fooltty", "-x"][..],
+        &["fooltty", "unexpected-positional"][..],
+        &["fooltty", "--sessoin", "work"][..],
+        &["fooltty", "--session"][..],
+        &["fooltty", "--session="][..],
+        &["fooltty", "--session", "--other"][..],
+        &["fooltty", "--session", "-h"][..],
+        &["fooltty", "--session", "a", "--session", "b"][..],
+        &["fooltty", "--session=a", "--askpass"][..],
+        &["fooltty", "--help", "--bogus"][..],
+        &["fooltty", "--restore-fd=abc"][..],
+        &["fooltty", "--restore-fd=-1"][..],
+        &["fooltty", "--restore-lock-fd=9"][..],
+        &["fooltty", "--restore-fd=9", "--session=work"][..],
+    ] {
+        assert!(
+            parse_cli_args(&s(bad)).is_err(),
+            "expected CLI args {bad:?} to be rejected"
+        );
+    }
 }
 
 #[test]
