@@ -60,6 +60,13 @@ impl AppState {
         let Some(tab) = self.active_tab() else {
             return false;
         };
+        if self.search.edit.text.is_empty()
+            && self.search.last_query.is_empty()
+            && self.search.matches.is_empty()
+            && self.search.error.is_none()
+        {
+            return false;
+        }
         tab.engine.generation() != self.search.last_term_gen
             || tab.id != self.search.last_tab_id
             || self.search.edit.text != self.search.last_query

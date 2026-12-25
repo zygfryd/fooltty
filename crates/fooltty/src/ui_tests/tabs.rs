@@ -399,3 +399,21 @@ fn overlay_scrollbar_fades_out_smoothly_and_preserves_thumb_grab_offset() {
     let _ = SCROLLBAR_IDLE_SECS;
 }
 
+#[test]
+fn take_changed_window_title_deduplicates_unchanged_titles() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    assert_eq!(
+        state.take_changed_window_title().as_deref(),
+        Some("bash — fooltty")
+    );
+    assert_eq!(state.take_changed_window_title(), None);
+
+    state.tabs[0].engine.feed(b"\x1b]0;cargo test\x07");
+    assert_eq!(
+        state.take_changed_window_title().as_deref(),
+        Some("cargo test — fooltty")
+    );
+    assert_eq!(state.take_changed_window_title(), None);
+}
+
+

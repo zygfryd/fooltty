@@ -1,13 +1,19 @@
 //! Event-loop polling: window normalization, PTY draining, background service queues,
 //! search refresh scheduling, and PTY write-stall detection.
 
-use rune::Tx;
+use std::time::{Duration, Instant};
 
-use super::session::append_chunks_to_scrollback;
+use rune::Tx;
+use term_core::scrollback_writer::ScrollbackSender;
+
 use super::search::SEARCH_REFRESH_DEBOUNCE_SECS;
+use super::session::append_chunks_to_scrollback;
+use super::tab::TabState;
 use super::{AppState, PTY_WRITE_STALL_AFTER, PTY_WRITE_STALL_WAKE_KEY, PtyMsg};
 
 const FALLBACK_TITLE_REFRESH_SECS: f64 = 0.25;
+const MAX_DRAIN_BYTES_PER_FRAME: usize = 2 * 1024 * 1024;
+const MAX_DRAIN_TIME_PER_FRAME: Duration = Duration::from_millis(6);
 
 impl AppState {
     /// Drain incoming PTY bytes, termios transitions, askpass requests, SSH agent sign requests,
@@ -46,109 +52,61 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|u| u.restore_stage.is_some());
 
-        // 1. Drain PTY output & termios updates across all tabs
-        const MAX_DRAIN_BYTES_PER_TAB: usize = 2 * 1024 * 1024;
-        const MAX_DRAIN_TIME_PER_TAB: std::time::Duration = std::time::Duration::from_millis(8);
-        let active_id = self.active_tab_id;
-        let log_sender = if self.session_name.is_some() && self.master_key.is_some() {
-            self.ensure_scrollback_sender()
-        } else {
-            None
-        };
-        let log_session = self.session_name.clone();
+        // 1. Drain PTY output & termios updates across all tabs within a global per-frame budget,
+        //    prioritizing the active tab first and round-robining background tabs for fairness.
         let mut exited_ids = Vec::new();
         let mut has_more_pty = false;
-        for tab in &mut self.tabs {
-            if restore_pending {
-                break;
+        if !restore_pending && !self.tabs.is_empty() {
+            let active_id = self.active_tab_id;
+            let log_sender = if self.session_name.is_some() && self.master_key.is_some() {
+                self.ensure_scrollback_sender()
+            } else {
+                None
+            };
+            let log_session = self.session_name.clone();
+            let mut budget = FrameDrainBudget::new();
+            let tab_len = self.tabs.len();
+            let active_idx = self.active_tab_index();
+            let mut drain_order = Vec::with_capacity(tab_len);
+            if let Some(idx) = active_idx {
+                drain_order.push(idx);
             }
-            let mut got_output = false;
-            let mut got_termios = false;
-            let mut pty_writes = Vec::new();
-            let mut logged_chunks = Vec::new();
-            let mut hit_budget = false;
-            if let Some(io) = &tab.pty_io {
-                let mut drained_bytes = 0usize;
-                let mut drained_chunks = 0usize;
-                let started = std::time::Instant::now();
-                while let Some(msg) = io.try_recv() {
-                    match msg {
-                        PtyMsg::Output(chunk) => {
-                            drained_bytes += chunk.len();
-                            drained_chunks += 1;
-                            let ev = tab.engine.feed(&chunk);
-                            if log_sender.is_some() {
-                                logged_chunks.push(chunk);
-                            } else {
-                                io.recycle_buf(chunk);
-                            }
-                            if ev.bell && tab.id != active_id {
-                                tab.bell_unread = true;
-                            }
-                            if !ev.pty_writes.is_empty() {
-                                pty_writes.extend(ev.pty_writes);
-                            }
-                            got_output = true;
-                            if drained_bytes >= MAX_DRAIN_BYTES_PER_TAB
-                                || (drained_chunks.is_multiple_of(16)
-                                    && started.elapsed() >= MAX_DRAIN_TIME_PER_TAB)
-                            {
-                                hit_budget = io.has_pending_events();
-                                break;
-                            }
-                        }
-                        PtyMsg::TermiosChanged => {
-                            got_termios = true;
-                        }
-                        PtyMsg::Exited => {
-                            tab.exited = true;
-                            exited_ids.push(tab.id);
-                            changed = true;
-                            break;
-                        }
-                    }
+            let bg_start = self.next_bg_drain_index % tab_len;
+            for offset in 0..tab_len {
+                let idx = (bg_start + offset) % tab_len;
+                if Some(idx) != active_idx {
+                    drain_order.push(idx);
                 }
-                if hit_budget && !tab.exited {
+            }
+
+            let mut first_deferred_bg: Option<usize> = None;
+            for idx in drain_order {
+                let is_active = Some(idx) == active_idx;
+                let tab = &mut self.tabs[idx];
+                let outcome = drain_tab_pty(
+                    tab,
+                    active_id,
+                    now_secs,
+                    log_sender.as_ref(),
+                    log_session.as_deref(),
+                    &mut budget,
+                );
+                changed |= outcome.changed;
+                if outcome.exited {
+                    exited_ids.push(tab.id);
+                }
+                if outcome.more_pending {
                     has_more_pty = true;
-                }
-            }
-            append_chunks_to_scrollback(
-                tab,
-                log_sender.as_ref(),
-                log_session.as_deref(),
-                logged_chunks,
-            );
-            for w in pty_writes {
-                tab.write_pty_owned(w);
-            }
-            if got_output {
-                tab.refresh_termios_state();
-                if tab.engine.title().is_none_or(|t| t.trim().is_empty())
-                    && let Some(pty) = &tab.pty
-                {
-                    let fg_pgrp = pty.foreground_pgrp();
-                    let due = fg_pgrp != tab.last_fallback_pgrp
-                        || now_secs < tab.last_fallback_title_secs
-                        || now_secs - tab.last_fallback_title_secs >= FALLBACK_TITLE_REFRESH_SECS;
-                    if due {
-                        tab.fallback_title = pty.fallback_title();
-                        tab.last_fallback_pgrp = fg_pgrp;
-                        tab.last_fallback_title_secs = now_secs;
+                    if !is_active && first_deferred_bg.is_none() {
+                        first_deferred_bg = Some(idx);
                     }
                 }
-                changed = true;
-            } else if got_termios {
-                if tab.refresh_termios_state() {
-                    changed = true;
-                }
-            } else if !tab.exited
-                && let Some(pty) = &mut tab.pty
-                && pty.try_wait_exited().is_some()
-            {
-                tab.exited = true;
-                exited_ids.push(tab.id);
-                changed = true;
             }
+            if let Some(next_bg) = first_deferred_bg {
+                self.next_bg_drain_index = next_bg;
+            }
+        }
+        for tab in &mut self.tabs {
             if tab.prune_disconnected_askpass() {
                 changed = true;
             }
@@ -259,3 +217,122 @@ impl AppState {
         }
     }
 }
+
+struct FrameDrainBudget {
+    started: Instant,
+    drained_bytes: usize,
+}
+
+impl FrameDrainBudget {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            drained_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn exhausted(&self) -> bool {
+        self.drained_bytes >= MAX_DRAIN_BYTES_PER_FRAME
+            || self.started.elapsed() >= MAX_DRAIN_TIME_PER_FRAME
+    }
+}
+
+#[derive(Default)]
+struct DrainOutcome {
+    changed: bool,
+    exited: bool,
+    more_pending: bool,
+}
+
+fn drain_tab_pty(
+    tab: &mut TabState,
+    active_id: u64,
+    now_secs: f64,
+    log_sender: Option<&ScrollbackSender>,
+    log_session: Option<&str>,
+    budget: &mut FrameDrainBudget,
+) -> DrainOutcome {
+    let mut outcome = DrainOutcome::default();
+    let mut got_output = false;
+    let mut got_termios = false;
+    let mut pty_writes = Vec::new();
+    let mut logged_chunks = Vec::new();
+
+    if let Some(io) = &tab.pty_io {
+        if budget.exhausted() {
+            outcome.more_pending = !tab.exited && io.has_pending_events();
+            return outcome;
+        }
+        while let Some(msg) = io.try_recv() {
+            match msg {
+                PtyMsg::Output(chunk) => {
+                    budget.drained_bytes = budget.drained_bytes.saturating_add(chunk.len());
+                    let ev = tab.engine.feed(&chunk);
+                    if log_sender.is_some() {
+                        logged_chunks.push(chunk);
+                    } else {
+                        io.recycle_buf(chunk);
+                    }
+                    if ev.bell && tab.id != active_id {
+                        tab.bell_unread = true;
+                    }
+                    if !ev.pty_writes.is_empty() {
+                        pty_writes.extend(ev.pty_writes);
+                    }
+                    got_output = true;
+                    if budget.exhausted() {
+                        outcome.more_pending = !tab.exited && io.has_pending_events();
+                        break;
+                    }
+                }
+                PtyMsg::TermiosChanged => {
+                    got_termios = true;
+                }
+                PtyMsg::Exited => {
+                    tab.exited = true;
+                    outcome.exited = true;
+                    outcome.changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    append_chunks_to_scrollback(tab, log_sender, log_session, logged_chunks);
+    for w in pty_writes {
+        tab.write_pty_owned(w);
+    }
+
+    if got_output {
+        tab.refresh_termios_state();
+        if tab.engine.title().is_none_or(|t| t.trim().is_empty())
+            && let Some(pty) = &tab.pty
+        {
+            let fg_pgrp = pty.foreground_pgrp();
+            let due = fg_pgrp != tab.last_fallback_pgrp
+                || now_secs < tab.last_fallback_title_secs
+                || now_secs - tab.last_fallback_title_secs >= FALLBACK_TITLE_REFRESH_SECS;
+            if due {
+                tab.fallback_title = pty.fallback_title();
+                tab.last_fallback_pgrp = fg_pgrp;
+                tab.last_fallback_title_secs = now_secs;
+            }
+        }
+        outcome.changed = true;
+    } else if got_termios {
+        if tab.refresh_termios_state() {
+            outcome.changed = true;
+        }
+    } else if !tab.exited
+        && let Some(pty) = &mut tab.pty
+        && pty.try_wait_exited().is_some()
+    {
+        tab.exited = true;
+        outcome.exited = true;
+        outcome.changed = true;
+    }
+
+    outcome
+}
+

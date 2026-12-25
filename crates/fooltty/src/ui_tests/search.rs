@@ -149,3 +149,18 @@ fn search_input_revert_clears_pending_refresh_scroll_state() {
     assert!(state.search.refresh_due_secs.is_none());
 }
 
+#[test]
+fn empty_search_query_does_not_schedule_refreshes_on_terminal_output() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.search.open = true;
+    state.refresh_search(false);
+    assert!(!state.search_refresh_pending());
+
+    state.tabs[0].engine.feed(b"streaming output line\r\n");
+    assert!(
+        !state.search_refresh_pending(),
+        "empty query should not re-trigger search refreshes on every PTY chunk"
+    );
+}
+
+

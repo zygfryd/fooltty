@@ -130,6 +130,8 @@ pub struct AppState {
     pub pty_drain_pending: bool,
     pub should_close_window: bool,
     pub headless_no_pty: bool,
+    last_window_title: String,
+    pub(super) next_bg_drain_index: usize,
 }
 
 impl AppState {
@@ -230,6 +232,8 @@ impl AppState {
             pty_drain_pending: false,
             should_close_window: false,
             headless_no_pty,
+            last_window_title: String::new(),
+            next_bg_drain_index: 0,
         }
     }
 
@@ -249,6 +253,25 @@ impl AppState {
     /// Window title for the active tab: `<tab> — <session-or-app-name>`.
     pub fn window_title(&self, tab_title: &str) -> String {
         format!("{tab_title} — {}", self.window_app_name())
+    }
+
+    /// Return the active window title only when it differs from the last sent title, avoiding
+    /// redundant window-manager IPC and heap allocations on unchanged frames.
+    pub fn take_changed_window_title(&mut self) -> Option<String> {
+        const SEP: &str = " — ";
+        let tab_title = self.active_tab()?.display_title();
+        let app_name = self.window_app_name();
+        let expected_len = tab_title.len() + SEP.len() + app_name.len();
+        if self.last_window_title.len() == expected_len
+            && self.last_window_title.starts_with(tab_title)
+            && self.last_window_title.ends_with(app_name)
+            && self.last_window_title[tab_title.len()..].starts_with(SEP)
+        {
+            return None;
+        }
+        let next = self.window_title(tab_title);
+        self.last_window_title = next.clone();
+        Some(next)
     }
 
     /// Initialize runtime directory, askpass socket, SSH agent hub, and spawn first tab
@@ -533,8 +556,11 @@ impl AppState {
         let ph = rows.saturating_mul(ch_px);
 
         for tab in &mut self.tabs {
-            if tab.engine.cols() != cols || tab.engine.rows() != rows {
+            let dims_changed = tab.engine.cols() != cols || tab.engine.rows() != rows;
+            let px_changed = tab.last_cell_px != (cw_px, ch_px);
+            if dims_changed || px_changed {
                 tab.engine.resize(cols, rows, cw_px, ch_px);
+                tab.last_cell_px = (cw_px, ch_px);
                 if let Some(pty) = &tab.pty {
                     let _ = pty.resize(cols, rows, pw, ph);
                 }
