@@ -34,10 +34,8 @@ pub fn on_terminal_wheel(state: &mut AppState, ev: WheelEvent, is_bottom_live_pa
         let steps = (ev.dy.abs() / metrics.cell_h).ceil().clamp(1.0, 5.0) as usize;
         let mods = KeyMods { shift: ev.mods.shift, alt: ev.mods.alt, ctrl: ev.mods.ctrl };
         let sgr = tab.engine.is_sgr_mouse();
-        for _ in 0..steps {
-            let seq = encode_mouse(btn, MouseAction::Press, col, row, mods, sgr);
-            tab.write_pty_owned(seq);
-        }
+        let seq = encode_mouse(btn, MouseAction::Press, col, row, mods, sgr);
+        tab.write_pty_owned(repeat_bytes(seq, steps));
         return true;
     }
 
@@ -46,9 +44,7 @@ pub fn on_terminal_wheel(state: &mut AppState, ev: WheelEvent, is_bottom_live_pa
         let key = if ev.dy > 0.0 { TermKey::Up } else { TermKey::Down };
         let steps = (ev.dy.abs() / metrics.cell_h).ceil().clamp(1.0, 5.0) as usize;
         let seq = encode_key(key, KeyMods::NONE, tab.engine.is_app_cursor());
-        for _ in 0..steps {
-            tab.write_pty(&seq);
-        }
+        tab.write_pty_owned(repeat_bytes(seq, steps));
         return true;
     }
 
@@ -210,4 +206,15 @@ pub fn on_terminal_middle_press(_state: &mut AppState, tx: &mut Tx) {
                 paste_into_active_tab(s, &text);
             }
     });
+}
+
+fn repeat_bytes(seq: Vec<u8>, count: usize) -> Vec<u8> {
+    if count <= 1 || seq.is_empty() {
+        return seq;
+    }
+    let mut out = Vec::with_capacity(seq.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(&seq);
+    }
+    out
 }

@@ -245,6 +245,17 @@ impl AppState {
         }
     }
 
+    /// Build a thread-safe wake callback for background worker threads.
+    pub(super) fn wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        match &self.waker {
+            Some(w) => {
+                let wc = w.clone();
+                Arc::new(move || wc())
+            }
+            None => Arc::new(|| {}),
+        }
+    }
+
     /// Name shown as the application name in the window title and sidebar header.
     pub fn window_app_name(&self) -> &str {
         self.session_name.as_deref().unwrap_or("fooltty")
@@ -341,18 +352,17 @@ impl AppState {
 
     /// Switch focus to `tab_id`, automatically clearing its unread bell icon (Section 2).
     pub fn focus_tab(&mut self, tab_id: u64) {
-        if self.tabs.iter().any(|t| t.id == tab_id) {
-            self.active_tab_id = tab_id;
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.bell_unread = false;
-                tab.refresh_termios_state();
-            }
-            self.context_menu = None;
-            if self.search.open {
-                self.refresh_search(false);
-            }
-            self.sync_modal_transition();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.bell_unread = false;
+        tab.refresh_termios_state();
+        self.active_tab_id = tab_id;
+        self.context_menu = None;
+        if self.search.open && self.search_refresh_pending() {
+            self.refresh_search(false);
         }
+        self.sync_modal_transition();
     }
 
     /// Switch to next/previous tab wrapping around (Ctrl+Tab / Ctrl+Shift+Tab).
@@ -469,14 +479,7 @@ impl AppState {
                     askpass.register_tab(make_askpass_binding(tab_id, token.clone(), &pty));
                 }
                 let fb = pty.fallback_title();
-                let wake_fn: Arc<dyn Fn() + Send + Sync> = match &self.waker {
-                    Some(w) => {
-                        let wc = w.clone();
-                        Arc::new(move || wc())
-                    }
-                    None => Arc::new(|| {}),
-                };
-                let io = PtyIo::spawn(&pty, wake_fn);
+                let io = PtyIo::spawn(&pty, self.wake_callback());
                 (Some(pty), Some(io), proxy, fb)
             };
 

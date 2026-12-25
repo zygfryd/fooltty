@@ -42,13 +42,7 @@ impl AppState {
             return;
         }
         if self.session_name.is_some() && self.master_key.is_none() {
-            let requires_confirmation = self
-                .session_name
-                .as_deref()
-                .zip(self.history_state_home().ok())
-                .is_some_and(|(session, home)| {
-                    scrollback_store::session_requires_new_password_confirmation(&home, session)
-                });
+            let requires_confirmation = self.session_requires_new_password_confirmation();
             self.startup_unlock = Some(StartupUnlockState {
                 requires_confirmation,
                 ..StartupUnlockState::default()
@@ -68,6 +62,15 @@ impl AppState {
                 None => self.next_tab_id = u64::MAX,
             }
         }
+    }
+
+    pub(super) fn session_requires_new_password_confirmation(&self) -> bool {
+        self.session_name
+            .as_deref()
+            .zip(self.history_state_home().ok())
+            .is_some_and(|(session, home)| {
+                scrollback_store::session_requires_new_password_confirmation(&home, session)
+            })
     }
 
     pub(super) fn history_state_home(&self) -> io::Result<PathBuf> {

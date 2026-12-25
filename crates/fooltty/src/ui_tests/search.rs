@@ -163,4 +163,42 @@ fn empty_search_query_does_not_schedule_refreshes_on_terminal_output() {
     );
 }
 
+#[test]
+fn refresh_and_jump_search_skips_rescan_when_up_to_date_and_rescans_when_stale() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.tabs[0].engine.feed(b"needle 1\r\nneedle 2\r\nneedle 3\r\n");
+    state.search.open = true;
+    state.search.edit = rune::TextEdit::new("needle");
+    state.clock_secs = 1.0;
+    state.refresh_search(false);
+    assert_eq!(state.search.matches.len(), 3);
+    assert_eq!(state.search.active_match, Some(2));
+
+    // Stepping through matches while query/content are unchanged must not re-run full search.
+    state.clock_secs = 5.0;
+    state.refresh_and_jump_search(true);
+    assert_eq!(state.search.active_match, Some(0));
+    assert_eq!(
+        state.search.last_refresh_secs,
+        Some(1.0),
+        "jumping between fresh search results must not re-scan scrollback"
+    );
+
+    // Once new output arrives, jumping refreshes before advancing.
+    state.tabs[0].engine.feed(b"needle 4\r\n");
+    state.clock_secs = 6.0;
+    state.refresh_and_jump_search(true);
+    assert_eq!(state.search.matches.len(), 4);
+    assert_eq!(state.search.last_refresh_secs, Some(6.0));
+    assert_eq!(state.search.active_match, Some(1));
+
+    // Closing and reopening with the retained query marks results stale so jump refreshes cleanly.
+    state.close_search();
+    state.search.open = true;
+    state.clock_secs = 7.0;
+    state.refresh_and_jump_search(true);
+    assert_eq!(state.search.matches.len(), 4);
+    assert_eq!(state.search.last_refresh_secs, Some(7.0));
+}
+
 

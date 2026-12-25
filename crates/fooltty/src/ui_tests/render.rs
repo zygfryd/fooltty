@@ -332,4 +332,57 @@ fn cached_grid_rows_achieve_zero_reshapes_on_idle_and_scroll_frames() {
     );
 }
 
+#[test]
+fn split_scrollback_and_memoized_sidebar_minimize_reshapes() {
+    let mut rt = make_headless_app();
+    rt.update(|s, _| {
+        for i in 0..14 {
+            let id = s.spawn_tab_below_active(None).unwrap();
+            let tab = s.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.engine
+                .feed(format!("\x1b]0;worker-{i:02} — build\x07").as_bytes());
+        }
+        s.active_tab_id = s.tabs[0].id;
+        let tab = s.active_tab_mut().unwrap();
+        for i in 0..100 {
+            tab.engine
+                .feed(format!("history line {i:03} with steady content\r\n").as_bytes());
+        }
+        tab.engine.feed(b"prompt $ ");
+    });
+    // Warm up the initial full-screen frame with 15 sidebar tabs.
+    rt.frame(1.0 / 60.0);
+
+    // Typing into the active tab must not reshape the 15 memoized sidebar rows or untouched grid rows.
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.feed(b"x");
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        rt.stats.shaped <= 2,
+        "memoized sidebar + GridRowCache should reshape <= 2 layouts on 1-char edit, got {}",
+        rt.stats.shaped
+    );
+
+    // Enter split scrollback mode, then revisit a scrolled offset: cached rows must reshape 0 times.
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.scroll_delta(20);
+    });
+    rt.frame(3.0 / 60.0);
+
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.scroll_delta(5);
+    });
+    rt.frame(4.0 / 60.0);
+
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.scroll_delta(-5);
+    });
+    rt.frame(5.0 / 60.0);
+    assert_eq!(
+        rt.stats.shaped, 0,
+        "revisiting cached split-scrollback rows must reshape 0 layouts"
+    );
+}
+
 

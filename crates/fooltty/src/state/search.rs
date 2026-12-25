@@ -92,13 +92,17 @@ impl AppState {
         self.search.matches.clear();
         self.search.active_match = None;
         self.search.error = None;
+        self.search.last_query.clear();
+        self.search.last_tab_id = 0;
         self.search.pending_scroll = false;
         self.search.refresh_due_secs = None;
     }
 
     /// Refresh stale results and then step to the next/previous match.
     pub fn refresh_and_jump_search(&mut self, forward: bool) {
-        self.refresh_search(false);
+        if self.search_refresh_pending() {
+            self.refresh_search(false);
+        }
         self.jump_search_match(forward);
     }
 

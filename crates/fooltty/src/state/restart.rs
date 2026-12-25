@@ -267,15 +267,7 @@ impl AppState {
             None => None,
         };
         if self.session_name.is_some() {
-            let requires_confirmation = self
-                .session_name
-                .as_deref()
-                .zip(self.history_state_home().ok())
-                .is_some_and(|(session, home)| {
-                    term_core::scrollback_store::session_requires_new_password_confirmation(
-                        &home, session,
-                    )
-                });
+            let requires_confirmation = self.session_requires_new_password_confirmation();
             if let Some(key) = saved.master_key.take() {
                 if let Some(lock) = inherited_lock.take() {
                     self.session_lock = Some(lock);
@@ -409,13 +401,7 @@ impl AppState {
         let state_home = self.history_state_home()?;
         let restore_existing_tabs = self.tabs.is_empty();
         let (cols, rows, _) = self.compute_grid_dims();
-        let wake: Arc<dyn Fn() + Send + Sync> = match &self.waker {
-            Some(w) => {
-                let wc = w.clone();
-                Arc::new(move || wc())
-            }
-            None => Arc::new(|| {}),
-        };
+        let wake = self.wake_callback();
         let job = SessionRestoreJob {
             session,
             state_home,

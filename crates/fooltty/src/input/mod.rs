@@ -166,7 +166,9 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         // Open scrollback search bar: Ctrl+Shift+F (Linux) or Cmd+F (macOS) (Section 4)
         if is_shortcut_char(ev, tx, 'f', is_mac, true) {
             state.search.open = true;
-            state.refresh_search(false);
+            if state.search_refresh_pending() {
+                state.refresh_search(false);
+            }
             tx.focus(SEARCH_INPUT_KEY, false);
             return true;
         }
@@ -328,11 +330,7 @@ pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             return true;
         }
         // Left Alt + character or Ctrl + character
-        let ch = if alt_for_term || ev.mods.ctrl {
-            tx.key_base().or_else(|| text.chars().next())
-        } else {
-            text.chars().next()
-        };
+        let ch = tx.key_base().or_else(|| text.chars().next());
         if let Some(c) = ch {
             let seq = encode_key(TermKey::Char(c), term_mods, tab.engine.is_app_cursor());
             tab.write_user_input(&seq);
