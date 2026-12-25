@@ -53,6 +53,8 @@ pub struct TabState {
     pub fallback_title: String,
     pub(crate) last_fallback_pgrp: Option<i32>,
     pub(crate) last_fallback_title_secs: f64,
+    pub(crate) last_persisted_cwd: Option<PathBuf>,
+    pub(crate) last_cwd_probe_secs: f64,
     pub(crate) last_cell_px: (u16, u16),
     pub(crate) last_mouse_cell: Option<(u16, u16)>,
     pub bell_unread: bool,
@@ -85,6 +87,8 @@ impl TabState {
             fallback_title: runtime.fallback_title,
             last_fallback_pgrp: None,
             last_fallback_title_secs: f64::NEG_INFINITY,
+            last_persisted_cwd: None,
+            last_cwd_probe_secs: f64::NEG_INFINITY,
             last_cell_px: (0, 0),
             last_mouse_cell: None,
             bell_unread: false,
@@ -251,18 +255,32 @@ impl TabState {
         self.secure_edit.replace_text("");
     }
 
-    /// Current working directory for inheriting into new tabs (OSC 7 -> OS proc CWD -> $HOME).
-    pub fn current_cwd(&self) -> Option<PathBuf> {
+    /// Live working directory detected from OSC 7 or OS process inspection, without `$HOME` fallback.
+    pub fn detected_cwd(&self) -> Option<PathBuf> {
         if let Some(p) = self.engine.osc7_cwd()
-            && p.is_dir() {
-                return Some(p.clone());
-            }
+            && p.is_dir()
+        {
+            return Some(p.clone());
+        }
         if let Some(pty) = &self.pty
             && let Some(p) = pty.current_cwd()
-                && p.is_dir() {
-                    return Some(p);
-                }
-        std::env::var_os("HOME").map(PathBuf::from)
+            && p.is_dir()
+        {
+            return Some(p);
+        }
+        if self.pty.is_none()
+            && let Some(p) = &self.last_persisted_cwd
+            && p.is_dir()
+        {
+            return Some(p.clone());
+        }
+        None
+    }
+
+    /// Current working directory for inheriting into new tabs (OSC 7 -> OS proc CWD -> $HOME).
+    pub fn current_cwd(&self) -> Option<PathBuf> {
+        self.detected_cwd()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
     }
 
     /// Stop the PTY reader thread cleanly without closing the underlying PTY master FD

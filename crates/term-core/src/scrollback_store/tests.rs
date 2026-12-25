@@ -567,3 +567,45 @@ fn session_tab_order_roundtrips_reconciles_and_handles_corrupt_files() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn tab_cwd_is_encrypted_authenticated_and_isolated_per_tab() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-tab-cwd-crypto-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let session = "cwd-sess";
+    let master = MasterKey::from_bytes([0x42; 32]);
+    let wrong_master = MasterKey::from_bytes([0x99; 32]);
+    let secret_dir = std::path::PathBuf::from("/tmp/super-secret-project/acquisition-2026");
+
+    save_tab_cwd_in(&base, session, 1, &master, &secret_dir).unwrap();
+    let cwd_path = paths::tab_cwd_path_in(&base, session, 1);
+    assert!(cwd_path.exists());
+
+    // Plaintext path must never appear on disk.
+    let raw = fs::read(&cwd_path).unwrap();
+    assert!(!raw.windows(12).any(|w| w == b"super-secret"));
+    assert!(!raw.windows(11).any(|w| w == b"acquisition"));
+
+    // Roundtrip succeeds with right key & tab/session.
+    assert_eq!(load_tab_cwd_in(&base, session, 1, &master), Some(secret_dir.clone()));
+
+    // Wrong master key, wrong tab id, and wrong session fail closed to None.
+    assert_eq!(load_tab_cwd_in(&base, session, 1, &wrong_master), None);
+    assert_eq!(load_tab_cwd_in(&base, session, 2, &master), None);
+    assert_eq!(load_tab_cwd_in(&base, "other-sess", 1, &master), None);
+
+    // Tampering with ciphertext fails HMAC verification.
+    let mut tampered = raw.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xff;
+    fs::write(&cwd_path, &tampered).unwrap();
+    assert_eq!(load_tab_cwd_in(&base, session, 1, &master), None);
+
+    // Non-existent file returns None cleanly.
+    assert_eq!(load_tab_cwd_in(&base, session, 99, &master), None);
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -677,3 +677,93 @@ fn named_session_restore_preserves_tab_order_and_active_tab() {
     drop(restored2);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn named_session_restore_preserves_encrypted_per_tab_cwd_and_isolates_deleted_dirs() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-cwd-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("proj-alpha-secret");
+    let dir_b = base.join("proj-beta-secret");
+    let dir_deleted = base.join("proj-deleted");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_deleted).unwrap();
+    let session = "cwd-work";
+
+    let mut state = AppState::new_headless_named_empty(80, 24, session);
+    state.scrollback_state_home = Some(base.clone());
+    state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("cwd-pw");
+    state.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("cwd-pw");
+    state.submit_startup_password();
+    wait_for_session_restore(&mut state);
+
+    let tab1 = state.tabs[0].id;
+    let tab2 = state.spawn_tab_below_active(Some(dir_b.clone())).unwrap();
+    let tab3 = state.spawn_tab_below_active(Some(dir_deleted.clone())).unwrap();
+
+    // Tab 1 changes CWD via OSC 7; tabs 2 & 3 have explicit CWDs + scrollback output.
+    let osc7_a = format!("\x1b]7;file://localhost{}\x07tab1\r\n", dir_a.display());
+    state.feed_tab_output(tab1, osc7_a.as_bytes());
+    state.feed_tab_output(tab2, b"tab2\r\n");
+    state.feed_tab_output(tab3, b"tab3\r\n");
+    state.persist_scrollback_now();
+
+    // Verify encrypted .cwd file does not leak directory names in plaintext.
+    let cwd1_file = term_core::scrollback_store::tab_history_dir_in(&base, session, tab1).join(".cwd");
+    let raw1 = std::fs::read(&cwd1_file).expect("encrypted .cwd file must exist for tab1");
+    assert!(!raw1.windows(10).any(|w| w == b"proj-alpha"));
+    drop(state);
+
+    // Delete tab3's directory before restore: tab3 must NOT inherit tab2's dir_b!
+    std::fs::remove_dir_all(&dir_deleted).unwrap();
+
+    let mut restored = AppState::new_headless_named_empty(80, 24, session);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("cwd-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("cwd-pw");
+    restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
+
+    assert_eq!(restored.tabs.len(), 3);
+    assert_eq!(restored.tabs[0].id, tab1);
+    assert_eq!(restored.tabs[1].id, tab2);
+    assert_eq!(restored.tabs[2].id, tab3);
+    assert_eq!(restored.tabs[0].detected_cwd(), Some(dir_a.clone()));
+    assert_eq!(restored.tabs[1].detected_cwd(), Some(dir_b.clone()));
+    assert_eq!(
+        restored.tabs[2].detected_cwd(),
+        None,
+        "deleted CWD must not inherit another tab's CWD during restore"
+    );
+
+    // Verify restoring with a real live PTY spawns the shell directly in the persisted CWD!
+    drop(restored);
+    let mut live_restored = AppState::new_live(base.join("runtime"));
+    live_restored.scrollback_state_home = Some(base.clone());
+    live_restored.set_session_name(Some(session.into()));
+    live_restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("cwd-pw");
+    live_restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("cwd-pw");
+    live_restored.submit_startup_password();
+    wait_for_session_restore(&mut live_restored);
+
+    let live_cwd1 = live_restored.tabs[0]
+        .pty
+        .as_ref()
+        .expect("live PTY for tab1")
+        .current_cwd()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let live_cwd2 = live_restored.tabs[1]
+        .pty
+        .as_ref()
+        .expect("live PTY for tab2")
+        .current_cwd()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    assert_eq!(live_cwd1, std::fs::canonicalize(&dir_a).ok());
+    assert_eq!(live_cwd2, std::fs::canonicalize(&dir_b).ok());
+
+    drop(live_restored);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -385,3 +385,129 @@ pub fn load_chunk_plaintext(
     let mac_key = derive_tab_mac_key(master, session, tab_id);
     load_chunk_plaintext_with_keys(path, &enc_key, &mac_key, session, tab_id, chunk_id)
 }
+
+const CWD_FILE_VERSION: u8 = 1;
+const CWD_FILE_MAGIC: &[u8; 8] = b"FTTYCWD1";
+const CWD_ENC_INFO_LABEL: &[u8; 21] = b"fooltty-tab-cwd-enc-1";
+const CWD_MAC_INFO_LABEL: &[u8; 21] = b"fooltty-tab-cwd-mac-1";
+const CWD_HEADER_LEN: usize = 1 + CWD_FILE_MAGIC.len() + CHUNK_IV_LEN;
+const CWD_TAG_LEN: usize = 32;
+const CWD_MAX_PATH_BYTES: usize = 16 * 1024;
+
+fn derive_tab_cwd_keys(
+    master: &MasterKey,
+    session: &str,
+    tab_id: u64,
+) -> (Zeroizing<[u8; TAB_KEY_LEN]>, Zeroizing<[u8; 32]>) {
+    let hkdf = Hkdf::<Sha256>::new(Some(session.as_bytes()), master.as_bytes());
+    let mut enc_key = Zeroizing::new([0u8; TAB_KEY_LEN]);
+    let mut enc_info = [0u8; 29];
+    enc_info[..21].copy_from_slice(CWD_ENC_INFO_LABEL);
+    enc_info[21..].copy_from_slice(&tab_id.to_le_bytes());
+    hkdf.expand(&enc_info, &mut enc_key[..])
+        .expect("HKDF expand output length is valid");
+
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    let mut mac_info = [0u8; 29];
+    mac_info[..21].copy_from_slice(CWD_MAC_INFO_LABEL);
+    mac_info[21..].copy_from_slice(&tab_id.to_le_bytes());
+    hkdf.expand(&mac_info, &mut mac_key[..])
+        .expect("HKDF expand output length is valid");
+    (enc_key, mac_key)
+}
+
+fn init_cwd_mac(
+    mac_key: &[u8; 32],
+    session: &str,
+    tab_id: u64,
+    header: &[u8],
+) -> io::Result<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+        .map_err(|_| io::Error::other("invalid tab cwd MAC key"))?;
+    mac.update(header);
+    mac.update(&(session.len() as u64).to_le_bytes());
+    mac.update(session.as_bytes());
+    mac.update(&tab_id.to_le_bytes());
+    Ok(mac)
+}
+
+/// Atomically encrypt and authenticate a tab's current working directory (`<tab_id>/.cwd`).
+pub fn save_tab_cwd_in(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    master: &MasterKey,
+    cwd: &Path,
+) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = cwd.as_os_str().as_bytes();
+    if raw.is_empty() || raw.len() > CWD_MAX_PATH_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid tab cwd length"));
+    }
+    let path = super::paths::tab_cwd_path_in(state_home, session, tab_id);
+    let (enc_key, mac_key) = derive_tab_cwd_keys(master, session, tab_id);
+
+    let mut iv = [0u8; CHUNK_IV_LEN];
+    getrandom::getrandom(&mut iv)
+        .map_err(|e| io::Error::other(format!("OS CSPRNG unavailable: {e}")))?;
+
+    let mut payload = Zeroizing::new(Vec::with_capacity(CWD_HEADER_LEN + raw.len() + CWD_TAG_LEN));
+    payload.push(CWD_FILE_VERSION);
+    payload.extend_from_slice(CWD_FILE_MAGIC);
+    payload.extend_from_slice(&iv);
+
+    let ct_start = payload.len();
+    payload.extend_from_slice(raw);
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(&enc_key[..], &iv)
+        .map_err(|_| io::Error::other("invalid AES-128-CTR key/IV"))?;
+    cipher.apply_keystream(&mut payload[ct_start..]);
+
+    let mut mac = init_cwd_mac(&mac_key, session, tab_id, &payload[..CWD_HEADER_LEN])?;
+    mac.update(&payload[ct_start..]);
+    let tag = mac.finalize().into_bytes();
+    payload.extend_from_slice(&tag);
+
+    write_private_atomic(&path, &payload)
+}
+
+/// Decrypt and verify a tab's persisted working directory, returning `None` if missing,
+/// tampered, or unreadable.
+pub fn load_tab_cwd_in(
+    state_home: &Path,
+    session: &str,
+    tab_id: u64,
+    master: &MasterKey,
+) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = super::paths::tab_cwd_path_in(state_home, session, tab_id);
+    let max_len = CWD_HEADER_LEN + CWD_MAX_PATH_BYTES + CWD_TAG_LEN;
+    let data = Zeroizing::new(read_bounded_file(&path, max_len).ok()?);
+    if data.len() <= CWD_HEADER_LEN + CWD_TAG_LEN
+        || data[0] != CWD_FILE_VERSION
+        || &data[1..1 + CWD_FILE_MAGIC.len()] != CWD_FILE_MAGIC
+    {
+        return None;
+    }
+
+    let (enc_key, mac_key) = derive_tab_cwd_keys(master, session, tab_id);
+    let header = &data[..CWD_HEADER_LEN];
+    let iv = &data[1 + CWD_FILE_MAGIC.len()..CWD_HEADER_LEN];
+    let tag_start = data.len() - CWD_TAG_LEN;
+    let ciphertext = &data[CWD_HEADER_LEN..tag_start];
+    let tag = &data[tag_start..];
+
+    let mut mac = init_cwd_mac(&mac_key, session, tab_id, header).ok()?;
+    mac.update(ciphertext);
+    mac.verify_slice(tag).ok()?;
+
+    let mut plain = Zeroizing::new(ciphertext.to_vec());
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(&enc_key[..], iv).ok()?;
+    cipher.apply_keystream(&mut plain);
+    if plain.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(&plain)))
+}

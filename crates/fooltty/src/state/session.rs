@@ -118,6 +118,9 @@ impl AppState {
             let chunks = tab.stop_reader_thread();
             append_chunks_to_scrollback(tab, sender.as_ref(), session.as_deref(), chunks);
         }
+        if sender.is_some() {
+            self.persist_all_tab_cwds();
+        }
     }
 
     /// Stop PTY reader threads, draining queued output into the writer when logging is active.
@@ -183,6 +186,41 @@ impl AppState {
         );
     }
 
+    pub(super) fn persist_tab_cwd_if_changed(&mut self, tab_id: u64) {
+        let Some(session) = self.session_name.clone() else {
+            return;
+        };
+        let Some(master) = self.master_key.as_ref().cloned() else {
+            return;
+        };
+        let Ok(state_home) = self.history_state_home() else {
+            return;
+        };
+        let next_cwd = {
+            let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return;
+            };
+            let Some(cwd) = tab.detected_cwd() else {
+                return;
+            };
+            if tab.last_persisted_cwd.as_ref() == Some(&cwd) {
+                return;
+            }
+            tab.last_persisted_cwd = Some(cwd.clone());
+            cwd
+        };
+        if let Some(sender) = self.ensure_scrollback_sender() {
+            sender.save_tab_cwd(state_home, &session, tab_id, &master, next_cwd);
+        }
+    }
+
+    pub(super) fn persist_all_tab_cwds(&mut self) {
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        for tab_id in ids {
+            self.persist_tab_cwd_if_changed(tab_id);
+        }
+    }
+
     pub(super) fn attach_persistence_to_tabs(&mut self) {
         let pending: Vec<(u64, Zeroizing<Vec<u8>>)> = self
             .tabs
@@ -194,6 +232,7 @@ impl AppState {
             self.register_tab_for_persistence(tab_id, None, prefix);
         }
         self.persist_tab_order();
+        self.persist_all_tab_cwds();
     }
 
     /// Flush all previously queued scrollback I/O and wait for the worker to finish.
@@ -205,6 +244,7 @@ impl AppState {
     /// Synchronously wait for all queued scrollback writes/removals to complete.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn persist_scrollback_now(&mut self) {
+        self.persist_all_tab_cwds();
         if let Some(writer) = &self.scrollback_writer {
             let _ = writer.sender().flush_sync();
         }
@@ -228,8 +268,10 @@ impl AppState {
             None
         };
         let session = self.session_name.clone();
+        let mut cwd_changed = false;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            let _ = tab.engine.feed(bytes);
+            let ev = tab.engine.feed(bytes);
+            cwd_changed = ev.cwd_changed.is_some();
             if log {
                 append_chunks_to_scrollback(
                     tab,
@@ -238,6 +280,9 @@ impl AppState {
                     vec![Zeroizing::new(bytes.to_vec())],
                 );
             }
+        }
+        if log && cwd_changed {
+            self.persist_tab_cwd_if_changed(tab_id);
         }
     }
 }

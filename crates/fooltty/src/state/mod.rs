@@ -427,7 +427,10 @@ impl AppState {
         register_persistence: bool,
     ) -> io::Result<u64> {
         let active_tab_id = self.active_tab().map(|t| t.id);
-        let cwd = explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd));
+        let cwd = match forced_id {
+            Some(_) => explicit_cwd,
+            None => explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd)),
+        };
         let (cols, rows, m) = self.compute_grid_dims();
         let tab_id = match forced_id {
             Some(id) => {
@@ -479,7 +482,7 @@ impl AppState {
                 }
 
                 let mut cfg = PtySpawnConfig {
-                    cwd,
+                    cwd: cwd.clone(),
                     cols,
                     rows,
                     pixel_width: (f32::from(cols) * m.cell_w * self.scale).round() as u16,
@@ -530,7 +533,7 @@ impl AppState {
                 (Some(pty), Some(io), proxy, fb)
             };
 
-        let tab = TabState::new(
+        let mut tab = TabState::new(
             tab_id,
             TerminalEngine::new(cols, rows),
             TabRuntime {
@@ -541,6 +544,12 @@ impl AppState {
                 fallback_title,
             },
         );
+        if self.headless_no_pty
+            && forced_id.is_none()
+            && let Some(dir) = cwd.as_ref().filter(|p| p.is_dir())
+        {
+            tab.engine.set_osc7_cwd(Some(dir.clone()));
+        }
 
         let prev_id = self.active_tab_id;
         if self.window_focused && prev_id != tab_id
@@ -556,6 +565,7 @@ impl AppState {
         if register_persistence && self.session_name.is_some() && self.master_key.is_some() {
             self.register_tab_for_persistence(tab_id, None, zeroize::Zeroizing::new(Vec::new()));
             self.persist_tab_order();
+            self.persist_tab_cwd_if_changed(tab_id);
         }
         Ok(tab_id)
     }

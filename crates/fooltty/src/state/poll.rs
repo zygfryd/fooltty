@@ -55,6 +55,7 @@ impl AppState {
         // 1. Drain PTY output & termios updates across all tabs within a global per-frame budget,
         //    prioritizing the active tab first and round-robining background tabs for fairness.
         let mut exited_ids = Vec::new();
+        let mut cwd_dirty_ids = Vec::new();
         let mut has_more_pty = false;
         if !restore_pending && !self.tabs.is_empty() {
             let active_id = self.active_tab_id;
@@ -94,6 +95,8 @@ impl AppState {
                 changed |= outcome.changed;
                 if outcome.exited {
                     exited_ids.push(tab.id);
+                } else if outcome.cwd_dirty && log_sender.is_some() {
+                    cwd_dirty_ids.push(tab.id);
                 }
                 if outcome.more_pending {
                     has_more_pty = true;
@@ -105,6 +108,9 @@ impl AppState {
             if let Some(next_bg) = first_deferred_bg {
                 self.next_bg_drain_index = next_bg;
             }
+        }
+        for id in cwd_dirty_ids {
+            self.persist_tab_cwd_if_changed(id);
         }
         for tab in &mut self.tabs {
             if tab.prune_disconnected_askpass() {
@@ -242,11 +248,14 @@ impl FrameDrainBudget {
     }
 }
 
+const CWD_PROBE_INTERVAL_SECS: f64 = 0.5;
+
 #[derive(Default)]
 struct DrainOutcome {
     changed: bool,
     exited: bool,
     more_pending: bool,
+    cwd_dirty: bool,
 }
 
 fn drain_tab_pty(
@@ -280,6 +289,9 @@ fn drain_tab_pty(
                     }
                     if ev.bell && tab.id != active_id {
                         tab.bell_unread = true;
+                    }
+                    if ev.cwd_changed.is_some() {
+                        outcome.cwd_dirty = true;
                     }
                     if !ev.pty_writes.is_empty() {
                         pty_writes.extend(ev.pty_writes);
@@ -322,6 +334,14 @@ fn drain_tab_pty(
                 tab.last_fallback_pgrp = fg_pgrp;
                 tab.last_fallback_title_secs = now_secs;
             }
+        }
+        if log_sender.is_some()
+            && !outcome.cwd_dirty
+            && (now_secs < tab.last_cwd_probe_secs
+                || now_secs - tab.last_cwd_probe_secs >= CWD_PROBE_INTERVAL_SECS)
+        {
+            tab.last_cwd_probe_secs = now_secs;
+            outcome.cwd_dirty = true;
         }
         outcome.changed = true;
     } else if got_termios {

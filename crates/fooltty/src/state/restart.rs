@@ -16,7 +16,7 @@ use term_core::pty::PtySession;
 use term_core::pty_io::PtyIo;
 use term_core::scrollback_store::{
     SCROLLBACK_RESTORE_MAX_BYTES, acquire_session_lock, adopt_inherited_session_lock,
-    ensure_or_verify_session_verifier, list_ordered_session_tab_ids_in,
+    ensure_or_verify_session_verifier, list_ordered_session_tab_ids_in, load_tab_cwd_in,
     load_tab_history_within_limit,
 };
 #[cfg(target_os = "linux")]
@@ -58,6 +58,7 @@ struct RestoredTab {
     engine: TerminalEngine,
     next_chunk_id: Option<u64>,
     transition: Zeroizing<Vec<u8>>,
+    cwd: Option<PathBuf>,
 }
 
 /// Result of a successful background unlock/restore.
@@ -180,6 +181,11 @@ fn perform_session_restore(
             if !loaded.bytes.is_empty() {
                 let _ = engine.feed(loaded.bytes.as_slice());
             }
+            let replayed_osc7_cwd = engine.osc7_cwd().cloned();
+            let saved_cwd = load_tab_cwd_in(&state_home, session, tab_id, &key);
+            let cwd = saved_cwd
+                .filter(|p| p.is_dir())
+                .or_else(|| replayed_osc7_cwd.filter(|p| p.is_dir()));
             let alt_text = engine
                 .is_alt_screen()
                 .then(|| Zeroizing::new(snapshot_screen_text(&engine)));
@@ -244,6 +250,7 @@ fn perform_session_restore(
                 engine,
                 next_chunk_id,
                 transition,
+                cwd,
             });
         }
     }
@@ -506,12 +513,14 @@ impl AppState {
             engine,
             next_chunk_id,
             transition,
+            cwd,
         } in restored.tabs
         {
-            match self.spawn_tab_inner(None, Some(tab_id), false) {
+            match self.spawn_tab_inner(cwd.clone(), Some(tab_id), false) {
                 Ok(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.engine = engine;
+                        tab.last_persisted_cwd = cwd;
                         tab.grid_cache.borrow_mut().clear();
                     }
                     registrations.push((id, next_chunk_id, transition));

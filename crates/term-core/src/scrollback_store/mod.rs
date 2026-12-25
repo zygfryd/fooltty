@@ -31,7 +31,7 @@ use crate::master_key::MasterKey;
 
 pub use crypto::{
     ChunkEncryptWriter, create_chunk_writer, derive_tab_key, finalize_chunk_file,
-    load_chunk_plaintext, write_chunk_mac,
+    load_chunk_plaintext, load_tab_cwd_in, save_tab_cwd_in, write_chunk_mac,
 };
 pub(crate) use crypto::derive_tab_mac_key;
 use crypto::{finalized_chunk_size, load_chunk_plaintext_with_keys};
