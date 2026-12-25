@@ -144,8 +144,12 @@ impl AppState {
                     continue;
                 }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == req.tab_id) {
-                    tab.ssh_sign_queue.push(req);
-                    changed = true;
+                    if let Some(allow) = hub.lookup_policy(req.tab_id, &req.key.key_blob) {
+                        req.respond(allow);
+                    } else {
+                        tab.ssh_sign_queue.push(req);
+                        changed = true;
+                    }
                 } else {
                     req.respond(false);
                 }

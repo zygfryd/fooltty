@@ -185,18 +185,25 @@ impl SshAgentHub {
         self.pending_rx.try_recv().ok()
     }
 
-    pub fn record_decision(&self, key_blob: Vec<u8>, decision: SignDecision) {
+    pub fn record_decision(&self, tab_id: u64, key_blob: Vec<u8>, decision: SignDecision) {
         self.policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(key_blob, decision.allow, decision.remember);
+            .record(tab_id, key_blob, decision.allow, decision.remember);
     }
 
-    pub fn lookup_policy(&self, key_blob: &[u8]) -> Option<bool> {
+    pub fn lookup_policy(&self, tab_id: u64, key_blob: &[u8]) -> Option<bool> {
         self.policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .lookup(key_blob)
+            .lookup(tab_id, key_blob)
+    }
+
+    pub fn clear_tab_policy(&self, tab_id: u64) {
+        self.policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_tab(tab_id);
     }
 }
 
@@ -312,7 +319,7 @@ pub(crate) fn handle_agent_client(
                     .policy
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .lookup(key_blob);
+                    .lookup(ctx.tab_id, key_blob);
                 let approved = match cached {
                     Some(decision) => decision,
                     None => {

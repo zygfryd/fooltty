@@ -252,6 +252,72 @@ fn stale_front_sign_request_does_not_apply_decision_to_next_request() {
 }
 
 #[test]
+fn ssh_remember_policy_is_strictly_per_tab_and_cleared_on_tab_close() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use ssh_agent::{BackingSshAgent, SshAgentHub};
+
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.ssh_hub = Some(SshAgentHub::new(
+        BackingSshAgent::from_inherited(PathBuf::from("/tmp/fto-modal-policy-test"), None),
+        Arc::new(|| {}),
+    ));
+    let tab1_id = state.tabs[0].id;
+    let tab2_id = state.spawn_tab_below_active(None).expect("spawn tab 2");
+    state.focus_tab(tab1_id);
+
+    let key_blob = b"shared-deploy-key".to_vec();
+    let make_req = |id: u64, tab_id: u64| {
+        PendingSignRequest::new_for_test(
+            id,
+            tab_id,
+            CallerAttribution {
+                pid: 4242,
+                exe_path: "/usr/bin/ssh".into(),
+                cmdline: "ssh deploy@prod".into(),
+                is_setuid_fallback: false,
+            },
+            SshKeyDetails {
+                key_blob: key_blob.clone(),
+                key_type: "ssh-ed25519".into(),
+                sha256_fingerprint: "SHA256:shared".into(),
+                comment: "deploy".into(),
+            },
+        )
+    };
+    let (r1a, rx1a) = make_req(1, tab1_id);
+    let (r1b, rx1b) = make_req(2, tab1_id);
+    let (r2, rx2) = make_req(3, tab2_id);
+    state.tabs.iter_mut().find(|t| t.id == tab1_id).unwrap().ssh_sign_queue.push(r1a);
+    state.tabs.iter_mut().find(|t| t.id == tab1_id).unwrap().ssh_sign_queue.push(r1b);
+    state.tabs.iter_mut().find(|t| t.id == tab2_id).unwrap().ssh_sign_queue.push(r2);
+
+    // Accepting with RememberDuration::OneHour on tab 1 resolves tab 1's queued request
+    // for the same key, but MUST NOT resolve tab 2's request or authorize tab 2.
+    state.resolve_ssh_sign_request(true, RememberDuration::OneHour);
+    assert_eq!(rx1a.try_recv().ok(), Some(true));
+    assert_eq!(rx1b.try_recv().ok(), Some(true));
+    assert!(
+        rx2.try_recv().is_err(),
+        "tab 1's remembered accept must never auto-approve tab 2"
+    );
+    assert_eq!(
+        state.tabs.iter().find(|t| t.id == tab2_id).unwrap().ssh_sign_queue.len(),
+        1
+    );
+    let hub = state.ssh_hub.as_ref().unwrap();
+    assert_eq!(hub.lookup_policy(tab1_id, &key_blob), Some(true));
+    assert_eq!(hub.lookup_policy(tab2_id, &key_blob), None);
+
+    // Closing tab 1 revokes its cached policy immediately.
+    state.close_tab(tab1_id);
+    assert_eq!(
+        state.ssh_hub.as_ref().unwrap().lookup_policy(tab1_id, &key_blob),
+        None
+    );
+}
+
+#[test]
 fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     use term_core::askpass::PendingAskpass;
 

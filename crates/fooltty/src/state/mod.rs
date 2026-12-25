@@ -524,6 +524,9 @@ impl AppState {
         if let Some(askpass) = &self.askpass_server {
             askpass.unregister_tab(tab_id);
         }
+        if let Some(hub) = &self.ssh_hub {
+            hub.clear_tab_policy(tab_id);
+        }
         if let (Some(session), Ok(state_home)) =
             (self.session_name.clone(), self.history_state_home())
             && let Some(sender) = self.ensure_scrollback_sender()

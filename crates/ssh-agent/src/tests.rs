@@ -316,6 +316,7 @@ fn resolve_cached_denies_disconnected_requests_instead_of_forwarding() {
     );
     let blob = b"cached-key".to_vec();
     hub.record_decision(
+        1,
         blob.clone(),
         SignDecision {
             allow: true,
@@ -324,6 +325,8 @@ fn resolve_cached_denies_disconnected_requests_instead_of_forwarding() {
     );
     let (connected, connected_rx) =
         PendingSignRequest::new_for_test(1, 1, test_caller(), test_key(&blob));
+    let (other_tab, other_tab_rx) =
+        PendingSignRequest::new_for_test(3, 2, test_caller(), test_key(&blob));
     let disconnected_state = Arc::new(PendingSignState::new());
     assert!(disconnected_state.cancel_if_pending());
     disconnected_state.mark_disconnected();
@@ -339,10 +342,12 @@ fn resolve_cached_denies_disconnected_requests_instead_of_forwarding() {
     let mut queue = TabSignQueue::default();
     queue.push(connected);
     queue.push(disconnected);
+    queue.push(other_tab);
     assert!(queue.resolve_cached(&hub));
-    assert!(queue.is_empty());
+    assert_eq!(queue.len(), 1, "different tab's request must not be resolved by tab 1's policy");
     assert!(connected_rx.recv().unwrap());
     assert!(!disconnected_rx.recv().unwrap());
+    assert!(other_tab_rx.try_recv().is_err());
 }
 
 #[test]
@@ -361,20 +366,38 @@ fn upstream_agent_socket_has_cloexec() {
 }
 
 #[test]
-fn remember_policy_cache_handles_accept_and_deny() {
+fn remember_policy_cache_is_scoped_per_tab_and_handles_accept_deny_and_clear() {
     let mut cache = SignPolicyCache::default();
     let k1 = b"key-1".to_vec();
     let k2 = b"key-2".to_vec();
-    assert_eq!(cache.lookup(&k1), None);
+    assert_eq!(cache.lookup(1, &k1), None);
 
-    cache.record(k1.clone(), true, RememberDuration::Once);
-    assert_eq!(cache.lookup(&k1), None, "Once must not cache");
+    cache.record(1, k1.clone(), true, RememberDuration::Once);
+    assert_eq!(cache.lookup(1, &k1), None, "Once must not cache");
 
-    cache.record(k1.clone(), true, RememberDuration::OneMinute);
-    assert_eq!(cache.lookup(&k1), Some(true));
+    cache.record(1, k1.clone(), true, RememberDuration::OneMinute);
+    assert_eq!(cache.lookup(1, &k1), Some(true));
+    assert_eq!(
+        cache.lookup(2, &k1),
+        None,
+        "remembered accept on tab 1 must never apply to tab 2"
+    );
 
-    cache.record(k2.clone(), false, RememberDuration::OneHour);
-    assert_eq!(cache.lookup(&k2), Some(false));
+    cache.record(2, k1.clone(), false, RememberDuration::OneHour);
+    assert_eq!(cache.lookup(1, &k1), Some(true));
+    assert_eq!(cache.lookup(2, &k1), Some(false));
+
+    cache.record(1, k2.clone(), false, RememberDuration::OneHour);
+    assert_eq!(cache.lookup(1, &k2), Some(false));
+
+    cache.clear_tab(1);
+    assert_eq!(cache.lookup(1, &k1), None);
+    assert_eq!(cache.lookup(1, &k2), None);
+    assert_eq!(
+        cache.lookup(2, &k1),
+        Some(false),
+        "clearing tab 1 must not clear tab 2's policy"
+    );
 }
 
 #[test]
@@ -390,6 +413,9 @@ fn proxy_intercepts_sign_request_with_live_managed_ssh_agent() {
     let proxy = hub
         .spawn_tab_proxy(&dir, 7, std::process::id() as i32, true)
         .expect("spawn proxy");
+    let other_proxy = hub
+        .spawn_tab_proxy(&dir, 9, std::process::id() as i32, true)
+        .expect("spawn second tab proxy");
 
     let mut client = UnixStream::connect(proxy.socket_path()).expect("connect proxy");
     write_agent_frame(&mut client, SSH_AGENTC_REQUEST_IDENTITIES, &[]).unwrap();
@@ -405,9 +431,10 @@ fn proxy_intercepts_sign_request_with_live_managed_ssh_agent() {
     sign_payload.extend_from_slice(&0u32.to_be_bytes());
 
     let sock = proxy.socket_path().to_path_buf();
+    let payload_t7 = sign_payload.clone();
     let sign_thread = thread::spawn(move || {
         let mut c = UnixStream::connect(&sock).unwrap();
-        write_agent_frame(&mut c, SSH_AGENTC_SIGN_REQUEST, &sign_payload).unwrap();
+        write_agent_frame(&mut c, SSH_AGENTC_SIGN_REQUEST, &payload_t7).unwrap();
         read_agent_frame(&mut c).unwrap()
     });
 
@@ -428,6 +455,35 @@ fn proxy_intercepts_sign_request_with_live_managed_ssh_agent() {
     let (resp_type, _) = sign_thread.join().unwrap();
     assert_eq!(resp_type, SSH_AGENT_FAILURE);
 
+    // Remembering a decision for tab 7 must NOT bypass confirmation for the same key on tab 9.
+    hub.record_decision(
+        7,
+        ed_blob.clone(),
+        SignDecision {
+            allow: false,
+            remember: RememberDuration::OneHour,
+        },
+    );
+    let sock9 = other_proxy.socket_path().to_path_buf();
+    let sign_thread9 = thread::spawn(move || {
+        let mut c = UnixStream::connect(&sock9).unwrap();
+        write_agent_frame(&mut c, SSH_AGENTC_SIGN_REQUEST, &sign_payload).unwrap();
+        read_agent_frame(&mut c).unwrap()
+    });
+    let mut req9 = None;
+    for _ in 0..50 {
+        if let Some(r) = hub.try_recv() {
+            req9 = Some(r);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let r9 = req9.expect("tab 9 must still prompt even when tab 7 remembered the same key");
+    assert_eq!(r9.tab_id, 9);
+    r9.respond(false);
+    let (resp9, _) = sign_thread9.join().unwrap();
+    assert_eq!(resp9, SSH_AGENT_FAILURE);
+
     // Verify fail-closed when shell_pid == 0 and ancestry check is enabled
     let closed_proxy = hub.spawn_tab_proxy(&dir, 8, 0, false).expect("spawn closed proxy");
     let mut unauth = UnixStream::connect(closed_proxy.socket_path()).expect("connect");
@@ -436,6 +492,7 @@ fn proxy_intercepts_sign_request_with_live_managed_ssh_agent() {
 
     drop(client);
     drop(proxy);
+    drop(other_proxy);
     drop(closed_proxy);
     drop(hub);
     let _ = std::fs::remove_dir_all(&dir);

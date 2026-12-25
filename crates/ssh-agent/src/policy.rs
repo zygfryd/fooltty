@@ -205,28 +205,49 @@ impl Drop for PendingSignRequest {
     }
 }
 
-/// Strictly in-memory cache of remembered Accept/Deny decisions scoped by key blob.
+/// Strictly in-memory cache of remembered Accept/Deny decisions scoped per `(tab_id, key_blob)`.
 #[derive(Default)]
 pub struct SignPolicyCache {
-    entries: HashMap<Vec<u8>, (bool, Instant)>,
+    entries: HashMap<u64, HashMap<Vec<u8>, (bool, Instant)>>,
 }
 
 impl SignPolicyCache {
-    pub fn lookup(&mut self, key_blob: &[u8]) -> Option<bool> {
+    pub fn lookup(&mut self, tab_id: u64, key_blob: &[u8]) -> Option<bool> {
         let now = Instant::now();
-        if let Some(&(allow, expires_at)) = self.entries.get(key_blob) {
+        let tab_entries = self.entries.get_mut(&tab_id)?;
+        let result = if let Some(&(allow, expires_at)) = tab_entries.get(key_blob) {
             if now < expires_at {
-                return Some(allow);
+                Some(allow)
+            } else {
+                tab_entries.remove(key_blob);
+                None
             }
-            self.entries.remove(key_blob);
+        } else {
+            None
+        };
+        if tab_entries.is_empty() {
+            self.entries.remove(&tab_id);
         }
-        None
+        result
     }
 
-    pub fn record(&mut self, key_blob: Vec<u8>, allow: bool, remember: RememberDuration) {
+    pub fn record(
+        &mut self,
+        tab_id: u64,
+        key_blob: Vec<u8>,
+        allow: bool,
+        remember: RememberDuration,
+    ) {
         if let Some(dur) = remember.duration() {
-            self.entries.insert(key_blob, (allow, Instant::now() + dur));
+            self.entries
+                .entry(tab_id)
+                .or_default()
+                .insert(key_blob, (allow, Instant::now() + dur));
         }
+    }
+
+    pub fn clear_tab(&mut self, tab_id: u64) {
+        self.entries.remove(&tab_id);
     }
 
     pub fn clear(&mut self) {
@@ -252,7 +273,7 @@ impl TabSignQueue {
         self.queue.len() != before
     }
 
-    /// Auto-resolve any queued requests that now match a remembered policy in `hub`.
+    /// Auto-resolve any queued requests that now match a remembered per-tab policy in `hub`.
     /// Disconnected requests are denied rather than forwarded upstream.
     pub fn resolve_cached(&mut self, hub: &SshAgentHub) -> bool {
         let mut resolved_any = false;
@@ -263,7 +284,7 @@ impl TabSignQueue {
                 resolved_any = true;
                 continue;
             }
-            if let Some(allow) = hub.lookup_policy(&req.key.key_blob) {
+            if let Some(allow) = hub.lookup_policy(req.tab_id, &req.key.key_blob) {
                 req.respond(allow);
                 resolved_any = true;
             } else {
