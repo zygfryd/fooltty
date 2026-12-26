@@ -20,8 +20,8 @@ fn secure_input_overlay_enforces_grace_period_supports_tab_navigation_and_os_edi
         });
         s.tabs[0].secure_edit = rune::TextEdit::new("hunter2");
     });
-    // Cycle to tab 1 -> overlay appears & arms 0.5s input grace period
-    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL });
+    // Cycle up from tab 2 to tab 1 -> overlay appears & arms 0.5s input grace period
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL | Mods::SHIFT });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_tab_id, tab1_id);
     assert!(rt.find("secure-input-card").is_some());

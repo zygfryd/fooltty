@@ -16,11 +16,33 @@ fn tab_management_bell_icon_and_ctrl_tab_cycling() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find(&format!("tab-bell-{tab1_id}")).is_some());
 
+    // Ctrl+Tab from the last tab wraps into Status (virtual slot 0), then next Ctrl+Tab enters tab 1.
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL });
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open, "Ctrl+Tab from last tab should cycle into Status tab");
+    assert!(rt.find("status-tab-view").is_some());
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
     assert_eq!(rt.state.active_tab_id, tab1_id);
     assert!(!rt.state.tabs[0].bell_unread);
     assert!(rt.find(&format!("tab-bell-{tab1_id}")).is_none());
+
+    // Ctrl+Shift+Tab from the first tab cycles back into Status, then wraps to the last tab.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open, "Ctrl+Shift+Tab from first tab should cycle into Status tab");
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
+    assert_eq!(rt.state.active_tab_id, tab2_id);
+
+    // Move back to tab 1, reorder it, and close it.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab_id, tab1_id);
 
     rt.update(|s, _| s.move_tab(tab1_id, 1));
     assert_eq!(rt.state.tabs[1].id, tab1_id);
@@ -521,7 +543,21 @@ fn status_tab_button_sits_left_of_new_tab_logs_internal_messages_and_isolates_in
     assert!(!rt.state.status_open);
     assert!(rt.find("live-grid").is_some());
 
-    // Opening status tab and clicking `+` spawns a new tab and switches back to terminal view.
+    // Even with a single terminal tab, Ctrl+Tab / Ctrl+Shift+Tab cycles into and out of Status.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
+
+    // Opening status tab and clicking `+` spawns a new tab directly below Status (index 0),
+    // without inheriting the hidden terminal tab's CWD (consistent with spawning the first tab).
+    let orig_tab_id = rt.state.tabs[0].id;
+    let tab_cwd = std::env::temp_dir();
+    rt.update(|s, _| {
+        s.tabs[0].engine.set_osc7_cwd(Some(tab_cwd.clone()));
+    });
     rt.click("status-tab-btn");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.status_open);
@@ -529,7 +565,14 @@ fn status_tab_button_sits_left_of_new_tab_logs_internal_messages_and_isolates_in
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.status_open);
     assert_eq!(rt.state.tabs.len(), 2);
+    assert_eq!(
+        rt.state.tabs[1].id, orig_tab_id,
+        "tab spawned from Status must be inserted at index 0 (directly below Status)"
+    );
+    assert_eq!(rt.state.active_tab_id, rt.state.tabs[0].id);
+    assert_eq!(
+        rt.state.tabs[0].detected_cwd(),
+        None,
+        "tab spawned from Status must not inherit the previously active terminal tab's CWD"
+    );
 }
-
-
-

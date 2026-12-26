@@ -182,13 +182,13 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // 3. Global tab & window shortcuts (work regardless of focus, except Right Alt / AltGr).
     if !is_alt_gr {
-        // Ctrl+Tab / Ctrl+Shift+Tab -> switch active tab down / up (wrapping)
+        // Ctrl+Tab / Ctrl+Shift+Tab -> switch active tab down / up (wrapping through Status at slot 0)
         if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
             let delta = if ev.mods.shift { -1 } else { 1 };
             if let Some(new_id) = state.cycle_tab(delta) {
                 tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
-                sync_focus_for_active_tab(state, tx);
             }
+            sync_focus_for_active_tab(state, tx);
             return true;
         }
 

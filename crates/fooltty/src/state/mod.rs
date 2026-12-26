@@ -557,25 +557,29 @@ impl AppState {
         }
     }
 
-    /// Switch to next/previous tab wrapping around (Ctrl+Tab / Ctrl+Shift+Tab).
+    /// Switch to next/previous tab wrapping around (`Ctrl+Tab` / `Ctrl+Shift+Tab`),
+    /// treating the internal status tab as slot `0` before the first terminal tab.
+    /// Returns `Some(tab_id)` when focusing a terminal tab, or `None` when focusing the status tab.
     pub fn cycle_tab(&mut self, delta: isize) -> Option<u64> {
         let len = self.tabs.len();
         if len == 0 {
             return None;
         }
-        if len == 1 {
-            if self.status_open {
-                let id = self.tabs[0].id;
-                self.focus_tab(id);
-                return Some(id);
-            }
-            return None;
+        let total = (len + 1) as isize;
+        let cur = if self.status_open {
+            0
+        } else {
+            self.active_tab_index().unwrap_or(0) + 1
+        } as isize;
+        let next = (cur + delta).rem_euclid(total) as usize;
+        if next == 0 {
+            self.open_status_tab();
+            None
+        } else {
+            let id = self.tabs[next - 1].id;
+            self.focus_tab(id);
+            Some(id)
         }
-        let cur = self.active_tab_index().unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(len as isize) as usize;
-        let id = self.tabs[next].id;
-        self.focus_tab(id);
-        Some(id)
     }
 
     /// Spawn a new tab **directly below** the currently active tab, inheriting its CWD (Section 6).
@@ -589,12 +593,19 @@ impl AppState {
         forced_id: Option<u64>,
         register_persistence: bool,
     ) -> io::Result<u64> {
-        let active_seed_source = self
-            .active_tab()
-            .map(|t| (t.id, t.shell_history.as_ref().map(|h| h.live_path.clone())));
+        let active_seed_source = if self.status_open {
+            None
+        } else {
+            self.active_tab()
+                .map(|t| (t.id, t.shell_history.as_ref().map(|h| h.live_path.clone())))
+        };
         let cwd = match forced_id {
             Some(_) => explicit_cwd,
-            None => explicit_cwd.or_else(|| self.active_tab().and_then(TabState::current_cwd)),
+            None => explicit_cwd.or_else(|| {
+                (!self.status_open)
+                    .then(|| self.active_tab().and_then(TabState::current_cwd))
+                    .flatten()
+            }),
         };
         let (cols, rows, m) = self.compute_grid_dims();
         let tab_id = match forced_id {
@@ -727,7 +738,11 @@ impl AppState {
         {
             prev.write_pty(b"\x1b[O");
         }
-        let insert_idx = self.active_tab_index().map_or(self.tabs.len(), |i| i + 1);
+        let insert_idx = if forced_id.is_none() && self.status_open {
+            0
+        } else {
+            self.active_tab_index().map_or(self.tabs.len(), |i| i + 1)
+        };
         self.tabs.insert(insert_idx, tab);
         self.active_tab_id = tab_id;
         self.status_open = false;
