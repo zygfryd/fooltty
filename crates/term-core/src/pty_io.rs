@@ -177,7 +177,7 @@ impl PtyWriteQueue {
 
     fn report_overflow(&self) {
         if !self.overflow_reported.swap(true, Ordering::Relaxed) {
-            eprintln!("fooltty: warning: PTY input queue full; dropping input");
+            crate::log::log_warn("PTY input queue full; dropping input");
         }
     }
 

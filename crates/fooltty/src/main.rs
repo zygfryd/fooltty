@@ -448,15 +448,17 @@ fn main() {
                         memfd,
                         restart_state.session_lock_fd,
                     );
-                    eprintln!("fooltty: live restart execve failed, keeping sessions alive: {err}");
+                    term_core::log::log_warn(format!(
+                        "live restart execve failed, keeping sessions alive: {err}"
+                    ));
                     unsafe { libc::close(memfd) };
                     restored = Some(restart_state);
                     continue;
                 }
                 Err(err) => {
-                    eprintln!(
-                        "fooltty: failed to prepare live restart state, keeping sessions alive: {err}"
-                    );
+                    term_core::log::log_warn(format!(
+                        "failed to prepare live restart state, keeping sessions alive: {err}"
+                    ));
                     restored = Some(restart_state);
                     continue;
                 }

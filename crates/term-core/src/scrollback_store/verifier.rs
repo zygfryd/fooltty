@@ -78,7 +78,7 @@ pub fn session_requires_new_password_confirmation(state_home: &Path, session: &s
 }
 
 fn replace_malformed_verifier(path: &Path, master: &MasterKey, session: &str) -> Result<(), String> {
-    eprintln!("fooltty: warning: corrupted session verifier; replacing it");
+    crate::log::log_warn("corrupted session verifier; replacing it");
     write_verifier_file(path, master, session)
         .map_err(|err| format!("failed to replace session verifier: {err}"))
 }
@@ -90,7 +90,7 @@ fn clear_session_history(state_home: &Path, session: &str) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return,
         Err(err) => {
-            eprintln!("fooltty: warning: could not read session history directory: {err}");
+            crate::log::log_warn(format!("could not read session history directory: {err}"));
             return;
         }
     };
@@ -109,10 +109,10 @@ fn clear_session_history(state_home: &Path, session: &str) {
             Err(err) => Err(err),
         };
         if let Err(err) = result {
-            eprintln!(
-                "fooltty: warning: could not remove stale session history {}: {err}",
+            crate::log::log_warn(format!(
+                "could not remove stale session history {}: {err}",
                 path.display()
-            );
+            ));
         }
     }
 }

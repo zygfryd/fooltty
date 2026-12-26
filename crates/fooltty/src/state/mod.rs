@@ -7,18 +7,19 @@ mod search;
 mod session;
 mod tab;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{Tx, WakeKey, Waker};
 use term_core::askpass::{AskpassServer, ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN};
-use term_core::runtime::{ensure_askpass_helper_script, generate_tab_token};
 use term_core::live_restart::LiveRestartState;
+use term_core::log::{LogEntry, LogLevel};
 use term_core::master_key::MasterKey;
 use term_core::pty::{PtySession, PtySpawnConfig};
 use term_core::pty_io::PtyIo;
+use term_core::runtime::{ensure_askpass_helper_script, generate_tab_token};
 use term_core::scrollback_writer::ScrollbackWriter;
 use ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::{GridPos, SelectionKind, TerminalEngine};
@@ -126,6 +127,13 @@ pub struct AppState {
     pub master_key: Option<MasterKey>,
     pub startup_unlock: Option<StartupUnlockState>,
 
+    // Status tab (internal message log, accessible via sidebar header button)
+    pub status_open: bool,
+    pub status_entries: VecDeque<LogEntry>,
+    pub status_log_cursor: u64,
+    pub status_unread_level: Option<LogLevel>,
+    status_local_seq: u64,
+
     // Live restart coordination (Linux)
     pub pending_live_restart: bool,
     pub pty_drain_pending: bool,
@@ -135,10 +143,14 @@ pub struct AppState {
     pub(super) next_bg_drain_index: usize,
 }
 
+const MAX_STATUS_ENTRIES: usize = 2000;
+
 impl AppState {
     /// Construct a fresh production `AppState` using the validated startup runtime directory.
     pub fn new_live(runtime_dir: PathBuf) -> Self {
-        Self::new_empty(false, runtime_dir)
+        let mut s = Self::new_empty(false, runtime_dir, 0);
+        s.poll_status_log();
+        s
     }
 
     /// Construct a headless/test `AppState` with no OS PTYs or Unix sockets.
@@ -146,7 +158,7 @@ impl AppState {
     pub fn new_headless(cols: u16, rows: u16) -> Self {
         let runtime_dir = term_core::runtime::window_runtime_dir()
             .expect("create headless test runtime directory");
-        let mut s = Self::new_empty(true, runtime_dir);
+        let mut s = Self::new_empty(true, runtime_dir, term_core::log::latest_seq());
         let tab = TabState::new(
             1,
             TerminalEngine::new(cols, rows),
@@ -187,7 +199,7 @@ impl AppState {
         s
     }
 
-    fn new_empty(headless_no_pty: bool, runtime_dir: PathBuf) -> Self {
+    fn new_empty(headless_no_pty: bool, runtime_dir: PathBuf, status_log_cursor: u64) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab_id: 0,
@@ -230,6 +242,11 @@ impl AppState {
             scrollback_writer: None,
             session_lock: None,
             session_restore: None,
+            status_open: false,
+            status_entries: VecDeque::new(),
+            status_log_cursor,
+            status_unread_level: None,
+            status_local_seq: 1 << 62,
             pending_live_restart: false,
             pty_drain_pending: false,
             should_close_window: false,
@@ -237,6 +254,106 @@ impl AppState {
             last_window_title: String::new(),
             next_bg_drain_index: 0,
         }
+    }
+
+    fn push_status_entry(&mut self, entry: LogEntry) {
+        if !self.status_open && matches!(entry.level, LogLevel::Warn | LogLevel::Error) {
+            self.status_unread_level = Some(match self.status_unread_level {
+                Some(prev) => prev.max(entry.level),
+                None => entry.level,
+            });
+        }
+        if self.status_entries.len() >= MAX_STATUS_ENTRIES {
+            self.status_entries.pop_front();
+        }
+        self.status_entries.push_back(entry);
+    }
+
+    /// Drain newly recorded internal messages from the global `term_core::log` ring buffer.
+    pub fn poll_status_log(&mut self) -> bool {
+        let new_entries = term_core::log::entries_since(self.status_log_cursor);
+        if new_entries.is_empty() {
+            return false;
+        }
+        for entry in new_entries {
+            self.status_log_cursor = self.status_log_cursor.max(entry.seq);
+            self.push_status_entry(entry);
+        }
+        true
+    }
+
+    /// Append a local internal status message directly to this window's status tab.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn log_status(&mut self, level: LogLevel, message: impl Into<String>) {
+        let seq = self.status_local_seq;
+        self.status_local_seq = self.status_local_seq.saturating_add(1);
+        self.push_status_entry(LogEntry {
+            seq,
+            timestamp: term_core::log::current_local_hms(),
+            level,
+            message: message.into(),
+        });
+    }
+
+    /// Open the internal status log view without creating a sidebar tab row.
+    pub fn open_status_tab(&mut self) {
+        self.poll_status_log();
+        if !self.status_open
+            && self.window_focused
+            && let Some(tab) = self.active_tab()
+            && tab.engine.is_focus_reporting()
+        {
+            tab.write_pty(b"\x1b[O");
+        }
+        self.status_open = true;
+        self.status_unread_level = None;
+        self.context_menu = None;
+        self.close_search();
+    }
+
+    /// Close the internal status log view and return focus to the active terminal tab.
+    pub fn close_status_tab(&mut self) {
+        if !self.status_open {
+            return;
+        }
+        self.status_open = false;
+        self.context_menu = None;
+        if self.window_focused
+            && let Some(tab) = self.active_tab_mut()
+        {
+            tab.refresh_termios_state();
+            if tab.engine.is_focus_reporting() {
+                tab.write_pty(b"\x1b[I");
+            }
+        }
+        self.sync_modal_transition();
+    }
+
+    /// Toggle the internal status log view.
+    pub fn toggle_status_tab(&mut self) {
+        if self.status_open {
+            self.close_status_tab();
+        } else {
+            self.open_status_tab();
+        }
+    }
+
+    /// Clear all messages currently shown in this window's status tab.
+    pub fn clear_status_log(&mut self) {
+        self.status_entries.clear();
+        self.status_unread_level = None;
+    }
+
+    /// Format all messages currently in the status tab as newline-separated plaintext.
+    pub fn format_status_log_text(&self) -> String {
+        let mut out = String::new();
+        for (idx, entry) in self.status_entries.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&entry.format_line());
+        }
+        out
     }
 
     /// Wake the Rune event loop if a `Waker` has been registered.
@@ -272,7 +389,11 @@ impl AppState {
     /// redundant window-manager IPC and heap allocations on unchanged frames.
     pub fn take_changed_window_title(&mut self) -> Option<String> {
         const SEP: &str = " — ";
-        let tab_title = self.active_tab()?.display_title();
+        let tab_title = if self.status_open {
+            "Status"
+        } else {
+            self.active_tab()?.display_title()
+        };
         let app_name = self.window_app_name();
         let expected_len = tab_title.len() + SEP.len() + app_name.len();
         if self.last_window_title.len() == expected_len
@@ -294,22 +415,46 @@ impl AppState {
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             waker();
         });
+        term_core::log::set_log_waker(Arc::clone(&wake_fn));
 
         if let Some(saved) = restored {
             self.restore_from_live_restart(saved, wake_fn);
+            self.poll_status_log();
             return;
         }
 
+        if let Some(session) = self.session_name.as_deref() {
+            term_core::log::log_info(format!("starting fooltty (session '{session}')"));
+        } else {
+            term_core::log::log_info("starting fooltty (unnamed session)");
+        }
+
         let dir = self.runtime_dir.clone();
-        self.askpass_helper_path = ensure_askpass_helper_script(&dir).ok();
-        self.askpass_server = AskpassServer::bind(&dir, Arc::clone(&wake_fn)).ok();
-        if let Ok(backing) = BackingSshAgent::discover_or_spawn(&dir) {
-            self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+        match ensure_askpass_helper_script(&dir) {
+            Ok(path) => self.askpass_helper_path = Some(path),
+            Err(err) => term_core::log::log_warn(format!(
+                "could not prepare askpass helper script: {err}"
+            )),
+        }
+        match AskpassServer::bind(&dir, Arc::clone(&wake_fn)) {
+            Ok(server) => self.askpass_server = Some(server),
+            Err(err) => term_core::log::log_warn(format!(
+                "could not bind askpass server: {err}"
+            )),
+        }
+        match BackingSshAgent::discover_or_spawn(&dir) {
+            Ok(backing) => {
+                self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+            }
+            Err(err) => term_core::log::log_warn(format!(
+                "SSH agent proxy unavailable: {err}"
+            )),
         }
 
         if self.tabs.is_empty() && !self.headless_no_pty && self.session_name.is_none() {
             let _ = self.spawn_tab_below_active(None);
         }
+        self.poll_status_log();
     }
 
     /// Compute current viewport width & height in logical points (excluding sidebar + divider).
@@ -358,8 +503,12 @@ impl AppState {
         if !self.tabs.iter().any(|t| t.id == tab_id) {
             return;
         }
+        let was_status = self.status_open;
+        self.status_open = false;
         let prev_id = self.active_tab_id;
-        if self.window_focused && prev_id != tab_id
+        if !was_status
+            && self.window_focused
+            && prev_id != tab_id
             && let Some(prev) = self.tabs.iter().find(|t| t.id == prev_id)
             && prev.engine.is_focus_reporting()
         {
@@ -368,7 +517,10 @@ impl AppState {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.bell_unread = false;
             tab.refresh_termios_state();
-            if self.window_focused && prev_id != tab_id && tab.engine.is_focus_reporting() {
+            if self.window_focused
+                && (was_status || prev_id != tab_id)
+                && tab.engine.is_focus_reporting()
+            {
                 tab.write_pty(b"\x1b[I");
             }
         }
@@ -392,6 +544,9 @@ impl AppState {
             self.left_alt_held = false;
             self.right_alt_held = false;
         }
+        if self.status_open {
+            return;
+        }
         if let Some(tab) = self.active_tab_mut() {
             if focused {
                 tab.refresh_termios_state();
@@ -405,7 +560,15 @@ impl AppState {
     /// Switch to next/previous tab wrapping around (Ctrl+Tab / Ctrl+Shift+Tab).
     pub fn cycle_tab(&mut self, delta: isize) -> Option<u64> {
         let len = self.tabs.len();
-        if len <= 1 {
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            if self.status_open {
+                let id = self.tabs[0].id;
+                self.focus_tab(id);
+                return Some(id);
+            }
             return None;
         }
         let cur = self.active_tab_index().unwrap_or(0) as isize;
@@ -515,9 +678,9 @@ impl AppState {
                     ) {
                         Ok(configured) => configured_hist = configured,
                         Err(err) => {
-                            eprintln!(
-                                "fooltty: warning: could not configure per-tab shell history for tab {tab_id}: {err}"
-                            );
+                            term_core::log::log_warn(format!(
+                                "could not configure per-tab shell history for tab {tab_id}: {err}"
+                            ));
                         }
                     }
                 }
@@ -556,7 +719,9 @@ impl AppState {
         }
 
         let prev_id = self.active_tab_id;
-        if self.window_focused && prev_id != tab_id
+        if !self.status_open
+            && self.window_focused
+            && prev_id != tab_id
             && let Some(prev) = self.tabs.iter().find(|t| t.id == prev_id)
             && prev.engine.is_focus_reporting()
         {
@@ -565,6 +730,7 @@ impl AppState {
         let insert_idx = self.active_tab_index().map_or(self.tabs.len(), |i| i + 1);
         self.tabs.insert(insert_idx, tab);
         self.active_tab_id = tab_id;
+        self.status_open = false;
         self.context_menu = None;
         if register_persistence && self.session_name.is_some() && self.master_key.is_some() {
             self.register_tab_for_persistence(tab_id, None, zeroize::Zeroizing::new(Vec::new()));
@@ -602,6 +768,7 @@ impl AppState {
 
         if self.tabs.is_empty() {
             self.active_tab_id = 0;
+            self.status_open = false;
             self.persist_tab_order();
             self.should_close_window = true;
             return;
@@ -609,7 +776,12 @@ impl AppState {
         if self.active_tab_id == tab_id {
             let next_idx = idx.min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
-            self.focus_tab(next_id);
+            if self.status_open {
+                self.active_tab_id = next_id;
+                self.persist_tab_order();
+            } else {
+                self.focus_tab(next_id);
+            }
         } else {
             self.persist_tab_order();
         }

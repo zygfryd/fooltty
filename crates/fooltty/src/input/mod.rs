@@ -58,6 +58,12 @@ pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
         }
         return;
     }
+    if state.status_open {
+        if tx.focused().is_some() {
+            tx.blur();
+        }
+        return;
+    }
     let want_secure_field = !state.is_modal_in_grace()
         && state.secure_modal_focus == SecureModalFocus::Input
         && state
@@ -84,6 +90,7 @@ pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool
             _ => {}
         }
         if !state.is_startup_locked()
+            && !state.status_open
             && !state.is_modal_in_grace()
             && state.active_modal_id() == ActiveModalId::None
             && !tx.text_focused()
@@ -118,6 +125,7 @@ pub fn on_modifier_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool
 pub fn on_key_up_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Modifier { .. })
         || state.is_startup_locked()
+        || state.status_open
         || state.is_modal_in_grace()
         || state.active_modal_id() != ActiveModalId::None
         || tx.text_focused()
@@ -193,8 +201,14 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // Close active tab immediately: Ctrl+Shift+W (all platforms, including macOS)
+        // Close active tab immediately: Ctrl+Shift+W (all platforms, including macOS).
+        // When viewing the status tab, close it back to the terminal instead of killing a shell.
         if is_ctrl_shift_char(ev, tx, 'w') {
+            if state.status_open {
+                state.close_status_tab();
+                sync_focus_for_active_tab(state, tx);
+                return true;
+            }
             let id = state.active_tab_id;
             state.close_tab(id);
             if state.should_close_window {
@@ -206,7 +220,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
 
         // Open scrollback search bar: Ctrl+Shift+F (Linux) or Cmd+F (macOS) (Section 4)
-        if is_shortcut_char(ev, tx, 'f', is_mac, true) {
+        if !state.status_open && is_shortcut_char(ev, tx, 'f', is_mac, true) {
             state.search.open = true;
             if state.search_refresh_pending() {
                 state.refresh_search(false);
@@ -224,6 +238,17 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             state.wake();
             return true;
         }
+    }
+
+    // While viewing the internal status log tab, Escape returns to the active terminal tab and
+    // other keys must never leak into the hidden terminal PTY or tab-scoped modals.
+    if state.status_open {
+        if ev.key == Key::Escape {
+            state.close_status_tab();
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        return false;
     }
 
     // 4. SSH Signature Request modal navigation & actions (scoped strictly to active tab).
@@ -701,7 +726,7 @@ pub fn on_ime(state: &mut AppState, ev: &rune::Ime, tx: &mut Tx) -> bool {
     if state.is_modal_in_grace() {
         return true;
     }
-    if state.active_modal_id() != ActiveModalId::None || tx.text_focused() {
+    if state.status_open || state.active_modal_id() != ActiveModalId::None || tx.text_focused() {
         return false;
     }
     if let rune::Ime::Commit(text) = ev

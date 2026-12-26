@@ -341,9 +341,9 @@ fn populate_live_history(
             if !loaded.commands.is_empty() {
                 let formatted = format_shell_history(shell, &loaded.commands);
                 if let Err(err) = write_history_bytes_exclusive(live_path, &formatted) {
-                    eprintln!(
-                        "fooltty: warning: could not restore shell history for tab {tab_id}: {err}"
-                    );
+                    crate::log::log_warn(format!(
+                        "could not restore shell history for tab {tab_id}: {err}"
+                    ));
                     return None;
                 }
             }
@@ -356,9 +356,9 @@ fn populate_live_history(
         }
         Ok(None) => {}
         Err(err) => {
-            eprintln!(
-                "fooltty: warning: could not decrypt shell history for tab {tab_id}: {err}"
-            );
+            crate::log::log_warn(format!(
+                "could not decrypt shell history for tab {tab_id}: {err}"
+            ));
             return None;
         }
     }
@@ -370,10 +370,10 @@ fn populate_live_history(
             if let Some(src) = global_seed_path
                 && let Err(err) = seed_history_file(src, live_path, MAX_SEED_HISTORY_BYTES)
             {
-                eprintln!(
-                    "fooltty: warning: could not seed shell history for tab {tab_id} from {}: {err}",
+                crate::log::log_warn(format!(
+                    "could not seed shell history for tab {tab_id} from {}: {err}",
                     src.display()
-                );
+                ));
             }
             None
         }
@@ -392,10 +392,10 @@ fn populate_live_history(
                     _ => seed_history_file(src, live_path, MAX_SEED_HISTORY_BYTES),
                 };
                 if let Err(err) = res {
-                    eprintln!(
-                        "fooltty: warning: could not seed shell history for tab {tab_id} from {}: {err}",
+                    crate::log::log_warn(format!(
+                        "could not seed shell history for tab {tab_id} from {}: {err}",
                         src.display()
-                    );
+                    ));
                 }
                 return None;
             }
@@ -404,9 +404,9 @@ fn populate_live_history(
             {
                 let formatted = format_shell_history(shell, &loaded.commands);
                 if let Err(err) = write_history_bytes_exclusive(live_path, &formatted) {
-                    eprintln!(
-                        "fooltty: warning: could not seed shell history for tab {tab_id} from tab {src_id}: {err}"
-                    );
+                    crate::log::log_warn(format!(
+                        "could not seed shell history for tab {tab_id} from tab {src_id}: {err}"
+                    ));
                 }
             }
             None

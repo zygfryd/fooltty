@@ -1163,9 +1163,9 @@ pub fn load_cmdhist_file(
                 // If at least one frame verified cleanly and only a torn trailing frame remains,
                 // keep the verified prefix (power-loss recovery); otherwise fail closed.
                 if expected_seq > 0 {
-                    eprintln!(
-                        "fooltty: warning: ignoring incomplete trailing command history frame for tab {tab_id}: {err}"
-                    );
+                    crate::log::log_warn(format!(
+                        "ignoring incomplete trailing command history frame for tab {tab_id}: {err}"
+                    ));
                     break;
                 }
                 return Err(err);

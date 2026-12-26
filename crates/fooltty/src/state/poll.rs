@@ -41,6 +41,9 @@ impl AppState {
             changed = true;
         }
 
+        if self.poll_status_log() {
+            changed = true;
+        }
         if self.poll_session_restore() {
             changed = true;
         }

@@ -345,7 +345,9 @@ impl Drop for PtySession {
                     let _ = child.wait();
                 })
             {
-                eprintln!("fooltty: warning: could not spawn PTY reaper for pid {pid}: {err}");
+                crate::log::log_warn(format!(
+                    "could not spawn PTY reaper for pid {pid}: {err}"
+                ));
             }
             return;
         }
@@ -366,7 +368,7 @@ impl Drop for PtySession {
                 }
             })
         {
-            eprintln!("fooltty: warning: could not spawn PTY reaper for pid {pid}: {err}");
+            crate::log::log_warn(format!("could not spawn PTY reaper for pid {pid}: {err}"));
         }
     }
 }
@@ -376,7 +378,9 @@ impl Drop for PtySession {
 /// the handoff; valid owned FDs cannot fail here apart from transient `EINTR` (handled below).
 pub fn clear_cloexec_for_exec(fd: RawFd) {
     if let Err(err) = set_cloexec(fd, false) {
-        eprintln!("fooltty: warning: could not clear FD_CLOEXEC for live restart: {err}");
+        crate::log::log_warn(format!(
+            "could not clear FD_CLOEXEC for live restart: {err}"
+        ));
     }
 }
 

@@ -132,11 +132,15 @@ struct TabWriter {
 
 fn note_error(slot: &ErrorSlot, message: impl Into<String>) {
     let message = message.into();
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        eprintln!("fooltty: {message}");
+    let should_log = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.as_deref() != Some(message.as_str());
+        *guard = Some(message.clone());
+        changed
+    };
+    if should_log {
+        crate::log::log_error(message);
     }
-    *guard = Some(message);
 }
 
 fn schedule_retry(tab: &mut TabWriter, slot: &ErrorSlot, message: impl Into<String>) {

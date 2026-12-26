@@ -92,7 +92,7 @@ fn spawn_session_restore(
                 perform_session_restore(job, &tx, &wake, &worker_cancel)
             }))
             .unwrap_or_else(|_| {
-                eprintln!("fooltty: panic during session restore");
+                term_core::log::log_error("panic during session restore");
                 Err("Session restore failed")
             });
             let _ = tx.send(SessionRestoreMsg::Done(result));
@@ -130,7 +130,7 @@ fn perform_session_restore(
             return Err("Session is already open in another window");
         }
         Err(err) => {
-            eprintln!("fooltty: could not acquire session lock: {err}");
+            term_core::log::log_error(format!("could not acquire session lock: {err}"));
             return Err("Could not lock named session");
         }
     };
@@ -138,7 +138,7 @@ fn perform_session_restore(
         return Err("Session restore cancelled");
     }
     if let Err(err) = ensure_or_verify_session_verifier(&state_home, session, &key) {
-        eprintln!("fooltty: {err}");
+        term_core::log::log_error(err);
         return Err("Incorrect password or corrupted scrollback history");
     }
     if cancel.load(Ordering::Relaxed) {
@@ -169,12 +169,14 @@ fn perform_session_restore(
                 return Err("Session restore cancelled");
             }
             if loaded.listing_failed {
-                eprintln!("fooltty: skipped unreadable scrollback directory for tab {tab_id}");
+                term_core::log::log_warn(format!(
+                    "skipped unreadable scrollback directory for tab {tab_id}"
+                ));
             } else if !loaded.failed_chunk_ids.is_empty() {
-                eprintln!(
-                    "fooltty: skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
+                term_core::log::log_warn(format!(
+                    "skipped unreadable scrollback chunks for tab {tab_id}: {:?}",
                     loaded.failed_chunk_ids
-                );
+                ));
             }
             let mut engine = TerminalEngine::new(cols, rows);
             let mut transition = Zeroizing::new(Vec::new());
@@ -239,9 +241,9 @@ fn perform_session_restore(
             let next_chunk_id = match loaded.max_chunk_id.checked_add(1) {
                 Some(next_id) => Some(next_id),
                 None => {
-                    eprintln!(
-                        "fooltty: scrollback chunk id space exhausted for tab {tab_id}"
-                    );
+                    term_core::log::log_warn(format!(
+                        "scrollback chunk id space exhausted for tab {tab_id}"
+                    ));
                     None
                 }
             };
@@ -273,7 +275,9 @@ impl AppState {
             Some(fd) => match unsafe { adopt_inherited_session_lock(fd) } {
                 Ok(lock) => Some(lock),
                 Err(err) => {
-                    eprintln!("fooltty: failed to adopt inherited session lock: {err}");
+                    term_core::log::log_warn(format!(
+                        "failed to adopt inherited session lock: {err}"
+                    ));
                     None
                 }
             },
@@ -288,8 +292,8 @@ impl AppState {
                     self.startup_unlock = None;
                     self.modal_last_id = super::ActiveModalId::None;
                 } else {
-                    eprintln!(
-                        "fooltty: live restart did not inherit the session lock; keeping session locked"
+                    term_core::log::log_warn(
+                        "live restart did not inherit the session lock; keeping session locked",
                     );
                     self.master_key = None;
                     self.startup_unlock = Some(super::StartupUnlockState {
@@ -528,7 +532,7 @@ impl AppState {
                     registrations.push((id, next_chunk_id, transition));
                 }
                 Err(err) => {
-                    eprintln!("fooltty: failed to restore tab {tab_id}: {err}");
+                    term_core::log::log_error(format!("failed to restore tab {tab_id}: {err}"));
                     drop(engine);
                     drop(transition);
                 }
@@ -544,6 +548,7 @@ impl AppState {
                 .unwrap_or(self.tabs[0].id);
             self.sync_pty_dimensions();
         }
+        let restored_count = registrations.len();
         for (tab_id, next_id, transition) in registrations {
             if let Some(next_id) = next_id {
                 self.register_tab_for_persistence(tab_id, Some(next_id), transition);
@@ -552,6 +557,12 @@ impl AppState {
             }
         }
         self.attach_persistence_to_tabs();
+        if let Some(session) = self.session_name.as_deref() {
+            term_core::log::log_info(format!(
+                "unlocked session '{session}' ({restored_count} restored tab(s), {} total)",
+                self.tabs.len()
+            ));
+        }
     }
 
     /// Serialize living sessions into a Linux `memfd_create` state snapshot and prepare FDs
@@ -569,8 +580,8 @@ impl AppState {
         if let Some(writer) = &self.scrollback_writer
             && !writer.sender().flush_sync()
         {
-            eprintln!(
-                "fooltty: warning: failed to flush scrollback before live restart; continuing"
+            term_core::log::log_warn(
+                "failed to flush scrollback before live restart; continuing",
             );
         }
 

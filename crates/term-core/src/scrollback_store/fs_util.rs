@@ -124,10 +124,10 @@ pub(super) fn sync_parent_dir(parent: &Path) -> io::Result<()> {
 
 pub(super) fn sync_parent_dir_or_warn(parent: &Path, path: &Path) {
     if let Err(err) = sync_parent_dir(parent) {
-        eprintln!(
-            "fooltty: warning: published {} but failed to sync parent directory: {err}",
+        crate::log::log_warn(format!(
+            "published {} but failed to sync parent directory: {err}",
             path.display()
-        );
+        ));
     }
 }
 

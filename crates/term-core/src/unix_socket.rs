@@ -123,9 +123,9 @@ impl AcceptThread {
                 (Some(fd), path)
             }
             None => {
-                eprintln!(
-                    "fooltty: warning: {context} accept thread unavailable during live restart"
-                );
+                crate::log::log_warn(format!(
+                    "{context} accept thread unavailable during live restart"
+                ));
                 (None, path)
             }
         }

@@ -436,5 +436,100 @@ fn overlay_scrollbar_hit_zone_omitted_without_history() {
     assert!(rt.find("overlay-scrollbar").is_some());
 }
 
+#[test]
+fn status_tab_button_sits_left_of_new_tab_logs_internal_messages_and_isolates_input() {
+    use term_core::log::LogLevel;
+
+    let mut rt = make_headless_app();
+    assert_eq!(rt.state.tabs.len(), 1);
+    assert!(!rt.state.status_open);
+    assert!(rt.find("status-tab-view").is_none());
+
+    // Button must exist strictly to the left of the `+` new tab button on the same header row.
+    let (status_x, status_y) = rt
+        .find("status-tab-btn")
+        .expect("status-tab-btn must be rendered");
+    let (new_x, new_y) = rt
+        .find("new-tab-btn")
+        .expect("new-tab-btn must be rendered");
+    assert!(
+        status_x < new_x && (status_y - new_y).abs() < 1.0,
+        "status button ({status_x}, {status_y}) must sit left of new-tab button ({new_x}, {new_y})"
+    );
+
+    // Record an internal warning via the shared term-core log hub and poll it into AppState.
+    term_core::log::log_warn("status-ui-test-warning");
+    rt.update(|s, _| {
+        s.poll_background(1.0);
+        s.log_status(LogLevel::Error, "status-ui-test-error");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.status_unread_level, Some(LogLevel::Error));
+
+    // Clicking the status button opens the status tab WITHOUT adding a sidebar tab row.
+    rt.click("status-tab-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open);
+    assert_eq!(rt.state.tabs.len(), 1, "status tab must not create a tab bar entry");
+    assert_eq!(rt.state.status_unread_level, None);
+    assert!(rt.find("status-tab-view").is_some());
+    assert!(rt.find("live-grid").is_none());
+    assert_eq!(
+        rt.state.take_changed_window_title().as_deref(),
+        Some("Status — fooltty")
+    );
+    assert!(
+        rt.tree
+            .iter_nodes()
+            .any(|n| n.text().is_some_and(|t| t.content.contains("status-ui-test-warning"))),
+        "status view must display drained term_core::log messages"
+    );
+    assert!(
+        rt.tree
+            .iter_nodes()
+            .any(|n| n.text().is_some_and(|t| t.content.contains("status-ui-test-error"))),
+        "status view must display error log entries"
+    );
+
+    // Typing while viewing the status tab must NOT leak into the hidden terminal PTY.
+    rt.state.tabs[0].test_pty_writes.borrow_mut().clear();
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.tabs[0].test_pty_writes.borrow().is_empty(),
+        "keys pressed in status tab must not leak to hidden PTY"
+    );
+
+    // Ctrl+Shift+W closes the status tab back to the terminal without closing the shell tab.
+    rt.key(KeyEvent { key: Key::Command('w'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
+    assert_eq!(rt.state.tabs.len(), 1);
+    assert!(rt.find("live-grid").is_some());
+
+    // Reopen via status button, clear log, then close via Escape.
+    rt.click("status-tab-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open);
+    rt.click("status-clear-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_entries.is_empty());
+    assert!(rt.find("status-empty-label").is_some());
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
+    assert!(rt.find("live-grid").is_some());
+
+    // Opening status tab and clicking `+` spawns a new tab and switches back to terminal view.
+    rt.click("status-tab-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.status_open);
+    rt.click("new-tab-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.status_open);
+    assert_eq!(rt.state.tabs.len(), 2);
+}
+
 
 

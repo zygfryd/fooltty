@@ -3,6 +3,7 @@
 pub mod modals;
 pub mod search;
 pub mod sidebar;
+pub mod status;
 pub mod viewport;
 pub mod widgets;
 
@@ -77,6 +78,12 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let (ww, wh) = cx.window_size();
     state.observed_window.set((ww, wh, cx.env().scale));
 
+    let main_pane = if state.status_open {
+        status::status_view(state)
+    } else {
+        viewport::viewport_container(state, cx)
+    };
+
     let mut root = row()
         .key("root")
         .w_full()
@@ -84,7 +91,7 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(BG_BLACK)
         .child(sidebar::sidebar_view(state))
         .child(sidebar::sidebar_resize_divider(state))
-        .child(viewport::viewport_container(state, cx));
+        .child(main_pane);
 
     if let Some(tooltip) = sidebar::tab_hover_tooltip(state) {
         root = root.child(tooltip);

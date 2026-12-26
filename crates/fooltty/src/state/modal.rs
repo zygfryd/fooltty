@@ -150,6 +150,9 @@ impl AppState {
         if self.startup_unlock.is_some() {
             return ActiveModalId::StartupPassword;
         }
+        if self.status_open {
+            return ActiveModalId::None;
+        }
         let Some(tab) = self.active_tab() else {
             return ActiveModalId::None;
         };
@@ -242,7 +245,7 @@ impl AppState {
         unlock.error = None;
         unlock.restore_stage = Some(StartupRestoreStage::Unlocking);
         if let Err(err) = self.start_session_restore(password) {
-            eprintln!("fooltty: failed to start session restore: {err}");
+            term_core::log::log_error(format!("failed to start session restore: {err}"));
             if let Some(unlock) = self.startup_unlock.as_mut() {
                 unlock.restore_stage = None;
                 unlock.error = Some("Failed to start session restore");

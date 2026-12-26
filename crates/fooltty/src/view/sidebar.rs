@@ -73,21 +73,54 @@ pub fn sidebar_view(state: &AppState) -> El {
         header = header.justify_end();
     }
 
+    let (status_fill, status_border, status_icon_color) = if state.status_open {
+        (c.accent_bg, c.accent, c.text_primary)
+    } else {
+        match state.status_unread_level {
+            Some(term_core::log::LogLevel::Error) => (c.danger_bg, c.danger, c.danger),
+            Some(term_core::log::LogLevel::Warn) => (c.tab_hover_bg, c.bell_amber, c.bell_amber),
+            _ => (c.tab_hover_bg, c.sidebar_border, c.text_secondary),
+        }
+    };
+
+    let status_btn = el()
+        .key("status-tab-btn")
+        .size(22.0, 22.0)
+        .radius(4.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(status_fill)
+        .border(1.0, status_border)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.toggle_status_tab();
+            crate::input::sync_focus_for_active_tab(s, tx);
+        })
+        .child(status_icon_el(status_icon_color));
+
+    let new_tab_btn = el()
+        .key("new-tab-btn")
+        .size(22.0, 22.0)
+        .radius(4.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(c.tab_hover_bg)
+        .border(1.0, c.sidebar_border)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if let Ok(new_id) = s.spawn_tab_below_active(None) {
+                tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+                tx.focus(TERMINAL_FOCUS_KEY, false);
+            }
+        })
+        .child(text("+").font(ui_font_bold(14.0)).color(c.text_primary));
+
     let header = header.child(
-        el().key("new-tab-btn")
-            .size(22.0, 22.0)
-            .radius(4.0)
-            .center()
-            .cursor(Cursor::Pointer)
-            .fill(c.tab_hover_bg)
-            .border(1.0, c.sidebar_border)
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if let Ok(new_id) = s.spawn_tab_below_active(None) {
-                    tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
-                    tx.focus(TERMINAL_FOCUS_KEY, false);
-                }
-            })
-            .child(text("+").font(ui_font_bold(14.0)).color(c.text_primary)),
+        row()
+            .key("sidebar-header-actions")
+            .gap(4.0)
+            .items_center()
+            .shrink()
+            .child(status_btn)
+            .child(new_tab_btn),
     );
 
     let mut list = col()
@@ -132,6 +165,14 @@ pub fn sidebar_view(state: &AppState) -> El {
         .child(list)
 }
 
+fn status_icon_el(color: rune::Color) -> El {
+    let shape = Shape::new()
+        .rect([1.5, 2.3, 9.0, 1.4], color)
+        .rect([1.5, 5.3, 6.5, 1.4], color)
+        .rect([1.5, 8.3, 8.0, 1.4], color);
+    el().key("status-tab-icon").size(12.0, 12.0).shape(shape)
+}
+
 fn drop_indicator(key: String) -> El {
     let c = chrome();
     el().key(key).w_full().h(2.0).radius(1.0).fill(c.accent)
@@ -139,7 +180,7 @@ fn drop_indicator(key: String) -> El {
 
 fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) -> El {
     let tab_id = tab.id;
-    let is_active = state.active_tab_id == tab_id;
+    let is_active = !state.status_open && state.active_tab_id == tab_id;
     let is_hovered = state.hovered_tab_id == Some(tab_id);
     let is_dragging = state.dragging_tab_id == Some(tab_id);
     let title_str = tab.display_title();

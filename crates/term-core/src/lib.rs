@@ -5,6 +5,7 @@ pub mod askpass;
 mod conn_limit;
 pub mod key_encode;
 pub mod live_restart;
+pub mod log;
 pub mod process_info;
 pub mod scrollback_store;
 pub mod scrollback_writer;
