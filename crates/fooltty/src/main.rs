@@ -14,7 +14,7 @@ mod ui_tests;
 
 use std::sync::Mutex;
 
-use rune::{AppSpec, Tx, Waker};
+use rune::{AppSpec, QuitReason, QuitResponse, Tx, Waker};
 use term_core::askpass::run_askpass_helper;
 use term_core::live_restart::LiveRestartState;
 
@@ -95,6 +95,24 @@ pub(crate) fn on_focus(state: &mut AppState, focused: bool, tx: &mut Tx) {
     }
 }
 
+pub(crate) fn on_quit_request(
+    state: &mut AppState,
+    reason: QuitReason,
+    tx: &mut Tx,
+) -> QuitResponse {
+    if reason == QuitReason::SessionEnd
+        || state.is_startup_locked()
+        || state.tabs.is_empty()
+        || state.should_close_window
+        || state.pending_live_restart
+    {
+        return QuitResponse::Quit;
+    }
+    state.open_close_confirm();
+    sync_focus_for_active_tab(state, tx);
+    QuitResponse::Defer
+}
+
 fn app_id_for_session(session: Option<&str>) -> String {
     match session.map(str::trim).filter(|s| !s.is_empty()) {
         Some(session) => format!("fooltty.{session}"),
@@ -139,6 +157,7 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
         .on_key_up_capture(on_key_up_capture)
         .on_ime(on_ime)
         .on_focus(on_focus)
+        .on_quit_request_with_reason(on_quit_request)
         .run();
 }
 

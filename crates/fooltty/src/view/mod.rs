@@ -102,6 +102,9 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(startup) = modals::startup_password_overlay(state) {
         root = root.child(startup);
     }
+    if let Some(close_confirm) = modals::close_confirm_overlay(state) {
+        root = root.child(close_confirm);
+    }
     root
 }
 

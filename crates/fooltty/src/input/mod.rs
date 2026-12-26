@@ -12,7 +12,10 @@ use crate::state::{ActiveModalId, AppState, SecureModalFocus, StartupModalFocus}
 mod modals;
 mod pointer;
 
-use modals::{handle_secure_modal_key, handle_ssh_modal_key, handle_startup_password_key};
+use modals::{
+    handle_close_confirm_key, handle_secure_modal_key, handle_ssh_modal_key,
+    handle_startup_password_key,
+};
 use pointer::paste_into_active_tab;
 pub use pointer::{
     on_terminal_drag, on_terminal_middle_press, on_terminal_pointer_move,
@@ -54,6 +57,12 @@ pub fn sync_focus_for_active_tab(state: &AppState, tx: &mut Tx) {
             tx.focused(),
             Some(STARTUP_PASSWORD_KEY | STARTUP_CONFIRM_PASSWORD_KEY)
         ) {
+            tx.blur();
+        }
+        return;
+    }
+    if state.close_confirm.is_some() {
+        if tx.focused().is_some() {
             tx.blur();
         }
         return;
@@ -168,6 +177,11 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if state.is_modal_in_grace() {
         sync_focus_for_active_tab(state, tx);
         return true;
+    }
+
+    // Window-wide close confirmation modal blocks global shortcuts and terminal input.
+    if state.close_confirm.is_some() {
+        return handle_close_confirm_key(state, ev, tx);
     }
 
     let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);

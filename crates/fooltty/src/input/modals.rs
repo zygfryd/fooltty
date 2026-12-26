@@ -3,7 +3,9 @@
 use rune::{Key, KeyEvent, Tx};
 use ssh_agent::RememberDuration;
 
-use crate::state::{AppState, SecureModalFocus, SshModalFocus, StartupModalFocus};
+use crate::state::{
+    AppState, CloseConfirmFocus, SecureModalFocus, SshModalFocus, StartupModalFocus,
+};
 
 use super::{
     SECURE_INPUT_KEY, STARTUP_CONFIRM_PASSWORD_KEY, STARTUP_PASSWORD_KEY,
@@ -332,5 +334,61 @@ fn activate_secure_focus(state: &mut AppState, tx: &mut Tx, focus: SecureModalFo
             state.submit_secure_input();
             sync_focus_for_active_tab(state, tx);
         }
+    }
+}
+
+/// Keyboard navigation & activation inside the window close confirmation modal:
+/// - `Esc`: cancels closing the window and returns to the active view
+/// - `Tab` / `Shift+Tab` / `Left` / `Right` / `Up` / `Down`: toggles Cancel <-> Close Window
+/// - `Enter` / `Space`: activates the currently focused button (defaults safely to Cancel)
+/// - All other keys are swallowed so nothing leaks to hidden terminals or shortcuts.
+pub(super) fn handle_close_confirm_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(focus) = state.close_confirm else {
+        return false;
+    };
+    let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd;
+    match &ev.key {
+        Key::Escape => {
+            state.cancel_close_confirm(tx);
+            sync_focus_for_active_tab(state, tx);
+            true
+        }
+        Key::Tab if plain => {
+            state.close_confirm = Some(focus.cycle(if ev.mods.shift { -1 } else { 1 }));
+            true
+        }
+        Key::Left | Key::Up if plain => {
+            state.close_confirm = Some(CloseConfirmFocus::CancelButton);
+            true
+        }
+        Key::Right | Key::Down if plain => {
+            state.close_confirm = Some(CloseConfirmFocus::CloseButton);
+            true
+        }
+        Key::Enter if plain => {
+            match focus {
+                CloseConfirmFocus::CancelButton => {
+                    state.cancel_close_confirm(tx);
+                    sync_focus_for_active_tab(state, tx);
+                }
+                CloseConfirmFocus::CloseButton => {
+                    state.confirm_close_window(tx);
+                }
+            }
+            true
+        }
+        Key::Text(s) if plain && s == " " => {
+            match focus {
+                CloseConfirmFocus::CancelButton => {
+                    state.cancel_close_confirm(tx);
+                    sync_focus_for_active_tab(state, tx);
+                }
+                CloseConfirmFocus::CloseButton => {
+                    state.confirm_close_window(tx);
+                }
+            }
+            true
+        }
+        _ => true,
     }
 }

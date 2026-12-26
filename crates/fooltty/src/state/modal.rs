@@ -13,9 +13,28 @@ pub enum ActiveModalId {
     #[default]
     None,
     StartupPassword,
+    CloseConfirm,
     SshSign { tab_id: u64, req_id: u64 },
     Askpass { tab_id: u64, req_id: u64 },
     Termios { tab_id: u64 },
+}
+
+/// Focused interactive button inside the window close confirmation modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseConfirmFocus {
+    #[default]
+    CancelButton,
+    CloseButton,
+}
+
+impl CloseConfirmFocus {
+    const ORDER: [Self; 2] = [Self::CancelButton, Self::CloseButton];
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ORDER.len() as isize) as usize;
+        Self::ORDER[next]
+    }
 }
 
 /// Focused interactive widget inside the startup password modal.
@@ -145,10 +164,13 @@ impl AppState {
         self.startup_unlock.is_some()
     }
 
-    /// Identity of the highest-priority modal overlay currently visible on the active tab.
+    /// Identity of the highest-priority modal overlay currently visible.
     pub fn active_modal_id(&self) -> ActiveModalId {
         if self.startup_unlock.is_some() {
             return ActiveModalId::StartupPassword;
+        }
+        if self.close_confirm.is_some() {
+            return ActiveModalId::CloseConfirm;
         }
         if self.status_open {
             return ActiveModalId::None;
@@ -165,6 +187,29 @@ impl AppState {
         } else {
             ActiveModalId::None
         }
+    }
+
+    /// Open the window close confirmation modal (defaults focus to Cancel and arms the input grace guard).
+    pub fn open_close_confirm(&mut self) {
+        if self.close_confirm.is_none() {
+            self.close_confirm = Some(CloseConfirmFocus::CancelButton);
+        }
+        self.context_menu = None;
+        self.sync_modal_transition();
+    }
+
+    /// Dismiss the window close confirmation modal and cancel any pending OS quit request.
+    pub fn cancel_close_confirm(&mut self, tx: &mut Tx) {
+        self.close_confirm = None;
+        self.sync_modal_transition();
+        tx.cancel_quit();
+    }
+
+    /// Confirm closing the window and exit the application cleanly.
+    pub fn confirm_close_window(&mut self, tx: &mut Tx) {
+        self.close_confirm = None;
+        self.should_close_window = true;
+        tx.quit();
     }
 
     /// True while a freshly opened modal is within its 0.5-second input grace period.

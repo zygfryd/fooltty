@@ -13,7 +13,9 @@ use crate::input::{
     SECURE_INPUT_KEY, STARTUP_CONFIRM_PASSWORD_KEY, STARTUP_PASSWORD_KEY,
     sync_focus_for_active_tab,
 };
-use crate::state::{AppState, SecureModalFocus, SshModalFocus, StartupModalFocus};
+use crate::state::{
+    AppState, CloseConfirmFocus, SecureModalFocus, SshModalFocus, StartupModalFocus,
+};
 use crate::view::widgets::{
     ModalButtonKind, modal_backdrop, modal_button, modal_status_badge, modal_toggle_button,
     spinner_el,
@@ -565,6 +567,88 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     );
 
     Some(modal_backdrop("startup-password-backdrop", 220, card))
+}
+
+/// Centered window-level close confirmation modal shown when closing the window or quitting
+/// interactively while one or more terminal tabs are open.
+pub fn close_confirm_overlay(state: &AppState) -> Option<El> {
+    let focus = state.close_confirm?;
+    let c = chrome();
+    let in_grace = state.is_modal_in_grace();
+    let tab_count = state.tabs.len();
+    let tabs_label = if tab_count == 1 {
+        "1 open tab".to_string()
+    } else {
+        format!("{tab_count} open tabs")
+    };
+
+    let body = match state.session_name.as_deref() {
+        Some(session) => format!(
+            "Close session \"{session}\" with {tabs_label}? Running processes will be terminated; scrollback and command history will be saved."
+        ),
+        None => format!(
+            "Close window with {tabs_label}? Running processes will be terminated."
+        ),
+    };
+
+    let status_el = modal_status_badge(&c, in_grace, 0, None);
+    let title_row = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .child(text("Close Window?").font(ui_font_bold(14.5)).color(c.danger))
+        .child(status_el);
+
+    let cancel_btn = modal_button(
+        "close-confirm-cancel",
+        "Cancel (Esc)",
+        ModalButtonKind::Primary,
+        !in_grace && focus == CloseConfirmFocus::CancelButton,
+        in_grace,
+        |s, tx| {
+            s.cancel_close_confirm(tx);
+            sync_focus_for_active_tab(s, tx);
+        },
+    );
+
+    let close_btn = modal_button(
+        "close-confirm-ok",
+        "Close Window",
+        ModalButtonKind::Danger,
+        !in_grace && focus == CloseConfirmFocus::CloseButton,
+        in_grace,
+        |s, tx| {
+            s.confirm_close_window(tx);
+        },
+    );
+
+    let card = col()
+        .key("close-confirm-card")
+        .w(420.0)
+        .px(18.0)
+        .py(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(c.panel_bg)
+        .border(1.0, c.danger)
+        .child(title_row)
+        .child(
+            text(body)
+                .key("close-confirm-body")
+                .font(ui_font(12.0))
+                .color(c.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(cancel_btn)
+                .child(close_btn),
+        );
+
+    Some(modal_backdrop("close-confirm-backdrop", 190, card))
 }
 
 fn modal_text_input(

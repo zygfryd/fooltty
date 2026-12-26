@@ -413,3 +413,126 @@ fn askpass_fifo_queue_displays_count_and_advances_with_fresh_grace_period() {
     assert!(rt.find("secure-input-card").is_none());
 }
 
+#[test]
+fn window_close_confirmation_prompts_guards_input_and_respects_session_end() {
+    use crate::state::CloseConfirmFocus;
+    use rune::{QuitReason, QuitResponse};
+
+    let mut rt = make_headless_app();
+    // Spawn a second tab so the prompt reports 2 open tabs.
+    rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tabs.len(), 2);
+
+    // Interactive quit/close request defers closing and opens the confirmation modal.
+    rt.update(|s, tx| {
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::User, tx),
+            QuitResponse::Defer
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, Some(CloseConfirmFocus::CancelButton));
+    assert!(rt.find("close-confirm-card").is_some());
+    assert!(rt.state.is_modal_in_grace());
+    assert!(rt.find("modal-grace-badge").is_some());
+    assert!(!rt.state.should_close_window);
+
+    // A second interactive quit/close request while the prompt is open stays deferred.
+    rt.update(|s, tx| {
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::User, tx),
+            QuitResponse::Defer
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.close_confirm.is_some());
+    assert!(!rt.state.should_close_window);
+
+    // During the 0.5s grace period, Esc, Tab, Enter, shortcuts, and typing are all blocked.
+    rt.state.tabs[0].test_pty_writes.borrow_mut().clear();
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CTRL | Mods::SHIFT });
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, Some(CloseConfirmFocus::CancelButton));
+    assert_eq!(rt.state.tabs.len(), 2, "close confirmation must block Ctrl+Shift+T");
+    assert!(
+        rt.state.tabs[0].test_pty_writes.borrow().is_empty(),
+        "keys while close confirmation is open must not leak to PTY"
+    );
+
+    // After grace: default focus is Cancel, so plain Enter cancels without closing.
+    advance_past_modal_grace(&mut rt);
+    assert!(!rt.state.is_modal_in_grace());
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, None);
+    assert!(rt.find("close-confirm-card").is_none());
+    assert!(!rt.state.should_close_window);
+
+    // Works over the Status tab too; Esc cancels cleanly.
+    rt.update(|s, tx| {
+        s.open_status_tab();
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::User, tx),
+            QuitResponse::Defer
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("close-confirm-card").is_some());
+    advance_past_modal_grace(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, None);
+    assert!(!rt.state.should_close_window);
+
+    // Tab/Right focuses Close Window; Enter confirms close.
+    rt.update(|s, tx| {
+        s.close_status_tab();
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::User, tx),
+            QuitResponse::Defer
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    advance_past_modal_grace(&mut rt);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, Some(CloseConfirmFocus::CloseButton));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.close_confirm, None);
+    assert!(rt.state.should_close_window);
+
+    // OS logout/shutdown (SessionEnd) and startup-locked states must bypass confirmation.
+    let mut rt2 = make_headless_app();
+    rt2.update(|s, tx| {
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::SessionEnd, tx),
+            QuitResponse::Quit
+        );
+        assert_eq!(s.close_confirm, None);
+    });
+
+    let mut spec = AppSpec::new(
+        "fooltty-close-confirm-locked",
+        (1000.0, 640.0),
+        || AppState::new_headless_session(80, 24, "work"),
+        root_view,
+    );
+    spec.fonts = BUNDLED_FONTS;
+    spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+    let mut locked_rt = App::new(spec).headless_runtime((1000.0, 640.0), Env::new(true, 1.0));
+    locked_rt.frame(0.0);
+    assert!(locked_rt.state.is_startup_locked());
+    locked_rt.update(|s, tx| {
+        assert_eq!(
+            crate::on_quit_request(s, QuitReason::User, tx),
+            QuitResponse::Quit
+        );
+        assert_eq!(s.close_confirm, None);
+    });
+}

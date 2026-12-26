@@ -26,8 +26,8 @@ use term_core::terminal::{GridPos, SelectionKind, TerminalEngine};
 
 use crate::fonts::CellMetrics;
 pub use modal::{
-    ActiveModalId, SecureModalFocus, SshModalFocus, StartupModalFocus, StartupRestoreStage,
-    StartupUnlockState,
+    ActiveModalId, CloseConfirmFocus, SecureModalFocus, SshModalFocus, StartupModalFocus,
+    StartupRestoreStage, StartupUnlockState,
 };
 pub use search::SearchUi;
 pub use tab::TabState;
@@ -126,6 +126,8 @@ pub struct AppState {
     // Startup password / in-memory master key (never serialized or written to disk)
     pub master_key: Option<MasterKey>,
     pub startup_unlock: Option<StartupUnlockState>,
+    /// Window close confirmation dialog (shown on OS window close / Quit when tabs are open).
+    pub close_confirm: Option<CloseConfirmFocus>,
 
     // Status tab (internal message log, accessible via sidebar header button)
     pub status_open: bool,
@@ -239,6 +241,7 @@ impl AppState {
             waker: None,
             master_key: None,
             startup_unlock: None,
+            close_confirm: None,
             scrollback_writer: None,
             session_lock: None,
             session_restore: None,
