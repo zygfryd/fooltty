@@ -4,7 +4,7 @@
 //! - Clickable `Aa` (Left Alt+C) match-case and `.*` (Left Alt+X) regex toggles
 //! - Inline invalid-regex indicator (never crashes)
 
-use rune::{Cursor, El, Tx, el, row, text, text_input};
+use rune::{Align, Cursor, El, Tx, el, row, text, text_input};
 
 use crate::input::{SEARCH_INPUT_KEY, TERMINAL_FOCUS_KEY};
 use crate::state::AppState;
@@ -16,9 +16,11 @@ pub fn search_bar_overlay(state: &AppState) -> El {
     let field = text_input(&state.search.edit, ui_font(12.5))
         .key(SEARCH_INPUT_KEY)
         .label("Search scrollback")
+        .single_line()
         .w(210.0)
         .h(26.0)
         .px(7.0)
+        .align_y(Align::Center)
         .radius(4.0)
         .fill(c.input_bg)
         .border(

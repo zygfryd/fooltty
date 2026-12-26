@@ -6,7 +6,7 @@
 //! Both overlays enforce a 0.5-second input grace period upon opening/focus-stealing and
 //! render clear keyboard focus rings for `Tab`/`Shift+Tab`/arrow navigation.
 
-use rune::{Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
 use ssh_agent::RememberDuration;
 
 use crate::input::{
@@ -582,6 +582,7 @@ fn modal_text_input(
         .single_line()
         .h(32.0)
         .px(10.0)
+        .align_y(Align::Center)
         .radius(5.0)
         .fill(c.input_bg)
         .border(

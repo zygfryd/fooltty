@@ -385,4 +385,232 @@ fn split_scrollback_and_memoized_sidebar_minimize_reshapes() {
     );
 }
 
+fn write_bgra_crop_as_png(
+    path: &str,
+    bgra: &[u8],
+    (full_w, full_h): (u32, u32),
+    [x0, y0, w, h]: [u32; 4],
+) {
+    let x0 = x0.min(full_w.saturating_sub(1));
+    let y0 = y0.min(full_h.saturating_sub(1));
+    let w = w.min(full_w - x0).max(1);
+    let h = h.min(full_h - y0).max(1);
+    let mut cropped = Vec::with_capacity((w * h * 4) as usize);
+    let stride = (full_w as usize) * 4;
+    for y in y0..(y0 + h) {
+        let row_start = (y as usize) * stride + (x0 as usize) * 4;
+        cropped.extend_from_slice(&bgra[row_start..row_start + (w as usize) * 4]);
+    }
+    write_bgra_as_png(path, &cropped, w, h);
+}
 
+fn measure_vertical_glyph_center_delta(
+    bgra: &[u8],
+    px_w: u32,
+    px_h: u32,
+    rect: [f32; 4],
+    scale: f32,
+) -> (f32, f32, f32) {
+    // Sample inside the border (3 logical pt inset top/bottom, 4 logical pt left/right).
+    let border_inset = (3.0 * scale).round() as u32;
+    let horiz_inset = (4.0 * scale).round() as u32;
+    let x0 = ((rect[0] * scale).round() as u32 + horiz_inset).min(px_w.saturating_sub(1));
+    let x1 = (((rect[0] + rect[2]) * scale).round() as u32)
+        .saturating_sub(horiz_inset)
+        .min(px_w);
+    let y0 = ((rect[1] * scale).round() as u32 + border_inset).min(px_h.saturating_sub(1));
+    let y1 = (((rect[1] + rect[3]) * scale).round() as u32)
+        .saturating_sub(border_inset)
+        .min(px_h);
+
+    // Reference background color from bottom-right interior pixel (far from left-aligned text).
+    let bg_off = ((y1.saturating_sub(1) * px_w + x1.saturating_sub(1)) * 4) as usize;
+    let bg = [bgra[bg_off], bgra[bg_off + 1], bgra[bg_off + 2]];
+
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = ((y * px_w + x) * 4) as usize;
+            let diff = bgra[o].abs_diff(bg[0]) as u32
+                + bgra[o + 1].abs_diff(bg[1]) as u32
+                + bgra[o + 2].abs_diff(bg[2]) as u32;
+            if diff > 36 {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(min_y <= max_y, "expected painted text/caret pixels inside input rect {rect:?}");
+    let box_center_y = (rect[1] + rect[3] * 0.5) * scale;
+    let content_center_y = (min_y as f32 + max_y as f32) * 0.5;
+    let top_gap = (min_y as f32 - rect[1] * scale) / scale;
+    let bottom_gap = ((rect[1] + rect[3]) * scale - max_y as f32) / scale;
+    let center_offset_pt = (content_center_y - box_center_y) / scale;
+    (top_gap, bottom_gap, center_offset_pt)
+}
+
+#[test]
+fn text_inputs_vertically_center_text_and_caret() {
+    use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+
+    const SCALE: f32 = 2.0;
+    const WW: f32 = 1000.0;
+    const WH: f32 = 640.0;
+    let scale = SCALE;
+    let (ww, wh) = (WW, WH);
+    let (px_w, px_h) = ((ww * scale) as u32, (wh * scale) as u32);
+
+    let render = |rt: &Runtime<AppState>| -> Vec<u8> {
+        let mut buf = vec![0u8; (px_w * px_h * 4) as usize];
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (px_w, px_h), [0.0; 4]);
+        CpuPainter::new(1)
+            .paint(&scene, &mut Target::new(&mut buf, px_w, px_h))
+            .unwrap();
+        buf
+    };
+
+    // 1. Search bar text input
+    let mut spec = AppSpec::new(
+        "fooltty-search-input-align",
+        (WW, WH),
+        || {
+            let mut state = AppState::new_headless_unlocked(80, 24);
+            state.window_size = (WW, WH);
+            state.scale = SCALE;
+            state.observed_window.set((WW, WH, SCALE));
+            state
+        },
+        root_view,
+    );
+    spec.fonts = BUNDLED_FONTS;
+    spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+    spec.on_key = Some(on_modifier_key);
+    let mut rt = App::new(spec)
+        .modifier_keys()
+        .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture)
+        .on_ime(on_ime)
+        .on_focus(on_focus)
+        .headless_runtime((ww, wh), Env::new(true, scale));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.tabs[0].engine.feed(b"user@host:~/fooltty $ cargo test\r\n");
+        s.search.open = true;
+        s.search.edit = rune::TextEdit::new("fooltty");
+        s.refresh_search(false);
+        tx.focus(crate::input::SEARCH_INPUT_KEY, false);
+    });
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let search_buf = render(&rt);
+    let search_els = rt.elements();
+    let search_bar_rect = search_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("search-bar"))
+        .expect("search-bar")
+        .rect;
+    let search_input_rect = search_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some(crate::input::SEARCH_INPUT_KEY))
+        .expect("search-input")
+        .rect;
+    if let Ok(path) = std::env::var("FOOLTTY_DUMP_SEARCH_INPUT_PNG") {
+        let pad = 16.0_f32;
+        write_bgra_crop_as_png(
+            &path,
+            &search_buf,
+            (px_w, px_h),
+            [
+                ((search_bar_rect[0] - pad).max(0.0) * scale) as u32,
+                ((search_bar_rect[1] - pad).max(0.0) * scale) as u32,
+                ((search_bar_rect[2] + pad * 2.0) * scale) as u32,
+                ((search_bar_rect[3] + pad * 2.0) * scale) as u32,
+            ],
+        );
+    }
+
+    // 2. Modal text inputs (startup password prompt: filled + focused top field, placeholder bottom field)
+    let mut modal_spec = AppSpec::new(
+        "fooltty-modal-input-align",
+        (WW, WH),
+        || {
+            let mut state = AppState::new_headless_session(80, 24, "work");
+            state.startup_unlock.as_mut().unwrap().requires_confirmation = true;
+            state.startup_unlock.as_mut().unwrap().show_plain = true;
+            state.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("MyPassword123");
+            state.window_size = (WW, WH);
+            state.scale = SCALE;
+            state.observed_window.set((WW, WH, SCALE));
+            state
+        },
+        root_view,
+    );
+    modal_spec.fonts = BUNDLED_FONTS;
+    modal_spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+    modal_spec.on_key = Some(on_modifier_key);
+    let mut modal_rt = App::new(modal_spec)
+        .modifier_keys()
+        .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up_capture)
+        .on_ime(on_ime)
+        .on_focus(on_focus)
+        .headless_runtime((ww, wh), Env::new(true, scale));
+    modal_rt.frame(0.0);
+    advance_past_modal_grace(&mut modal_rt);
+    for _ in 0..8 {
+        modal_rt.frame(1.0 / 60.0);
+    }
+    let modal_buf = render(&modal_rt);
+    let modal_els = modal_rt.elements();
+    let card_rect = modal_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("startup-password-card"))
+        .expect("startup-password-card")
+        .rect;
+    let pw_rect = modal_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some(crate::input::STARTUP_PASSWORD_KEY))
+        .expect("startup-password-input")
+        .rect;
+    let confirm_rect = modal_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some(crate::input::STARTUP_CONFIRM_PASSWORD_KEY))
+        .expect("startup-confirm-password-input")
+        .rect;
+    if let Ok(path) = std::env::var("FOOLTTY_DUMP_MODAL_INPUT_PNG") {
+        let pad = 20.0_f32;
+        write_bgra_crop_as_png(
+            &path,
+            &modal_buf,
+            (px_w, px_h),
+            [
+                ((card_rect[0] - pad).max(0.0) * scale) as u32,
+                ((card_rect[1] - pad).max(0.0) * scale) as u32,
+                ((card_rect[2] + pad * 2.0) * scale) as u32,
+                ((card_rect[3] + pad * 2.0) * scale) as u32,
+            ],
+        );
+    }
+
+    let (s_top, s_bot, s_off) =
+        measure_vertical_glyph_center_delta(&search_buf, px_w, px_h, search_input_rect, scale);
+    let (p_top, p_bot, p_off) =
+        measure_vertical_glyph_center_delta(&modal_buf, px_w, px_h, pw_rect, scale);
+    let (c_top, c_bot, c_off) =
+        measure_vertical_glyph_center_delta(&modal_buf, px_w, px_h, confirm_rect, scale);
+
+    assert!(
+        s_off.abs() <= 2.0,
+        "search input text must be vertically centered (top_gap={s_top:.2}, bottom_gap={s_bot:.2}, offset={s_off:.2}pt)"
+    );
+    assert!(
+        p_off.abs() <= 2.0,
+        "modal password input text must be vertically centered (top_gap={p_top:.2}, bottom_gap={p_bot:.2}, offset={p_off:.2}pt)"
+    );
+    assert!(
+        c_off.abs() <= 2.0,
+        "modal confirm placeholder must be vertically centered (top_gap={c_top:.2}, bottom_gap={c_bot:.2}, offset={c_off:.2}pt)"
+    );
+}
