@@ -161,6 +161,55 @@ fn vt_snapshot_roundtrip_preserves_scrollback_modes_cursor_and_alt_screen_primar
 }
 
 #[test]
+fn vt_snapshot_roundtrip_preserves_primary_cursor_under_alt_screen() {
+    // 1. Primary screen with no scrollback and cursor mid-screen (row 2, col 11).
+    let mut engine = TerminalEngine::new(40, 10);
+    engine.feed(b"first line\r\nsecond line\r\n$ vim notes");
+    let (orig_col, orig_row, _, _) = engine.cursor();
+    assert_eq!((orig_col, orig_row), (11, 2));
+
+    engine.feed(b"\x1b[?1049h\x1b[5;8HALT_TUI");
+    let (alt_col, alt_row, _, _) = engine.cursor();
+    assert_eq!((alt_col, alt_row), (14, 4));
+
+    let snap = engine.export_vt_snapshot();
+    let mut restored = TerminalEngine::new(40, 10);
+    restored.restore_vt_snapshot(&snap);
+    assert!(restored.is_alt_screen());
+    let (r_alt_col, r_alt_row, _, _) = restored.cursor();
+    assert_eq!((r_alt_col, r_alt_row), (14, 4));
+
+    restored.feed(b"\x1b[?1049l");
+    assert!(!restored.is_alt_screen());
+    let (r_pri_col, r_pri_row, _, _) = restored.cursor();
+    assert_eq!((r_pri_col, r_pri_row), (11, 2));
+    assert_eq!(restored.history_size(), 0);
+
+    // 2. Primary screen with scrollback and cursor repositioned to (row 3, col 17).
+    let mut engine2 = TerminalEngine::new(40, 6);
+    for i in 0..12 {
+        engine2.feed(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    engine2.feed(b"\x1b[4;18H");
+    let (orig_col2, orig_row2, _, _) = engine2.cursor();
+    assert_eq!((orig_col2, orig_row2), (17, 3));
+    let orig_hist = engine2.history_size();
+    assert!(orig_hist >= 6);
+
+    engine2.feed(b"\x1b[?1049h\x1b[2;3HEDITOR");
+    let snap2 = engine2.export_vt_snapshot();
+    let mut restored2 = TerminalEngine::new(40, 6);
+    restored2.restore_vt_snapshot(&snap2);
+    assert!(restored2.is_alt_screen());
+
+    restored2.feed(b"\x1b[?1049l");
+    assert!(!restored2.is_alt_screen());
+    let (r_pri_col2, r_pri_row2, _, _) = restored2.cursor();
+    assert_eq!((r_pri_col2, r_pri_row2), (17, 3));
+    assert_eq!(restored2.history_size(), orig_hist);
+}
+
+#[test]
 fn osc7_scanner_fast_path_handles_plain_text_splits_bel_and_st() {
     let mut scanner = Osc7Scanner::default();
     assert_eq!(scanner.feed(b"plain text without any escape bytes"), None);

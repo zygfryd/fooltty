@@ -1167,9 +1167,15 @@ impl TerminalEngine {
             let mut alt_replay = Vec::with_capacity(8_192);
             write_grid_as_vt_replay(&mut alt_replay, self.term.grid(), &self.palette);
             self.term.swap_alt();
+            let primary_pt = self.term.grid().cursor.point;
+            let primary_row = (primary_pt.line.0.max(0) as u16).min(rows.saturating_sub(1)) + 1;
+            let primary_col = (primary_pt.column.0 as u16).min(cols.saturating_sub(1)) + 1;
             write_grid_as_vt_replay(&mut vt_replay, self.term.grid(), &self.palette);
             self.term.swap_alt();
-            vt_replay.extend_from_slice(b"\x1b[0m\x1b[?1049h\x1b[H");
+            let _ = std::io::Write::write_fmt(
+                &mut vt_replay,
+                format_args!("\x1b[0m\x1b[{primary_row};{primary_col}H\x1b[?1049h\x1b[H"),
+            );
             vt_replay.extend_from_slice(&alt_replay);
         }
         write_vt_trailer(&mut vt_replay, cols, rows, cx, cy, cursor_shape, mode_bits);
