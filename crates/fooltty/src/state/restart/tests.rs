@@ -155,3 +155,90 @@ fn live_restart_fails_closed_without_inherited_session_lock() {
         Some("Session lock was not inherited from the previous process")
     );
 }
+
+#[test]
+fn session_restore_finalizes_osc133_command_for_alt_and_primary_screens() {
+    use term_core::scrollback_store::{SessionTabOrder, ensure_or_verify_session_verifier};
+    use term_core::scrollback_writer::ScrollbackWriter;
+    use term_core::terminal::GridPos;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-osc133-alt-restore-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "osc133-alt";
+    let key = MasterKey::derive("pw");
+    ensure_or_verify_session_verifier(&base, session, &key).expect("init session verifier");
+
+    // Tab 1: command launched an alt-screen TUI and session exited while still in alt screen.
+    let tab1_bytes = concat!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07less notes.txt\r\n",
+        "\x1b]133;C\x07pre-tui-line\r\n",
+        "\x1b[?1049h\x1b[HALT_SCREEN_FRAME_CONTENT",
+    );
+    // Tab 2: normal primary-screen command still running when session exited.
+    let tab2_bytes = concat!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07tail -f app.log\r\n",
+        "\x1b]133;C\x07line-one\r\nline-two\r\n",
+    );
+
+    let mut writer = ScrollbackWriter::new().expect("scrollback writer");
+    let sender = writer.sender();
+    sender.register(base.clone(), session, 1, &key, None, Zeroizing::new(Vec::new()));
+    sender.append_owned(session, 1, Zeroizing::new(tab1_bytes.as_bytes().to_vec()));
+    sender.register(base.clone(), session, 2, &key, None, Zeroizing::new(Vec::new()));
+    sender.append_owned(session, 2, Zeroizing::new(tab2_bytes.as_bytes().to_vec()));
+    sender.save_tab_order(
+        base.clone(),
+        session,
+        SessionTabOrder {
+            tab_ids: vec![1, 2],
+            active_tab_id: Some(1),
+        },
+    );
+    writer.shutdown();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, _rx) = mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let mut restored = perform_session_restore(
+        SessionRestoreJob {
+            session: session.to_string(),
+            state_home: base.clone(),
+            restore_existing_tabs: true,
+            password: Zeroizing::new("pw".to_string()),
+            cols: 80,
+            rows: 10,
+        },
+        &tx,
+        &wake,
+        &cancel,
+    )
+    .expect("session restore succeeds");
+
+    assert_eq!(restored.tabs.len(), 2);
+
+    // Tab 1: alt-screen text is preserved on the visible screen, while the prior command block
+    // was scrolled into scrollback and finalized BEFORE the alt-screen snapshot and new shell text.
+    let mut tab1 = restored.tabs.remove(0).engine;
+    assert!(!tab1.is_alt_screen());
+    let _ = tab1.feed(b"POST_RESTORE_SHELL_TEXT\r\n");
+    let tab1_prompt = tab1.next_prompt_line(i32::MIN).expect("tab 1 prompt");
+    let p1 = GridPos::new(tab1_prompt, 0);
+    assert_eq!(tab1.command_text_at(p1).as_deref(), Some("less notes.txt"));
+    let out1 = tab1.output_text_at(p1).unwrap_or_default();
+    assert_eq!(out1, "pre-tui-line");
+    assert!(!out1.contains("ALT_SCREEN_FRAME_CONTENT"));
+    assert!(!out1.contains("POST_RESTORE_SHELL_TEXT"));
+
+    // Tab 2: primary-screen open command finalized at its true output end (not truncated to line 0).
+    let mut tab2 = restored.tabs.remove(0).engine;
+    let _ = tab2.feed(b"NEW_SHELL_OUTPUT\r\n");
+    let tab2_prompt = tab2.next_prompt_line(i32::MIN).expect("tab 2 prompt");
+    let p2 = GridPos::new(tab2_prompt, 0);
+    assert_eq!(tab2.command_text_at(p2).as_deref(), Some("tail -f app.log"));
+    assert_eq!(tab2.output_text_at(p2).as_deref(), Some("line-one\nline-two"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
