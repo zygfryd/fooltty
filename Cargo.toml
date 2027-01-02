@@ -18,7 +18,7 @@ hmac = "0.13"
 zstd = "0.14"
 hkdf = "0.13"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-alacritty_terminal = "0.26"
+alacritty_terminal = { git = "https://github.com/alacritty/alacritty", rev = "407c3980a89f5e938d0bc3facfa2222fe0af2a79" }
 base64 = "0.23"
 getrandom = "0.4"
 libc = "0.2"
@@ -29,5 +29,5 @@ serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-rune-toml = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "790c9649702861fa425bc095a997ad17412a3d76" }
+rune-toml = { git = "https://github.com/anomalyco/rune", rev = "790c9649702861fa425bc095a997ad17412a3d76" }
