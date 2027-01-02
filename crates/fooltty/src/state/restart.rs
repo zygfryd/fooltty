@@ -407,6 +407,7 @@ impl AppState {
             tab.shell_history = st.shell_history;
             tab.shell_history_initial_sync = None;
             tab.scrollback_pending_prefix = Zeroizing::new(st.scrollback_prefix);
+            tab.refresh_termios_state();
             if !pending_writes.is_empty() {
                 tab.write_pty_owned(pending_writes);
             }

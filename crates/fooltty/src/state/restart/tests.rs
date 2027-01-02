@@ -327,3 +327,94 @@ fn live_restart_syncs_pty_pixel_dimensions_and_cell_metrics() {
     drop(state);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_restart_restores_termios_password_prompt_state() {
+    use term_core::live_restart::SavedTabState;
+    use term_core::pty::PtySpawnConfig;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-restart-termios-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let pty = PtySession::spawn(&PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "stty -echo icanon; printf READY; sleep 10".into(),
+        ],
+        login_shell: false,
+        cols: 80,
+        rows: 24,
+        ..PtySpawnConfig::default()
+    })
+    .expect("spawn pty");
+
+    // Wait until the child has disabled ECHO on the PTY.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pty.is_termios_password_prompt() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for child stty -echo"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let shell_pid = pty.child_pid();
+    let pty_master_fd = pty.release_for_exec();
+
+    let mut engine = TerminalEngine::new(80, 24);
+    let saved = LiveRestartState {
+        version: LIVE_RESTART_FORMAT_VERSION,
+        window_size: (1160.0, 760.0),
+        sidebar_width: 216.0,
+        split_ratio: 0.75,
+        active_tab_id: 1,
+        next_tab_id: 2,
+        session_name: None,
+        runtime_dir: base.clone(),
+        backing_agent_socket: base.join("agent.sock"),
+        managed_agent_pid: None,
+        askpass_listener_fd: None,
+        askpass_socket_path: base.join("askpass.sock"),
+        session_lock_fd: None,
+        master_key: None,
+        tabs: vec![SavedTabState {
+            tab_id: 1,
+            shell_pid,
+            pty_master_fd,
+            askpass_token: "tok".into(),
+            ssh_proxy_listener_fd: None,
+            ssh_proxy_socket_path: base.join("s1"),
+            bell_unread: false,
+            shell_history: None,
+            scrollback_prefix: Vec::new(),
+            pending_writes: Vec::new(),
+            vt: engine.export_vt_snapshot(),
+        }],
+    };
+
+    let mut state = AppState::new_live(base.clone());
+    state.restore_from_live_restart(saved, Arc::new(|| {}));
+
+    let tab = state.active_tab().expect("restored tab");
+    assert!(
+        tab.termios_password_active,
+        "local no-echo password prompt overlay should be active immediately after live reload"
+    );
+    assert!(tab.termios_caller.is_some());
+    assert_eq!(
+        state.active_modal_id(),
+        super::super::ActiveModalId::Termios { tab_id: 1 }
+    );
+
+    unsafe {
+        libc::kill(shell_pid, libc::SIGKILL);
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base);
+}
