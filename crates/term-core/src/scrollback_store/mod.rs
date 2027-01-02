@@ -229,6 +229,14 @@ const MIN_SESSION_SIDEBAR_WIDTH: u32 = 120;
 const MAX_SESSION_SIDEBAR_WIDTH: u32 = 420;
 const MIN_SESSION_SPLIT_RATIO_BPS: u16 = 2_000;
 const MAX_SESSION_SPLIT_RATIO_BPS: u16 = 8_800;
+const FULLSCREEN_SPLIT_RATIO_BPS: u16 = 10_000;
+
+#[inline]
+fn is_valid_split_ratio_bps(bps: u32) -> bool {
+    (u32::from(MIN_SESSION_SPLIT_RATIO_BPS)..=u32::from(MAX_SESSION_SPLIT_RATIO_BPS))
+        .contains(&bps)
+        || bps == u32::from(FULLSCREEN_SPLIT_RATIO_BPS)
+}
 
 /// Persisted logical window dimensions, sidebar width, and split-scrollback ratio for a named session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +244,8 @@ pub struct SessionWindowLayout {
     pub width: u32,
     pub height: u32,
     pub sidebar_width: Option<u32>,
-    /// Split-scrollback top-pane fraction in basis points (`2000..=8800` for `0.20..=0.88`).
+    /// Split-scrollback top-pane fraction in basis points (`2000..=8800` for `0.20..=0.88`,
+    /// or `10000` for `1.0` full-screen scrollback).
     pub split_ratio_bps: Option<u16>,
 }
 
@@ -260,10 +269,14 @@ impl SessionWindowLayout {
                 .clamp(MIN_SESSION_SIDEBAR_WIDTH, MAX_SESSION_SIDEBAR_WIDTH)
         });
         let split_ratio_bps = (split_ratio.is_finite() && split_ratio > 0.0).then(|| {
-            ((split_ratio * 10_000.0).round() as u32).clamp(
-                u32::from(MIN_SESSION_SPLIT_RATIO_BPS),
-                u32::from(MAX_SESSION_SPLIT_RATIO_BPS),
-            ) as u16
+            if split_ratio >= 0.9999 {
+                FULLSCREEN_SPLIT_RATIO_BPS
+            } else {
+                ((split_ratio * 10_000.0).round() as u32).clamp(
+                    u32::from(MIN_SESSION_SPLIT_RATIO_BPS),
+                    u32::from(MAX_SESSION_SPLIT_RATIO_BPS),
+                ) as u16
+            }
         });
         Some(Self {
             width,
@@ -310,7 +323,11 @@ pub fn save_session_window_layout_in(
         let _ = writeln!(payload, "sidebar_width={sb}");
     }
     if let Some(bps) = layout.split_ratio_bps {
-        let bps = bps.clamp(MIN_SESSION_SPLIT_RATIO_BPS, MAX_SESSION_SPLIT_RATIO_BPS);
+        let bps = if bps == FULLSCREEN_SPLIT_RATIO_BPS {
+            FULLSCREEN_SPLIT_RATIO_BPS
+        } else {
+            bps.clamp(MIN_SESSION_SPLIT_RATIO_BPS, MAX_SESSION_SPLIT_RATIO_BPS)
+        };
         let _ = writeln!(payload, "split_ratio={:.4}", f32::from(bps) / 10_000.0);
     }
     fs_util::write_private_atomic(&path, payload.as_bytes())
@@ -354,10 +371,7 @@ pub fn load_session_window_layout_in(
                 .ok()
                 .filter(|r| r.is_finite() && *r > 0.0)
                 .map(|r| (r * 10_000.0).round() as u32)
-                .filter(|bps| {
-                    (u32::from(MIN_SESSION_SPLIT_RATIO_BPS)..=u32::from(MAX_SESSION_SPLIT_RATIO_BPS))
-                        .contains(bps)
-                })
+                .filter(|bps| is_valid_split_ratio_bps(*bps))
                 .map(|bps| bps as u16);
         }
     }

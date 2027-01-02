@@ -13,13 +13,13 @@ use rune::{
 use term_core::terminal::TermCursorShape;
 
 use crate::fonts::CellMetrics;
-use crate::grid_render::{BG_BLACK, GridOverlay, GridPaneSlot};
+use crate::grid_render::{GridOverlay, GridPaneSlot};
 use crate::input::{
     TERMINAL_FOCUS_KEY, on_terminal_drag, on_terminal_middle_press, on_terminal_pointer_move,
     on_terminal_secondary_press, on_terminal_wheel,
 };
 use crate::state::{AppState, SPLIT_DIVIDER_H, TabState};
-use crate::view::{chrome, modals, search};
+use crate::view::{modals, search};
 
 const SCROLLBAR_W: f32 = 10.0;
 const SCROLLBAR_HIT_W: f32 = 18.0;
@@ -28,13 +28,15 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let scale = cx.env().scale;
     let (_, total_rows, metrics) = state.compute_grid_dims();
     let (_, vh) = state.viewport_rect_size();
+    let grid_colors = state.grid_colors();
+    let base_style = state.terminal_text_style();
 
     let mut container = col()
         .key(TERMINAL_FOCUS_KEY)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(BG_BLACK)
+        .fill(state.terminal_bg())
         .focusable(true)
         .clip_rounded(0.0);
 
@@ -58,7 +60,11 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let (cur_col, cur_row, cur_shape, cur_vis) = tab.engine.cursor();
 
         let (top_rows, bottom_rows) = state.compute_split_rows(total_rows, metrics.cell_h);
-        let top_h = (top_rows as f32) * metrics.cell_h;
+        let top_h = if bottom_rows == 0 {
+            vh
+        } else {
+            (top_rows as f32) * metrics.cell_h
+        };
 
         if !split_active {
             // Single 100% live viewport
@@ -68,6 +74,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 active_match,
                 cursor: Some((cur_row as i32, cur_col, cur_shape, cur_vis)),
                 focused: state.window_focused,
+                colors: grid_colors,
+                base_style,
             };
             let caret = (cur_vis && cur_shape == TermCursorShape::Block && state.window_focused)
                 .then_some((cur_col, cur_row));
@@ -91,18 +99,51 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 mouse_reporting,
             );
             container = container.child(g);
-        } else {
-            // MUD-client style split scrollback (~75% top scrollback / ~25% bottom live tail)
+        } else if bottom_rows == 0 {
+            // Full-screen scrollback (`scrollback.split_percent = 0`): no bottom live pane or divider.
             let top_start = -(display_offset as i32);
-            let bottom_start = tab.engine.live_tail_start_line(bottom_rows);
-
-            // Top ~75% anchored scrollback pane
             let top_overlay = GridOverlay {
                 selection,
                 search_matches,
                 active_match,
                 cursor: None,
                 focused: false,
+                colors: grid_colors,
+                base_style,
+            };
+            let top_grid = attach_pane_interactions(
+                pane_grid(
+                    "scrollback-grid",
+                    tab,
+                    top_start,
+                    top_rows,
+                    metrics,
+                    scale,
+                    &top_overlay,
+                    GridPaneSlot::Scrollback,
+                    false,
+                    None,
+                ),
+                top_start,
+                top_rows,
+                false,
+                false,
+            );
+            container = container.child(top_grid);
+        } else {
+            // MUD-client style split scrollback (top scrollback / bottom live tail)
+            let top_start = -(display_offset as i32);
+            let bottom_start = tab.engine.live_tail_start_line(bottom_rows);
+
+            // Top anchored scrollback pane
+            let top_overlay = GridOverlay {
+                selection,
+                search_matches,
+                active_match,
+                cursor: None,
+                focused: false,
+                colors: grid_colors,
+                base_style,
             };
             let top_grid = attach_pane_interactions(
                 pane_grid(
@@ -136,7 +177,7 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
             // rows stay at the exact same pixel Y coordinates as when unsplit.
             let divider = split_horizontal_divider(state, vh, top_h);
 
-            // Bottom ~25% live tail pane (keeps latest output & cursor/prompt visible; zero SIGWINCH)
+            // Bottom live tail pane (keeps latest output & cursor/prompt visible; zero SIGWINCH)
             let cur_in_bottom = (cur_row as i32) >= bottom_start
                 && (cur_row as i32) < bottom_start + (bottom_rows as i32);
             let bot_overlay = GridOverlay {
@@ -145,6 +186,8 @@ pub fn viewport_container(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 active_match,
                 cursor: cur_in_bottom.then_some((cur_row as i32, cur_col, cur_shape, cur_vis)),
                 focused: state.window_focused,
+                colors: grid_colors,
+                base_style,
             };
             let caret = (cur_in_bottom
                 && cur_vis
@@ -300,7 +343,7 @@ fn attach_pane_interactions(
 }
 
 fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El {
-    let c = chrome();
+    let c = state.chrome();
     let start_ratio = state.split_ratio;
     let vh = viewport_h.max(100.0);
 
@@ -336,7 +379,7 @@ fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El
 /// Translucent overlay scrollbar rendered on the right edge of the terminal viewport
 /// (or top 75% scrollback pane when split is active). Zero columns stolen when hidden.
 fn overlay_scrollbar(state: &AppState, track_h: f32) -> El {
-    let c = chrome();
+    let c = state.chrome();
     let opacity = state.scrollbar_opacity();
     let (history, offset, screen_rows) = state.active_tab().map_or((0, 0, 24), |t| {
         (

@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, El, LoopSpec, Shape, Tx, el, text};
 
 use crate::state::AppState;
-use crate::view::{ChromeColors, chrome, ui_font, ui_font_bold};
+use crate::view::{ChromeColors, ui_font, ui_font_bold};
 
 /// Animated-ish rotating ring spinner around an arc of `size` logical points.
 pub fn spinner_el(
@@ -42,6 +42,7 @@ pub enum ModalButtonKind {
 
 /// Standard modal action button with focus ring and input-grace guard.
 pub fn modal_button(
+    c: &ChromeColors,
     key: &'static str,
     label: &'static str,
     kind: ModalButtonKind,
@@ -49,7 +50,6 @@ pub fn modal_button(
     in_grace: bool,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let c = chrome();
     let (fill, border_default, border_focus, text_color) = match kind {
         ModalButtonKind::Primary => (c.accent_bg, c.accent, c.text_primary, c.text_primary),
         ModalButtonKind::Success => (c.success_bg, c.success, c.text_primary, c.success),
@@ -69,13 +69,13 @@ pub fn modal_button(
 
 /// Show/Hide toggle button used by the password prompts.
 pub fn modal_toggle_button(
+    c: &ChromeColors,
     key: &'static str,
     shown: bool,
     focused: bool,
     in_grace: bool,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let c = chrome();
     modal_surface(
         key,
         c.input_bg,

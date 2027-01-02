@@ -7,6 +7,7 @@ use term_core::key_encode::{
     encode_key_ex, kitty_flags,
 };
 
+use crate::config::KeyAction;
 use crate::state::{ActiveModalId, AppState, SecureModalFocus, StartupModalFocus};
 
 mod modals;
@@ -186,7 +187,6 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);
     let is_alt_gr = tx.key_modifier_state().alt_graph() || state.right_alt_held;
-    let is_left_alt_only = ev.mods.alt && !is_alt_gr && !ev.mods.ctrl && !ev.mods.logo;
 
     // Close open in-window context menu on Escape.
     if ev.key == Key::Escape && state.context_menu.is_some() {
@@ -196,28 +196,35 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // 3. Global tab & window shortcuts (work regardless of focus, except Right Alt / AltGr).
     if !is_alt_gr {
-        // Ctrl+Tab / Ctrl+Shift+Tab -> switch active tab down / up (wrapping through Status at slot 0)
-        if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
-            let delta = if ev.mods.shift { -1 } else { 1 };
-            if let Some(new_id) = state.cycle_tab(delta) {
+        let keys = &state.config.keys;
+
+        if keys.matches(KeyAction::NextTab, ev, tx, is_mac, is_alt_gr) {
+            if let Some(new_id) = state.cycle_tab(1) {
                 tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
             }
             sync_focus_for_active_tab(state, tx);
             return true;
         }
-
-        // New tab: Ctrl+Shift+T (all platforms, including macOS)
-        if is_ctrl_shift_char(ev, tx, 't') {
+        if keys.matches(KeyAction::PrevTab, ev, tx, is_mac, is_alt_gr) {
+            if let Some(new_id) = state.cycle_tab(-1) {
+                tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
+            }
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        if keys.matches(KeyAction::ToggleStatus, ev, tx, is_mac, is_alt_gr) {
+            state.toggle_status_tab();
+            sync_focus_for_active_tab(state, tx);
+            return true;
+        }
+        if keys.matches(KeyAction::NewTab, ev, tx, is_mac, is_alt_gr) {
             if let Ok(new_id) = state.spawn_tab_below_active(None) {
                 tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{new_id}"));
                 tx.focus(TERMINAL_FOCUS_KEY, false);
             }
             return true;
         }
-
-        // Close active tab immediately: Ctrl+Shift+W (all platforms, including macOS).
-        // When viewing the status tab, close it back to the terminal instead of killing a shell.
-        if is_ctrl_shift_char(ev, tx, 'w') {
+        if keys.matches(KeyAction::CloseTab, ev, tx, is_mac, is_alt_gr) {
             if state.status_open {
                 state.close_status_tab();
                 sync_focus_for_active_tab(state, tx);
@@ -232,9 +239,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             }
             return true;
         }
-
-        // Open scrollback search bar: Ctrl+Shift+F (Linux) or Cmd+F (macOS) (Section 4)
-        if !state.status_open && is_shortcut_char(ev, tx, 'f', is_mac, true) {
+        if !state.status_open && keys.matches(KeyAction::SearchOpen, ev, tx, is_mac, is_alt_gr) {
             state.search.open = true;
             if state.search_refresh_pending() {
                 state.refresh_search(false);
@@ -243,11 +248,10 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // Live restart (Linux only): Ctrl+Shift+R (Section 9)
-        // Do NOT call `tx.close_window()` here: let `poll()` serialize state into
-        // `PENDING_RESTART_PAYLOAD` first, then close the window cleanly!
+        // Live restart (Linux only): do NOT call `tx.close_window()` here; let `poll()` serialize
+        // state into `PENDING_RESTART_PAYLOAD` first, then close the window cleanly!
         #[cfg(target_os = "linux")]
-        if !is_mac && ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && key_ascii_char(ev, tx) == Some('r') {
+        if !is_mac && keys.matches(KeyAction::LiveRestart, ev, tx, is_mac, is_alt_gr) {
             state.pending_live_restart = true;
             state.wake();
             return true;
@@ -282,28 +286,32 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             tx.focus(TERMINAL_FOCUS_KEY, false);
             return true;
         }
-        if ev.key == Key::Function(3) && !ev.mods.ctrl && !ev.mods.alt {
-            jump_search_result(state, tx, !ev.mods.shift);
+        if state.config.keys.matches(KeyAction::SearchNext, ev, tx, is_mac, is_alt_gr) {
+            jump_search_result(state, tx, true);
             return true;
         }
-        if is_left_alt_only
-            && let Some(c) = key_ascii_char(ev, tx)
-        {
-            if c == 'x' {
-                state.search.regex = !state.search.regex;
-                state.refresh_search(true);
-                state.schedule_scrollbar_wake(tx);
-                return true;
-            }
-            if c == 'c' {
-                state.search.match_case = !state.search.match_case;
-                state.refresh_search(true);
-                state.schedule_scrollbar_wake(tx);
-                return true;
-            }
+        if state.config.keys.matches(KeyAction::SearchPrev, ev, tx, is_mac, is_alt_gr) {
+            jump_search_result(state, tx, false);
+            return true;
         }
-        if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key_ascii_char(ev, tx) == Some('g') {
-            jump_search_result(state, tx, !ev.mods.shift);
+        if state
+            .config
+            .keys
+            .matches(KeyAction::SearchToggleRegex, ev, tx, is_mac, is_alt_gr)
+        {
+            state.search.regex = !state.search.regex;
+            state.refresh_search(true);
+            state.schedule_scrollbar_wake(tx);
+            return true;
+        }
+        if state
+            .config
+            .keys
+            .matches(KeyAction::SearchToggleCase, ev, tx, is_mac, is_alt_gr)
+        {
+            state.search.match_case = !state.search.match_case;
+            state.refresh_search(true);
+            state.schedule_scrollbar_wake(tx);
             return true;
         }
         if tx.focused() == Some(SEARCH_INPUT_KEY) {
@@ -329,14 +337,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // 6. Clipboard shortcuts for terminal viewport (Section 6).
     if !tx.text_focused() && !is_alt_gr {
-        // Copy: Ctrl+Shift+C / Ctrl+Insert (Linux/non-macOS) or Cmd+C (macOS)
-        let is_ctrl_insert = !is_mac
-            && ev.key == Key::Insert
-            && ev.mods.ctrl
-            && !ev.mods.shift
-            && !ev.mods.alt
-            && !ev.mods.logo;
-        if is_terminal_shortcut(ev, tx, 'c', is_mac) || is_ctrl_insert {
+        if state.config.keys.matches(KeyAction::Copy, ev, tx, is_mac, is_alt_gr) {
             if let Some(sel) = state.active_tab().and_then(|t| t.engine.selected_text()) {
                 tx.copy(sel);
             }
@@ -345,8 +346,7 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // Paste: Ctrl+Shift+V (Linux) or Cmd+V (macOS)
-        if is_terminal_shortcut(ev, tx, 'v', is_mac) {
+        if state.config.keys.matches(KeyAction::Paste, ev, tx, is_mac, is_alt_gr) {
             tx.read_clipboard(|s: &mut AppState, content, _| {
                 if !content.text().is_empty() {
                     paste_into_active_tab(s, content.text());
@@ -355,13 +355,10 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
 
-        // Shift+Insert (Linux/non-macOS): paste PRIMARY selection, falling back to clipboard.
-        if !is_mac
-            && ev.key == Key::Insert
-            && ev.mods.shift
-            && !ev.mods.ctrl
-            && !ev.mods.alt
-            && !ev.mods.logo
+        if state
+            .config
+            .keys
+            .matches(KeyAction::PastePrimary, ev, tx, is_mac, is_alt_gr)
         {
             tx.read_primary_selection(|s: &mut AppState, text, tx| {
                 if let Some(text) = text
@@ -378,14 +375,11 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             });
             return true;
         }
-        // Copy last OSC 133 command output: Ctrl+Shift+O (Linux) or Cmd+Shift+O (macOS)
-        let is_copy_last_output = key_ascii_char(ev, tx) == Some('o')
-            && if is_mac {
-                ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt
-            } else {
-                ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && !ev.mods.logo
-            };
-        if is_copy_last_output
+
+        if state
+            .config
+            .keys
+            .matches(KeyAction::CopyLastOutput, ev, tx, is_mac, is_alt_gr)
             && state
                 .active_tab()
                 .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.has_osc133_prompts())
@@ -409,58 +403,66 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);
     let is_alt_gr = tx.key_modifier_state().alt_graph() || state.right_alt_held;
-    let alt_for_term = ev.mods.alt && !is_alt_gr;
 
-    // OSC 133 prompt-to-prompt scrollback jump:
-    // Ctrl+Shift+Up / Ctrl+Shift+Down (Linux) or Cmd+Up / Cmd+Down (macOS) on primary screen.
-    if matches!(ev.key, Key::Up | Key::Down) && !is_alt_gr && !alt_for_term {
-        let is_prompt_jump = if is_mac {
-            ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift
-        } else {
-            ev.mods.ctrl && ev.mods.shift && !ev.mods.logo
-        };
-        if is_prompt_jump
-            && state
-                .active_tab()
-                .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.has_osc133_prompts())
-        {
-            let jumped = if let Some(tab) = state.active_tab_mut() {
-                if ev.key == Key::Up {
-                    tab.engine.jump_prev_prompt()
-                } else {
-                    tab.engine.jump_next_prompt()
-                }
+    // OSC 133 prompt-to-prompt scrollback jump on primary screen.
+    let jump_prev = state.config.keys.matches(KeyAction::PrevPrompt, ev, tx, is_mac, is_alt_gr);
+    let jump_next = !jump_prev
+        && state.config.keys.matches(KeyAction::NextPrompt, ev, tx, is_mac, is_alt_gr);
+    if (jump_prev || jump_next)
+        && state
+            .active_tab()
+            .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.has_osc133_prompts())
+    {
+        let jumped = if let Some(tab) = state.active_tab_mut() {
+            if jump_prev {
+                tab.engine.jump_prev_prompt()
             } else {
-                false
-            };
-            if jumped {
-                state.poke_scrollbar();
-                state.schedule_scrollbar_wake(tx);
+                tab.engine.jump_next_prompt()
             }
-            return true;
+        } else {
+            false
+        };
+        if jumped {
+            state.poke_scrollbar();
+            state.schedule_scrollbar_wake(tx);
         }
+        return true;
     }
 
-    // Shift+End collapses split scrollback back to 100% live view (leaving plain End free for Readline).
-    if ev.key == Key::End && ev.mods.shift && !ev.mods.ctrl && !alt_for_term
+    // Collapse split scrollback back to 100% live view (default Shift+End).
+    if state
+        .config
+        .keys
+        .matches(KeyAction::ScrollToBottom, ev, tx, is_mac, is_alt_gr)
         && let Some(tab) = state.active_tab_mut()
-            && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
-                tab.engine.scroll_to_bottom();
-                state.poke_scrollbar();
-                state.schedule_scrollbar_wake(tx);
-                return true;
-            }
+        && !tab.engine.is_alt_screen()
+        && tab.engine.display_offset() > 0
+    {
+        tab.engine.scroll_to_bottom();
+        state.poke_scrollbar();
+        state.schedule_scrollbar_wake(tx);
+        return true;
+    }
 
     // PageUp / PageDown routing (Section 5):
     // - Primary buffer: scroll scrollback & show overlay scrollbar
     // - Alternate screen buffer: forward directly to foreground app
-    if matches!(ev.key, Key::PageUp | Key::PageDown) && !ev.mods.ctrl && !alt_for_term {
+    let page_up = state
+        .config
+        .keys
+        .matches(KeyAction::ScrollPageUp, ev, tx, is_mac, is_alt_gr);
+    let page_down = !page_up
+        && state
+            .config
+            .keys
+            .matches(KeyAction::ScrollPageDown, ev, tx, is_mac, is_alt_gr);
+    if page_up || page_down {
         let is_alt = state.active_tab().is_some_and(|t| t.engine.is_alt_screen());
         if !is_alt {
             let (_, total_rows, metrics) = state.compute_grid_dims();
             let (top_rows, _) = state.compute_split_rows(total_rows, metrics.cell_h);
             let page = (top_rows.saturating_sub(1)).max(1) as i32;
-            let delta = if ev.key == Key::PageUp { page } else { -page };
+            let delta = if page_up { page } else { -page };
             if let Some(tab) = state.active_tab_mut() {
                 tab.engine.scroll_delta(delta);
             }
@@ -498,6 +500,7 @@ fn encode_and_write_terminal_key(
     let term_mods = build_key_encode_mods(state, ev, tx);
     let key_base = tx.key_base();
     let phys_key = tx.physical_key();
+    let snap_on_input = state.split_ratio >= 0.9999 && event != KeyEventKind::Release;
 
     let Some(tab) = state.active_tab_mut() else {
         return false;
@@ -507,6 +510,9 @@ fn encode_and_write_terminal_key(
         return false;
     };
     if !seq.is_empty() {
+        if snap_on_input && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
+            tab.engine.scroll_to_bottom();
+        }
         tab.write_user_input(&seq);
         return true;
     }
@@ -791,10 +797,14 @@ pub fn on_ime(state: &mut AppState, ev: &rune::Ime, tx: &mut Tx) -> bool {
     if state.status_open || state.active_modal_id() != ActiveModalId::None || tx.text_focused() {
         return false;
     }
+    let snap_on_input = state.split_ratio >= 0.9999;
     if let rune::Ime::Commit(text) = ev
         && !text.is_empty()
         && let Some(tab) = state.active_tab_mut()
     {
+        if snap_on_input && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
+            tab.engine.scroll_to_bottom();
+        }
         tab.write_user_input(text.as_bytes());
         return true;
     }
@@ -804,46 +814,4 @@ pub fn on_ime(state: &mut AppState, ev: &rune::Ime, tx: &mut Tx) -> bool {
 fn jump_search_result(state: &mut AppState, tx: &mut Tx, forward: bool) {
     state.refresh_and_jump_search(forward);
     state.schedule_scrollbar_wake(tx);
-}
-
-fn is_terminal_shortcut(ev: &KeyEvent, tx: &Tx, target: char, is_mac: bool) -> bool {
-    key_ascii_char(ev, tx) == Some(target)
-        && if is_mac {
-            ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
-        } else {
-            ev.mods.ctrl && ev.mods.shift && !ev.mods.alt
-        }
-}
-
-fn key_ascii_char(ev: &KeyEvent, tx: &Tx) -> Option<char> {
-    if let Some(base) = tx.key_base() {
-        return Some(base.to_ascii_lowercase());
-    }
-    match &ev.key {
-        Key::Command(c) => Some(c.to_ascii_lowercase()),
-        Key::Text(t) => t.chars().next().map(|c| c.to_ascii_lowercase()),
-        _ => None,
-    }
-}
-
-fn is_ctrl_shift_char(ev: &KeyEvent, tx: &Tx, target: char) -> bool {
-    key_ascii_char(ev, tx) == Some(target)
-        && ev.mods.ctrl
-        && ev.mods.shift
-        && !ev.mods.alt
-        && !ev.mods.logo
-}
-
-fn is_shortcut_char(ev: &KeyEvent, tx: &Tx, target: char, is_mac: bool, linux_needs_shift: bool) -> bool {
-    let Some(c) = key_ascii_char(ev, tx) else {
-        return false;
-    };
-    if c != target {
-        return false;
-    }
-    if is_mac {
-        ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
-    } else {
-        ev.mods.ctrl && (ev.mods.shift == linux_needs_shift) && !ev.mods.alt && !ev.mods.logo
-    }
 }

@@ -18,10 +18,10 @@ use term_core::terminal::{
     RgbColor, RowView, SearchMatch, TermCursorShape, TerminalEngine, UnderlineStyle,
 };
 
-use crate::fonts::{CellMetrics, terminal_text_style};
+use crate::fonts::CellMetrics;
 
 use super::{
-    GridOverlay, build_single_row, line_col_bounds, matches_for_line, rgb_to_color,
+    GridColors, GridOverlay, build_single_row, line_col_bounds, matches_for_line, rgb_to_color,
 };
 
 const MAX_CACHED_LINES: usize = 512;
@@ -41,20 +41,33 @@ struct CacheConfig {
     cell_w_bits: u32,
     cell_h_bits: u32,
     scale_bits: u32,
+    font_size_bits: u32,
+    line_height_bits: u32,
     default_fg: RgbColor,
     cursor_rgb: RgbColor,
+    colors: GridColors,
 }
 
 impl CacheConfig {
-    fn from_inputs(engine: &TerminalEngine, metrics: CellMetrics, scale: f32) -> Self {
+    fn from_inputs(
+        engine: &TerminalEngine,
+        metrics: CellMetrics,
+        scale: f32,
+        overlay: &GridOverlay<'_>,
+    ) -> Self {
         let palette = engine.palette();
+        let mut colors = overlay.colors;
+        colors.default_bg = palette.bg;
         Self {
             cols: engine.cols(),
             cell_w_bits: metrics.cell_w.to_bits(),
             cell_h_bits: metrics.cell_h.to_bits(),
             scale_bits: scale.to_bits(),
+            font_size_bits: overlay.base_style.size.to_bits(),
+            line_height_bits: overlay.base_style.line_height.to_bits(),
             default_fg: palette.fg,
             cursor_rgb: palette.cursor,
+            colors,
         }
     }
 }
@@ -189,7 +202,7 @@ impl GridRowCache {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
 
-        let config = CacheConfig::from_inputs(engine, metrics, scale);
+        let config = CacheConfig::from_inputs(engine, metrics, scale, overlay);
         if self.config != Some(config) {
             self.by_line.clear();
             self.by_content.clear();
@@ -205,9 +218,10 @@ impl GridRowCache {
         }
 
         let cols = usize::from(engine.cols());
-        let base_style = terminal_text_style();
+        let base_style = overlay.base_style;
         let default_fg = rgb_to_color(config.default_fg);
         let cursor_rgb = config.cursor_rgb;
+        let colors = config.colors;
         let mut out = Vec::with_capacity(count);
 
         for idx in 0..count {
@@ -242,6 +256,7 @@ impl GridRowCache {
                     base_style,
                     default_fg,
                     cursor_rgb,
+                    colors,
                     &content_key.1,
                 ));
                 self.by_content.insert(

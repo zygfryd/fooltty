@@ -30,3 +30,4 @@ sha2 = "0.11"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-toml = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }

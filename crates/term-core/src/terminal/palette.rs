@@ -22,7 +22,7 @@ impl RgbColor {
 }
 
 /// Pure-black `#000000` Konsole-matched palette with explicit normal, bright, and faint/dim colors.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorPalette {
     pub fg: RgbColor,
     pub dim_fg: RgbColor,

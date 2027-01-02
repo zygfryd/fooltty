@@ -17,7 +17,11 @@ use super::TERMINAL_FOCUS_KEY;
 
 /// Paste plain text into the active tab, respecting bracketed paste mode (`DECSET 2004`).
 pub fn paste_into_active_tab(state: &mut AppState, text: &str) {
+    let snap_on_input = state.split_ratio >= 0.9999;
     if let Some(tab) = state.active_tab_mut() {
+        if snap_on_input && !tab.engine.is_alt_screen() && tab.engine.display_offset() > 0 {
+            tab.engine.scroll_to_bottom();
+        }
         let bytes = encode_paste(text, tab.engine.is_bracketed_paste());
         tab.write_pty_owned(bytes);
     }
@@ -156,7 +160,9 @@ pub fn on_terminal_wheel(
     // Primary buffer: scroll scrollback smoothly (positive dy scrolls up into history).
     // Even if wheeled over the bottom live pane while split is open, scrolling up smoothly
     // moves the scrollback pane.
-    let lines = consume_wheel_steps(&mut state.wheel_accum_px, ev.dy, step_px, i32::MAX);
+    let scroll_lines = state.config.terminal.mouse_scroll_lines.max(1) as f32;
+    let scroll_step_px = (step_px * (3.0 / scroll_lines)).max(1.0);
+    let lines = consume_wheel_steps(&mut state.wheel_accum_px, ev.dy, scroll_step_px, i32::MAX);
     if ev.phase == GesturePhase::Ended {
         state.wheel_accum_px = 0.0;
         state.wheel_accum_x_px = 0.0;
@@ -194,6 +200,7 @@ pub fn on_terminal_drag(
     let (cols, _, metrics) = state.compute_grid_dims();
     let pos = local_xy_to_grid_pos(drag.x, drag.y, metrics, cols, pane_rows, start_grid_line);
     let right_alt_held = state.right_alt_held;
+    let copy_on_select = state.config.terminal.copy_on_select;
 
     let Some(tab) = state.active_tab_mut() else {
         return;
@@ -282,6 +289,12 @@ pub fn on_terminal_drag(
                         tab.engine.clear_selection();
                     } else {
                         tab.engine.update_selection(pos);
+                        if copy_on_select
+                            && let Some(sel) = tab.engine.selected_text()
+                            && !sel.is_empty()
+                        {
+                            tx.copy(sel);
+                        }
                         // Offer selection to Linux X11/Wayland PRIMARY selection for middle-click paste (Section 6).
                         tx.offer_primary_selection(|s: &AppState| {
                             s.active_tab()

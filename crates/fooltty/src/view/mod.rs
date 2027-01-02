@@ -7,12 +7,14 @@ pub mod status;
 pub mod viewport;
 pub mod widgets;
 
+use std::hash::{Hash, Hasher};
+
 use rune::{Color, Cursor, Cx, El, TextStyle, Tx, col, el, row, text};
 
-use crate::grid_render::BG_BLACK;
 use crate::state::AppState;
 
-/// Dark UI chrome palette complementing the pure `#000000` terminal canvas.
+/// Dark UI chrome palette complementing the terminal canvas.
+#[derive(Clone, Copy, Debug)]
 pub struct ChromeColors {
     pub sidebar_bg: Color,
     pub sidebar_border: Color,
@@ -35,6 +37,47 @@ pub struct ChromeColors {
     pub divider: Color,
     pub scrollbar_thumb: Color,
     pub scrollbar_track: Color,
+}
+
+impl ChromeColors {
+    pub fn cache_hash(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in [
+            self.sidebar_bg,
+            self.sidebar_border,
+            self.tab_active_bg,
+            self.tab_hover_bg,
+            self.text_primary,
+            self.text_secondary,
+            self.text_muted,
+            self.panel_bg,
+            self.panel_border,
+            self.input_bg,
+            self.accent,
+            self.accent_bg,
+            self.bell_amber,
+            self.key_cyan,
+            self.danger,
+            self.danger_bg,
+            self.success,
+            self.success_bg,
+            self.divider,
+            self.scrollbar_thumb,
+            self.scrollbar_track,
+        ] {
+            c.r.to_bits().hash(&mut h);
+            c.g.to_bits().hash(&mut h);
+            c.b.to_bits().hash(&mut h);
+            c.a.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
+impl Default for ChromeColors {
+    fn default() -> Self {
+        chrome()
+    }
 }
 
 pub fn chrome() -> ChromeColors {
@@ -73,8 +116,13 @@ pub const fn ui_font_bold(size: f32) -> TextStyle {
 
 /// Top-level Rune view function for `fooltty`.
 pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
-    // Run all Rune UI animations (springs, transitions, hover/press fades, scroll glides) twice as fast.
-    cx.time_scale(2.0);
+    let anim_speed = state.config.window.animation_speed;
+    if anim_speed <= 0.0 {
+        cx.reduced_motion(true);
+        cx.time_scale(8.0);
+    } else {
+        cx.time_scale(anim_speed.clamp(0.1, 8.0));
+    }
     let (ww, wh) = cx.window_size();
     state.observed_window.set((ww, wh, cx.env().scale));
 
@@ -88,7 +136,7 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("root")
         .w_full()
         .h_full()
-        .fill(BG_BLACK)
+        .fill(state.terminal_bg())
         .child(sidebar::sidebar_view(state))
         .child(sidebar::sidebar_resize_divider(state))
         .child(main_pane);
@@ -112,7 +160,7 @@ pub fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 /// are unavailable; macOS uses `Tx::popup_menu` directly).
 fn context_menu_overlay(state: &AppState) -> Option<El> {
     let menu = state.context_menu.as_ref()?;
-    let c = chrome();
+    let c = state.chrome();
 
     let mut items = col()
         .key("context-menu")

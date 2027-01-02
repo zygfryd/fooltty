@@ -1,0 +1,45 @@
+# fooltty configuration.
+# Uncomment any entry to override the built-in default. All sizes are in logical px.
+# Color palette overrides live in colors.toml; keybindings live in keys.toml.
+
+[font.terminal]
+#family = "builtin"       # "builtin" (FantasqueSansM Nerd Font Mono) or system font family
+#size = 16.0              # logical px
+#line_height = 20.0       # logical px (omit to scale proportionally with size)
+
+[font.tab_bar]
+#family = "builtin"       # "builtin" or system font family (sidebar / UI chrome)
+#size = 13.0              # logical px
+
+[window]
+#width = 1160             # default for unnamed & brand-new named sessions
+#height = 760
+#confirm_close = true     # prompt before closing window with open tabs
+#animation_speed = 2.0    # UI transition speed multiplier (0.0 = instant)
+
+[sidebar]
+#width = 216              # default sidebar width (named sessions remember dragged width)
+#tab_height = 32          # tab row height in logical px
+
+[scrollback]
+#split_percent = 25       # bottom live pane % when scrolled up (0 = full-screen scrollback, 12..=80 = split)
+#lines = 10000            # in-memory scrollback line limit
+
+[terminal]
+#shell = ""               # empty = $SHELL; or explicit path e.g. "/bin/zsh"
+#shell_args = []          # extra args (disables default login argv0 / history wrapper if non-empty)
+#login_shell = true       # start default shell with leading '-' argv0
+#cursor_shape = "block"   # "block" | "underline" | "beam"
+#show_launch_banner = true
+#copy_on_select = false
+#mouse_scroll_lines = 3
+
+[security]
+#modal_grace_ms = 500           # focus-steal input guard on security modals
+#ssh_agent = true               # enable per-tab SSH agent proxy
+#ssh_default_remember = "once"  # "once" | "1m" | "1h" | "1d" | "1w"
+#askpass = true                 # enable built-in SSH/GIT/SUDO_ASKPASS interception
+#termios_password_overlay = true
+
+[session]
+#isolate_shell_history = true   # per-tab bash/zsh history in named sessions

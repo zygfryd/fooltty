@@ -21,7 +21,9 @@ use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{
+    Color as AnsiColor, CursorShape, CursorStyle, NamedColor, Processor, Rgb,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::DEFAULT_SCROLLBACK_LINES;
@@ -283,18 +285,46 @@ impl TerminalEngine {
     }
 
     pub fn with_scrollback(cols: u16, rows: u16, scrolling_history: usize) -> Self {
+        Self::with_options(
+            cols,
+            rows,
+            scrolling_history.max(DEFAULT_SCROLLBACK_LINES),
+            ColorPalette::default(),
+            TermCursorShape::Block,
+        )
+    }
+
+    /// Construct a `TerminalEngine` with explicit scrollback history capacity, color palette,
+    /// and default cursor shape.
+    pub fn with_options(
+        cols: u16,
+        rows: u16,
+        scrolling_history: usize,
+        palette: ColorPalette,
+        default_cursor_shape: TermCursorShape,
+    ) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(2);
-        let palette = ColorPalette::default();
         let sink = Arc::new(SharedEventSink {
             has_events: std::sync::atomic::AtomicBool::new(false),
             events: Mutex::new(TermEvents::default()),
-            palette: palette.clone(),
+            palette,
             cell_px: Mutex::new((9, 19)),
             dims: Mutex::new((cols, rows)),
         });
+        let cursor_shape = match default_cursor_shape {
+            TermCursorShape::Block => CursorShape::Block,
+            TermCursorShape::HollowBlock => CursorShape::HollowBlock,
+            TermCursorShape::Underline => CursorShape::Underline,
+            TermCursorShape::Beam => CursorShape::Beam,
+            TermCursorShape::Hidden => CursorShape::Hidden,
+        };
         let config = Config {
-            scrolling_history: scrolling_history.max(DEFAULT_SCROLLBACK_LINES),
+            scrolling_history: scrolling_history.max(100),
+            default_cursor_style: CursorStyle {
+                shape: cursor_shape,
+                blinking: false,
+            },
             kitty_keyboard: true,
             ..Config::default()
         };

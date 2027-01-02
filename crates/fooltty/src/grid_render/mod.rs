@@ -13,6 +13,10 @@ use term_core::terminal::{
     TextSelection, UnderlineStyle,
 };
 
+use crate::config::colors::{
+    ColorsConfig, DEFAULT_SEARCH_ACTIVE_BG_RGB, DEFAULT_SEARCH_MATCH_BG_RGB,
+    DEFAULT_SELECTION_BG_RGB,
+};
 use crate::fonts::{CellMetrics, terminal_text_style};
 pub use cache::{GridPaneSlot, GridRowCache};
 use cache::RowOverlayKey;
@@ -20,29 +24,48 @@ use vector_glyphs::{draw_cell_vector_glyph, draw_cursor_shape};
 
 pub const BG_BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
-const SELECTION_BG_RGB: RgbColor = RgbColor::new(38, 79, 138);
-const SEARCH_MATCH_BG_RGB: RgbColor = RgbColor::new(120, 92, 22);
-const SEARCH_ACTIVE_BG_RGB: RgbColor = RgbColor::new(230, 148, 24);
 const DEFAULT_CURSOR_RGB: RgbColor = RgbColor::new(0xff, 0xff, 0xff);
 
-#[inline]
-pub fn selection_bg() -> Color {
-    rgb_to_color(SELECTION_BG_RGB)
+/// Configurable terminal canvas & highlight colors used when building `GridRow`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridColors {
+    pub default_bg: RgbColor,
+    pub selection_bg: RgbColor,
+    pub search_match_bg: RgbColor,
+    pub search_active_bg: RgbColor,
+}
+
+impl Default for GridColors {
+    fn default() -> Self {
+        Self {
+            default_bg: RgbColor::BLACK,
+            selection_bg: DEFAULT_SELECTION_BG_RGB,
+            search_match_bg: DEFAULT_SEARCH_MATCH_BG_RGB,
+            search_active_bg: DEFAULT_SEARCH_ACTIVE_BG_RGB,
+        }
+    }
+}
+
+impl GridColors {
+    pub fn from_colors_config(cfg: &ColorsConfig) -> Self {
+        Self {
+            default_bg: cfg.palette.bg,
+            selection_bg: cfg.selection_bg,
+            search_match_bg: cfg.search_match_bg,
+            search_active_bg: cfg.search_active_bg,
+        }
+    }
 }
 
 #[inline]
-pub fn search_match_bg() -> Color {
-    rgb_to_color(SEARCH_MATCH_BG_RGB)
-}
-
-#[inline]
-pub fn search_active_bg() -> Color {
-    rgb_to_color(SEARCH_ACTIVE_BG_RGB)
-}
-
-#[inline]
-pub fn search_active_fg() -> Color {
-    BG_BLACK
+pub fn search_active_fg_for(bg: RgbColor) -> Color {
+    let lum =
+        (0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b)) / 255.0;
+    if lum >= 0.45 {
+        BG_BLACK
+    } else {
+        Color::srgb_u8(255, 255, 255)
+    }
 }
 
 #[cfg(test)]
@@ -78,7 +101,7 @@ pub fn rgb_to_color(c: RgbColor) -> Color {
     Color::srgb_u8(c.r, c.g, c.b)
 }
 
-/// Overlay state for rendering selection, search highlights, and cursor outlines.
+/// Overlay state for rendering selection, search highlights, cursor outlines, and theme/font styling.
 pub struct GridOverlay<'a> {
     pub selection: Option<TextSelection>,
     pub search_matches: &'a [SearchMatch],
@@ -86,6 +109,8 @@ pub struct GridOverlay<'a> {
     /// Optional cursor inside this slice: `(grid_line, col, shape, visible)`.
     pub cursor: Option<(i32, u16, TermCursorShape, bool)>,
     pub focused: bool,
+    pub colors: GridColors,
+    pub base_style: TextStyle,
 }
 
 impl<'a> Default for GridOverlay<'a> {
@@ -96,6 +121,8 @@ impl<'a> Default for GridOverlay<'a> {
             active_match: None,
             cursor: None,
             focused: true,
+            colors: GridColors::default(),
+            base_style: terminal_text_style(),
         }
     }
 }
@@ -110,10 +137,12 @@ pub fn build_grid_rows_from_engine(
     scale: f32,
     overlay: &GridOverlay<'_>,
 ) -> Vec<Rc<GridRow>> {
-    let base_style = terminal_text_style();
+    let base_style = overlay.base_style;
     let palette = engine.palette();
     let default_fg = rgb_to_color(palette.fg);
     let cursor_rgb = palette.cursor;
+    let mut colors = overlay.colors;
+    colors.default_bg = palette.bg;
     let mut out = Vec::with_capacity(count);
 
     for row in engine.render_rows(start_line, count) {
@@ -130,6 +159,7 @@ pub fn build_grid_rows_from_engine(
             base_style,
             default_fg,
             cursor_rgb,
+            colors,
             &row_overlay,
         )));
     }
@@ -144,7 +174,7 @@ pub fn build_grid_rows(
     scale: f32,
     overlay: &GridOverlay<'_>,
 ) -> Vec<Rc<GridRow>> {
-    let base_style = terminal_text_style();
+    let base_style = overlay.base_style;
     let default_fg = rgb_to_color(term_core::terminal::ColorPalette::default().fg);
     let mut out = Vec::with_capacity(rows.len());
 
@@ -178,6 +208,7 @@ pub fn build_grid_rows(
             base_style,
             default_fg,
             DEFAULT_CURSOR_RGB,
+            overlay.colors,
             &row_overlay,
         )));
     }
@@ -241,6 +272,7 @@ fn build_single_row<'a>(
     base_style: TextStyle,
     default_fg: Color,
     cursor_rgb: RgbColor,
+    colors: GridColors,
     row_overlay: &RowOverlayKey,
 ) -> GridRow {
     let mut line_text = String::with_capacity(cols + 16);
@@ -252,6 +284,13 @@ fn build_single_row<'a>(
     let mut pinned: Vec<(u16, u16, String, TextStyle, Color)> = Vec::new();
     let mut shape = Shape::new();
     let mut has_shape = false;
+
+    let default_bg_rgb = colors.default_bg;
+    let default_bg_color = rgb_to_color(default_bg_rgb);
+    let sel_bg_color = rgb_to_color(colors.selection_bg);
+    let match_bg_color = rgb_to_color(colors.search_match_bg);
+    let active_bg_color = rgb_to_color(colors.search_active_bg);
+    let active_fg_color = search_active_fg_for(colors.search_active_bg);
 
     let cursor_col = row_overlay.cursor.map(|(ccol, _, _)| usize::from(ccol));
     let row_sel = row_overlay.selection;
@@ -278,16 +317,16 @@ fn build_single_row<'a>(
 
         let mut fg = rgb_to_color(cell.fg);
         let (bg, bg_rgb) = if is_active_match {
-            fg = search_active_fg();
-            (Some(search_active_bg()), SEARCH_ACTIVE_BG_RGB)
+            fg = active_fg_color;
+            (Some(active_bg_color), colors.search_active_bg)
         } else if is_selected {
-            (Some(selection_bg()), SELECTION_BG_RGB)
+            (Some(sel_bg_color), colors.selection_bg)
         } else if is_search_match {
-            (Some(search_match_bg()), SEARCH_MATCH_BG_RGB)
-        } else if cell.bg != RgbColor::BLACK {
+            (Some(match_bg_color), colors.search_match_bg)
+        } else if cell.bg != default_bg_rgb {
             (Some(rgb_to_color(cell.bg)), cell.bg)
         } else {
-            (None, RgbColor::BLACK)
+            (None, default_bg_rgb)
         };
 
         if cursor_col == Some(col_idx) {
@@ -337,7 +376,7 @@ fn build_single_row<'a>(
             metrics,
             scale,
             fg,
-            bg.unwrap_or(BG_BLACK),
+            bg.unwrap_or(default_bg_color),
         ) {
             has_shape = true;
             reading_text
@@ -444,7 +483,8 @@ fn build_single_row<'a>(
     if let Some((ccol, cshape, focused)) = row_overlay.cursor {
         let effective_shape =
             if !focused { TermCursorShape::HollowBlock } else { cshape };
-        let mut border_color = cursor_xor_color_for(cursor_rgb, cursor_bg.unwrap_or(RgbColor::BLACK));
+        let mut border_color =
+            cursor_xor_color_for(cursor_rgb, cursor_bg.unwrap_or(default_bg_rgb));
         if !focused {
             border_color.a = 0.45;
         }

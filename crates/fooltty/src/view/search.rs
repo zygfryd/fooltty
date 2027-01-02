@@ -8,10 +8,10 @@ use rune::{Align, Cursor, El, Tx, el, row, text, text_input};
 
 use crate::input::{SEARCH_INPUT_KEY, TERMINAL_FOCUS_KEY};
 use crate::state::AppState;
-use crate::view::{chrome, ui_font, ui_font_bold};
+use crate::view::{ChromeColors, ui_font, ui_font_bold};
 
 pub fn search_bar_overlay(state: &AppState) -> El {
-    let c = chrome();
+    let c = state.chrome();
 
     let field = text_input(&state.search.edit, ui_font(12.5))
         .key(SEARCH_INPUT_KEY)
@@ -63,6 +63,7 @@ pub fn search_bar_overlay(state: &AppState) -> El {
 
     // Match Case toggle (Left Alt+C)
     let case_btn = toggle_chip(
+        &c,
         "search-toggle-case",
         "Aa",
         state.search.match_case,
@@ -75,6 +76,7 @@ pub fn search_bar_overlay(state: &AppState) -> El {
 
     // Regex toggle (Left Alt+X)
     let regex_btn = toggle_chip(
+        &c,
         "search-toggle-regex",
         ".*",
         state.search.regex,
@@ -85,15 +87,15 @@ pub fn search_bar_overlay(state: &AppState) -> El {
         },
     );
 
-    let prev_btn = nav_btn("search-prev", "↑", |s: &mut AppState, tx: &mut Tx| {
+    let prev_btn = nav_btn(&c, "search-prev", "↑", |s: &mut AppState, tx: &mut Tx| {
         s.refresh_and_jump_search(false);
         s.schedule_scrollbar_wake(tx);
     });
-    let next_btn = nav_btn("search-next", "↓", |s: &mut AppState, tx: &mut Tx| {
+    let next_btn = nav_btn(&c, "search-next", "↓", |s: &mut AppState, tx: &mut Tx| {
         s.refresh_and_jump_search(true);
         s.schedule_scrollbar_wake(tx);
     });
-    let close_btn = nav_btn("search-close", "×", |s: &mut AppState, tx: &mut Tx| {
+    let close_btn = nav_btn(&c, "search-close", "×", |s: &mut AppState, tx: &mut Tx| {
         s.close_search();
         tx.focus(TERMINAL_FOCUS_KEY, false);
     });
@@ -118,12 +120,12 @@ pub fn search_bar_overlay(state: &AppState) -> El {
 }
 
 fn toggle_chip(
+    c: &ChromeColors,
     key: &'static str,
     label: &'static str,
     active: bool,
     on_press: fn(&mut AppState, &mut Tx),
 ) -> El {
-    let c = chrome();
     el().key(key)
         .h(24.0)
         .px(6.0)
@@ -140,8 +142,12 @@ fn toggle_chip(
         )
 }
 
-fn nav_btn(key: &'static str, label: &'static str, on_press: fn(&mut AppState, &mut Tx)) -> El {
-    let c = chrome();
+fn nav_btn(
+    c: &ChromeColors,
+    key: &'static str,
+    label: &'static str,
+    on_press: fn(&mut AppState, &mut Tx),
+) -> El {
     el().key(key)
         .size(24.0, 24.0)
         .radius(4.0)

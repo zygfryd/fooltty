@@ -22,13 +22,13 @@ use term_core::scrollback_store::{
 #[cfg(target_os = "linux")]
 use term_core::scrollback_store::release_session_lock_for_exec;
 use ssh_agent::{BackingSshAgent, SshAgentHub};
-use term_core::terminal::TerminalEngine;
+use term_core::terminal::{ColorPalette, TermCursorShape, TerminalEngine};
 use zeroize::Zeroizing;
 
 use super::tab::{TabState, TabRuntime, make_askpass_binding};
 use super::{
-    AppState, MAX_SIDEBAR_WIDTH, MAX_SPLIT_RATIO, MIN_SIDEBAR_WIDTH, MIN_SPLIT_RATIO,
-    StartupModalFocus, StartupRestoreStage,
+    AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, StartupModalFocus, StartupRestoreStage,
+    clamp_split_ratio,
 };
 
 #[cfg(target_os = "linux")]
@@ -76,6 +76,9 @@ struct SessionRestoreJob {
     password: Zeroizing<String>,
     cols: u16,
     rows: u16,
+    scrollback_lines: usize,
+    palette: ColorPalette,
+    cursor_shape: TermCursorShape,
 }
 
 fn spawn_session_restore(
@@ -114,6 +117,9 @@ fn perform_session_restore(
         password,
         cols,
         rows,
+        scrollback_lines,
+        palette,
+        cursor_shape,
     } = job;
     let session = session.as_str();
     let key = MasterKey::derive(&password);
@@ -178,7 +184,13 @@ fn perform_session_restore(
                     loaded.failed_chunk_ids
                 ));
             }
-            let mut engine = TerminalEngine::new(cols, rows);
+            let mut engine = TerminalEngine::with_options(
+                cols,
+                rows,
+                scrollback_lines,
+                palette,
+                cursor_shape,
+            );
             let mut transition = Zeroizing::new(Vec::new());
             if !loaded.bytes.is_empty() {
                 let _ = engine.feed(loaded.bytes.as_slice());
@@ -200,7 +212,7 @@ fn perform_session_restore(
                 let _ = engine.feed(exit_alt);
                 engine.finalize_open_command();
                 let mut reset = String::from(
-                    "\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
+                    "\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[0 q\x1b[3g",
                 );
                 let cols = engine.cols();
                 for col in (9..=cols).step_by(8) {
@@ -321,7 +333,7 @@ impl AppState {
         }
         self.window_size = saved.window_size;
         self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        self.split_ratio = saved.split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        self.split_ratio = clamp_split_ratio(saved.split_ratio);
         let saved_active_tab_id = saved.active_tab_id;
         self.active_tab_id = saved.active_tab_id;
         self.next_tab_id = saved.next_tab_id;
@@ -330,24 +342,33 @@ impl AppState {
         }
         let saved_runtime_dir = saved.runtime_dir.clone();
         self.runtime_dir = saved_runtime_dir.clone();
-        self.askpass_helper_path = ensure_askpass_helper_script(&saved_runtime_dir).ok();
-
-        if let Some(fd) = saved.askpass_listener_fd {
-            self.askpass_server = unsafe {
-                AskpassServer::from_inherited(
-                    fd,
-                    saved.askpass_socket_path.clone(),
-                    Arc::clone(&wake_fn),
-                )
+        if self.config.security.askpass || saved.askpass_listener_fd.is_some() {
+            self.askpass_helper_path = ensure_askpass_helper_script(&saved_runtime_dir).ok();
+            if let Some(fd) = saved.askpass_listener_fd {
+                self.askpass_server = unsafe {
+                    AskpassServer::from_inherited(
+                        fd,
+                        saved.askpass_socket_path.clone(),
+                        Arc::clone(&wake_fn),
+                    )
+                }
+                .ok();
+            } else {
+                self.askpass_server =
+                    AskpassServer::bind(&saved_runtime_dir, Arc::clone(&wake_fn)).ok();
             }
-            .ok();
-        } else {
-            self.askpass_server = AskpassServer::bind(&saved_runtime_dir, Arc::clone(&wake_fn)).ok();
         }
 
-        let backing =
-            BackingSshAgent::from_inherited(saved.backing_agent_socket, saved.managed_agent_pid);
-        self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+        if self.config.security.ssh_agent
+            || saved.managed_agent_pid.is_some()
+            || saved.tabs.iter().any(|t| t.ssh_proxy_listener_fd.is_some())
+        {
+            let backing = BackingSshAgent::from_inherited(
+                saved.backing_agent_socket,
+                saved.managed_agent_pid,
+            );
+            self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+        }
 
         let (grid_cols, grid_rows, m) = self.compute_grid_dims();
         let cw_px = (m.cell_w * self.scale).round().max(1.0) as u16;
@@ -356,7 +377,7 @@ impl AppState {
         let ph = grid_rows.saturating_mul(ch_px);
 
         for st in saved.tabs {
-            let mut engine = TerminalEngine::new(st.vt.cols, st.vt.rows);
+            let mut engine = self.new_terminal_engine(st.vt.cols, st.vt.rows);
             engine.restore_vt_snapshot(&st.vt);
             engine.resize(grid_cols, grid_rows, cw_px, ch_px);
             let pty = unsafe { PtySession::from_inherited(st.pty_master_fd, st.shell_pid) }.ok();
@@ -365,7 +386,7 @@ impl AppState {
                     hub.reattach_tab_proxy(fd, st.ssh_proxy_socket_path, st.tab_id, st.shell_pid)
                 }
                 .ok(),
-                (Some(hub), None) => hub
+                (Some(hub), None) if self.config.security.ssh_agent => hub
                     .spawn_tab_proxy(&saved_runtime_dir, st.tab_id, st.shell_pid, false)
                     .ok(),
                 _ => None,
@@ -402,6 +423,8 @@ impl AppState {
                     fallback_title,
                 },
             );
+            tab.ssh_remember = self.config.security.ssh_default_remember;
+            tab.termios_overlay_enabled = self.config.security.termios_password_overlay;
             tab.last_cell_px = (cw_px, ch_px);
             tab.bell_unread = st.bell_unread;
             tab.shell_history = st.shell_history;
@@ -445,6 +468,9 @@ impl AppState {
             password,
             cols,
             rows,
+            scrollback_lines: self.config.scrollback.lines,
+            palette: self.config.colors.palette,
+            cursor_shape: self.config.terminal.cursor_shape,
         };
         self.session_restore = Some(spawn_session_restore(job, wake)?);
         Ok(())

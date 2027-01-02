@@ -20,7 +20,7 @@ use crate::view::widgets::{
     ModalButtonKind, modal_backdrop, modal_button, modal_status_badge, modal_toggle_button,
     spinner_el,
 };
-use crate::view::{chrome, ui_font, ui_font_bold};
+use crate::view::{ChromeColors, ui_font, ui_font_bold};
 
 /// Centered Secure Input overlay drawn over the active tab's viewport (never stealing focus
 /// from another tab; never spawning an external focus-stealing OS window).
@@ -29,7 +29,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     if !tab.has_secure_input_overlay() {
         return None;
     }
-    let c = chrome();
+    let c = state.chrome();
     let in_grace = state.is_modal_in_grace();
     let focus = state.secure_modal_focus;
     let controls_opacity = if in_grace { 0.45 } else { 1.0 };
@@ -63,6 +63,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     let tab_id = tab.id;
     let input_focused = !in_grace && focus == SecureModalFocus::Input;
     let mut input_el = modal_text_input(
+        &c,
         &tab.secure_edit,
         SECURE_INPUT_KEY,
         "Secure input",
@@ -99,6 +100,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
 
     let toggle_focused = !in_grace && focus == SecureModalFocus::ToggleVisibility;
     let toggle_vis_btn = modal_toggle_button(
+        &c,
         "secure-toggle-vis",
         tab.secure_show_plain,
         toggle_focused,
@@ -114,6 +116,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
     let cancel_focused = !in_grace && focus == SecureModalFocus::CancelButton;
     let cancel_label = if is_askpass { "Cancel (Esc)" } else { "Dismiss (Esc)" };
     let cancel_btn = modal_button(
+        &c,
         "secure-cancel",
         cancel_label,
         ModalButtonKind::Danger,
@@ -127,6 +130,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
 
     let submit_focused = !in_grace && focus == SecureModalFocus::SubmitButton;
     let submit_btn = modal_button(
+        &c,
         "secure-submit",
         "Submit (Enter)",
         ModalButtonKind::Primary,
@@ -147,6 +151,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
 
     let interrupt_focused = !in_grace && focus == SecureModalFocus::InterruptButton;
     let interrupt_btn = modal_button(
+        &c,
         "secure-interrupt",
         "Interrupt (^C)",
         ModalButtonKind::DangerOutline,
@@ -202,7 +207,7 @@ pub fn secure_input_overlay(state: &AppState) -> Option<El> {
 pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
     let tab = state.active_tab()?;
     let req = tab.ssh_sign_queue.front()?;
-    let c = chrome();
+    let c = state.chrome();
     let in_grace = state.is_modal_in_grace();
     let focus = state.ssh_modal_focus;
     let controls_opacity = if in_grace { 0.45 } else { 1.0 };
@@ -325,6 +330,7 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
 
     let deny_focused = !in_grace && focus == SshModalFocus::DenyButton;
     let deny_btn = modal_button(
+        &c,
         "ssh-sign-deny",
         "Deny (Esc)",
         ModalButtonKind::Danger,
@@ -338,6 +344,7 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
 
     let accept_focused = !in_grace && focus == SshModalFocus::AcceptButton;
     let accept_btn = modal_button(
+        &c,
         "ssh-sign-accept",
         "Accept (Enter)",
         ModalButtonKind::Success,
@@ -376,7 +383,7 @@ pub fn ssh_sign_modal_overlay(state: &AppState) -> Option<El> {
 /// Startup password prompt shown on launch until the in-memory master key has been derived.
 pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let unlock = state.startup_unlock.as_ref()?;
-    let c = chrome();
+    let c = state.chrome();
     if let Some(stage) = unlock.restore_stage {
         let throbber = spinner_el("startup-restore-throbber", 18.0, 2.2, c.key_cyan);
         let card = col()
@@ -417,6 +424,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let input_focused = focus == StartupModalFocus::Input;
 
     let input_el = modal_text_input(
+        &c,
         &unlock.password,
         STARTUP_PASSWORD_KEY,
         "Master password",
@@ -448,6 +456,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
     let confirm_el = unlock.requires_confirmation.then(|| {
         let confirm_focused = focus == StartupModalFocus::ConfirmInput;
         modal_text_input(
+            &c,
             &unlock.confirm_password,
             STARTUP_CONFIRM_PASSWORD_KEY,
             "Confirm master password",
@@ -478,6 +487,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
 
     let toggle_focused = focus == StartupModalFocus::ToggleVisibility;
     let toggle_btn = modal_toggle_button(
+        &c,
         "startup-toggle-vis",
         unlock.show_plain,
         toggle_focused,
@@ -493,6 +503,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
 
     let quit_focused = focus == StartupModalFocus::QuitButton;
     let quit_btn = modal_button(
+        &c,
         "startup-quit",
         "Quit (Esc)",
         ModalButtonKind::Danger,
@@ -506,6 +517,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
 
     let unlock_focused = focus == StartupModalFocus::UnlockButton;
     let unlock_btn = modal_button(
+        &c,
         "startup-unlock",
         "Unlock (Enter)",
         ModalButtonKind::Primary,
@@ -573,7 +585,7 @@ pub fn startup_password_overlay(state: &AppState) -> Option<El> {
 /// interactively while one or more terminal tabs are open.
 pub fn close_confirm_overlay(state: &AppState) -> Option<El> {
     let focus = state.close_confirm?;
-    let c = chrome();
+    let c = state.chrome();
     let in_grace = state.is_modal_in_grace();
     let tab_count = state.tabs.len();
     let tabs_label = if tab_count == 1 {
@@ -600,6 +612,7 @@ pub fn close_confirm_overlay(state: &AppState) -> Option<El> {
         .child(status_el);
 
     let cancel_btn = modal_button(
+        &c,
         "close-confirm-cancel",
         "Cancel (Esc)",
         ModalButtonKind::Primary,
@@ -612,6 +625,7 @@ pub fn close_confirm_overlay(state: &AppState) -> Option<El> {
     );
 
     let close_btn = modal_button(
+        &c,
         "close-confirm-ok",
         "Close Window",
         ModalButtonKind::Danger,
@@ -652,6 +666,7 @@ pub fn close_confirm_overlay(state: &AppState) -> Option<El> {
 }
 
 fn modal_text_input(
+    c: &ChromeColors,
     edit: &TextEdit,
     key: &'static str,
     label: &'static str,
@@ -659,7 +674,6 @@ fn modal_text_input(
     focused: bool,
     opacity: f32,
 ) -> El {
-    let c = chrome();
     text_input(edit, ui_font(13.5))
         .key(key)
         .label(label)

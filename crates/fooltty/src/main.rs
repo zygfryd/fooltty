@@ -2,6 +2,7 @@
 //! Linux `--restore-fd=<N>`), Linux `SIGUSR1` live-restart self-pipe, Rune window lifecycle,
 //! and in-place `execve` loop.
 
+mod config;
 mod dump;
 mod fonts;
 mod grid_render;
@@ -106,6 +107,7 @@ pub(crate) fn on_quit_request(
     tx: &mut Tx,
 ) -> QuitResponse {
     if reason == QuitReason::SessionEnd
+        || !state.config.window.confirm_close
         || state.is_startup_locked()
         || state.tabs.is_empty()
         || state.should_close_window
@@ -125,18 +127,35 @@ fn app_id_for_session(session: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_initial_window_layout(
     restored: Option<&LiveRestartState>,
     session: Option<&str>,
     state_home: Option<&std::path::Path>,
 ) -> ((f32, f32), f32, f32) {
+    resolve_initial_window_layout_with_config(
+        restored,
+        session,
+        state_home,
+        &config::AppConfig::default(),
+    )
+}
+
+pub(crate) fn resolve_initial_window_layout_with_config(
+    restored: Option<&LiveRestartState>,
+    session: Option<&str>,
+    state_home: Option<&std::path::Path>,
+    cfg: &config::AppConfig,
+) -> ((f32, f32), f32, f32) {
+    let default_size = (cfg.window.width, cfg.window.height);
+    let default_sidebar = cfg.sidebar.width;
+    let default_split = cfg.scrollback.default_split_ratio();
+
     if let Some(r) = restored {
         let sidebar_width = r
             .sidebar_width
             .clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH);
-        let split_ratio = r
-            .split_ratio
-            .clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO);
+        let split_ratio = crate::state::clamp_split_ratio(r.split_ratio);
         return (r.window_size, sidebar_width, split_ratio);
     }
     if let Some(name) = session.map(str::trim).filter(|s| !s.is_empty()) {
@@ -145,33 +164,46 @@ pub(crate) fn resolve_initial_window_layout(
             None => term_core::scrollback_store::load_session_window_layout(name),
         };
         if let Some(layout) = saved {
-            let sidebar_width = layout.to_logical_sidebar_width().map_or(
-                crate::state::DEFAULT_SIDEBAR_WIDTH,
-                |w| w.clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH),
-            );
-            let split_ratio = layout.to_logical_split_ratio().map_or(
-                crate::state::DEFAULT_SPLIT_RATIO,
-                |r| r.clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO),
-            );
+            let sidebar_width = layout.to_logical_sidebar_width().map_or(default_sidebar, |w| {
+                w.clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH)
+            });
+            let split_ratio = layout
+                .to_logical_split_ratio()
+                .map_or(default_split, crate::state::clamp_split_ratio);
             return (layout.to_logical_window_size(), sidebar_width, split_ratio);
         }
     }
-    (
-        crate::state::DEFAULT_WINDOW_SIZE,
-        crate::state::DEFAULT_SIDEBAR_WIDTH,
-        crate::state::DEFAULT_SPLIT_RATIO,
-    )
+    (default_size, default_sidebar, default_split)
+}
+
+fn leak_font_family(name: &str, is_builtin: bool) -> &'static str {
+    if is_builtin {
+        TERMINAL_FONT_FAMILY
+    } else {
+        Box::leak(name.to_string().into_boxed_str())
+    }
 }
 
 fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
+    let (cfg, config_warnings) = config::load_or_init_config();
+    for warn in config_warnings {
+        term_core::log::log_warn(warn);
+    }
+
+    let ui_family = leak_font_family(&cfg.font.tab_bar.family, cfg.font.tab_bar.is_builtin());
+    let mono_family = leak_font_family(&cfg.font.terminal.family, cfg.font.terminal.is_builtin());
+    let terminal_font = fonts::TerminalFontSpec::from_config(&cfg.font.terminal, ui_family, mono_family);
+
     let effective_session = session
         .clone()
         .or_else(|| restored.as_ref().and_then(|r| r.session_name.clone()));
-    let (initial_size, initial_sidebar_width, initial_split_ratio) = resolve_initial_window_layout(
-        restored.as_ref(),
-        effective_session.as_deref(),
-        None,
-    );
+    let (initial_size, initial_sidebar_width, initial_split_ratio) =
+        resolve_initial_window_layout_with_config(
+            restored.as_ref(),
+            effective_session.as_deref(),
+            None,
+            &cfg,
+        );
     let app_id = app_id_for_session(effective_session.as_deref());
     let runtime_dir = match restored.as_ref() {
         Some(restored) => restored.runtime_dir.clone(),
@@ -190,13 +222,13 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
     let mut spec = AppSpec::without_init("fooltty", initial_size, root_view);
     spec.min_size = Some((480.0, 300.0));
     spec.fonts = BUNDLED_FONTS;
-    spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+    spec.families = (ui_family, mono_family);
     spec.setup = Some(setup);
     spec.poll = Some(poll);
     spec.on_key = Some(on_modifier_key);
 
     spec.with_init(move || {
-        let mut state = AppState::new_live(runtime_dir);
+        let mut state = AppState::new_live_with_config(runtime_dir, cfg, terminal_font);
         state.window_size = initial_size;
         state.sidebar_width = initial_sidebar_width;
         state.split_ratio = initial_split_ratio;

@@ -19,13 +19,18 @@ use crate::state::{
     AppState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SIDEBAR_DIVIDER_W, TabState,
 };
 use crate::view::widgets::spinner_el;
-use crate::view::{chrome, ui_font, ui_font_bold};
+use crate::view::{ChromeColors, ui_font, ui_font_bold};
 
-const TAB_ROW_H: f32 = 34.0;
 const TAB_ROW_GAP: f32 = 2.0;
 const TAB_LIST_PAD_Y: f32 = 4.0;
 const SIDEBAR_HEADER_H: f32 = 36.0;
 const DRAG_AUTOSCROLL_EDGE: f32 = 36.0;
+
+#[inline]
+fn sidebar_header_h(tab_font_size: f32) -> f32 {
+    SIDEBAR_HEADER_H.max((tab_font_size * 1.5 + 8.0).round())
+}
+
 /// One flash cycle every 1/3 second: three flashes per second while a security request is active.
 const SECURITY_FLASH_PERIOD: f32 = 1.0 / 3.0;
 const SECURITY_FLASH_STOPS: &[(f32, f32)] = &[
@@ -48,12 +53,13 @@ fn security_attention_flash() -> LoopSpec {
 }
 
 pub fn sidebar_view(state: &AppState) -> El {
-    let c = chrome();
+    let c = state.chrome();
+    let tab_font_size = state.config.font.tab_bar.size;
 
     let mut header = row()
         .key("sidebar-header")
         .w_full()
-        .h(SIDEBAR_HEADER_H)
+        .h(sidebar_header_h(tab_font_size))
         .px(10.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.sidebar_border);
@@ -64,12 +70,13 @@ pub fn sidebar_view(state: &AppState) -> El {
             .justify_between()
             .child(
                 text(state.window_app_name())
-                    .font(ui_font_bold(12.5))
+                    .font(ui_font_bold(tab_font_size))
                     .color(c.text_secondary),
             );
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = tab_font_size;
         header = header.justify_end();
     }
 
@@ -146,12 +153,12 @@ pub fn sidebar_view(state: &AppState) -> El {
         let show_drop_before = state.dragging_tab_id.is_some()
             && state.drag_target_index == Some(idx);
         if show_drop_before {
-            list = list.child(drop_indicator(format!("drop-ind-{idx}")));
+            list = list.child(drop_indicator(format!("drop-ind-{idx}"), &c));
         }
-        list = list.child(tab_row_view(state, tab, idx, tab_count));
+        list = list.child(tab_row_view(state, tab, idx, tab_count, c));
     }
     if state.dragging_tab_id.is_some() && state.drag_target_index == Some(tab_count) {
-        list = list.child(drop_indicator("drop-ind-end".into()));
+        list = list.child(drop_indicator("drop-ind-end".into(), &c));
     }
 
     col()
@@ -173,12 +180,17 @@ fn status_icon_el(color: rune::Color) -> El {
     el().key("status-tab-icon").size(12.0, 12.0).shape(shape)
 }
 
-fn drop_indicator(key: String) -> El {
-    let c = chrome();
+fn drop_indicator(key: String, c: &ChromeColors) -> El {
     el().key(key).w_full().h(2.0).radius(1.0).fill(c.accent)
 }
 
-fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) -> El {
+fn tab_row_view(
+    state: &AppState,
+    tab: &TabState,
+    idx: usize,
+    tab_count: usize,
+    c: ChromeColors,
+) -> El {
     let tab_id = tab.id;
     let is_active = !state.status_open && state.active_tab_id == tab_id;
     let is_hovered = state.hovered_tab_id == Some(tab_id);
@@ -187,6 +199,8 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
     let stalled = tab.pty_write_stall_active;
     let bell_unread = tab.bell_unread;
     let has_key = tab.has_key_icon();
+    let tab_height = state.config.sidebar.tab_height;
+    let tab_font_size = state.config.font.tab_bar.size;
 
     memo(
         format!("tab-row-{tab_id}"),
@@ -200,19 +214,27 @@ fn tab_row_view(state: &AppState, tab: &TabState, idx: usize, tab_count: usize) 
             stalled,
             bell_unread,
             has_key,
+            tab_height.to_bits(),
+            tab_font_size.to_bits(),
+            c.cache_hash(),
         ),
-        || build_tab_row_view(
-            tab_id,
-            idx,
-            tab_count,
-            is_active,
-            is_hovered,
-            is_dragging,
-            title_str,
-            stalled,
-            bell_unread,
-            has_key,
-        ),
+        || {
+            build_tab_row_view(
+                tab_id,
+                idx,
+                tab_count,
+                is_active,
+                is_hovered,
+                is_dragging,
+                title_str,
+                stalled,
+                bell_unread,
+                has_key,
+                tab_height,
+                tab_font_size,
+                c,
+            )
+        },
     )
 }
 
@@ -228,9 +250,10 @@ fn build_tab_row_view(
     stalled: bool,
     bell_unread: bool,
     has_key: bool,
+    tab_height: f32,
+    tab_font_size: f32,
+    c: ChromeColors,
 ) -> El {
-    let c = chrome();
-
     let bg = if is_active {
         c.tab_active_bg
     } else if is_hovered {
@@ -241,7 +264,11 @@ fn build_tab_row_view(
 
     let title_el = text(title_str)
         .key(format!("tab-title-{tab_id}"))
-        .font(if is_active { ui_font_bold(12.5) } else { ui_font(12.5) })
+        .font(if is_active {
+            ui_font_bold(tab_font_size)
+        } else {
+            ui_font(tab_font_size)
+        })
         .color(if is_active { c.text_primary } else { c.text_secondary })
         .truncate()
         .grow(1.0)
@@ -290,7 +317,7 @@ fn build_tab_row_view(
 
     let mut row_el = row()
         .w_full()
-        .h(TAB_ROW_H)
+        .h(tab_height)
         .px(8.0)
         .gap(6.0)
         .radius(5.0)
@@ -306,7 +333,8 @@ fn build_tab_row_view(
             }
         })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
-            let row_stride = TAB_ROW_H + TAB_ROW_GAP;
+            let tab_h = s.config.sidebar.tab_height;
+            let row_stride = tab_h + TAB_ROW_GAP;
             match drag.phase {
                 Phase::Down => {
                     s.focus_tab(tab_id);
@@ -317,11 +345,12 @@ fn build_tab_row_view(
                         s.dragging_tab_id = Some(tab_id);
 
                         let wy = drag.window_point()[1];
-                        let list_top = SIDEBAR_HEADER_H;
+                        let header_h = sidebar_header_h(s.config.font.tab_bar.size);
+                        let list_top = header_h;
                         let list_h = if s.sidebar_viewport_h > 0.0 {
                             s.sidebar_viewport_h
                         } else {
-                            (s.window_size.1 - SIDEBAR_HEADER_H).max(TAB_ROW_H)
+                            (s.window_size.1 - header_h).max(tab_h)
                         };
                         let list_bottom = list_top + list_h;
 
@@ -441,7 +470,7 @@ fn key_icon_el(tab_id: u64, color: rune::Color) -> El {
 
 /// Draggable vertical divider between sidebar and terminal viewport (Section 2).
 pub fn sidebar_resize_divider(state: &AppState) -> El {
-    let c = chrome();
+    let c = state.chrome();
     let initial_w = state.sidebar_width;
     el().key("sidebar-divider")
         .w(SIDEBAR_DIVIDER_W)
@@ -475,20 +504,22 @@ pub fn tab_hover_tooltip(state: &AppState) -> Option<El> {
     let tab_id = state.hovered_tab_id?;
     let idx = state.tabs.iter().position(|t| t.id == tab_id)?;
     let full_title = state.tabs[idx].display_title();
-    let c = chrome();
+    let c = state.chrome();
+    let tab_h = state.config.sidebar.tab_height;
+    let header_h = sidebar_header_h(state.config.font.tab_bar.size);
 
-    let row_top = SIDEBAR_HEADER_H
+    let row_top = header_h
         + TAB_LIST_PAD_Y
-        + (idx as f32) * (TAB_ROW_H + TAB_ROW_GAP)
+        + (idx as f32) * (tab_h + TAB_ROW_GAP)
         - state.sidebar_scroll_y;
-    if row_top + TAB_ROW_H < SIDEBAR_HEADER_H || row_top > state.window_size.1 {
+    if row_top + tab_h < header_h || row_top > state.window_size.1 {
         return None;
     }
 
     let x = state.sidebar_width + SIDEBAR_DIVIDER_W + 6.0;
     let y = (row_top + 2.0).clamp(
-        SIDEBAR_HEADER_H,
-        (state.window_size.1 - 36.0).max(SIDEBAR_HEADER_H),
+        header_h,
+        (state.window_size.1 - 36.0).max(header_h),
     );
 
     Some(

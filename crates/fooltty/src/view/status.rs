@@ -5,8 +5,7 @@ use term_core::log::{LogEntry, LogLevel};
 
 use crate::input::sync_focus_for_active_tab;
 use crate::state::AppState;
-use crate::view::{ChromeColors, chrome, ui_font, ui_font_bold};
-use crate::grid_render::BG_BLACK;
+use crate::view::{ChromeColors, ui_font, ui_font_bold};
 
 const STATUS_HEADER_H: f32 = 36.0;
 
@@ -24,7 +23,7 @@ const fn mono_font_bold(size: f32) -> TextStyle {
 
 /// Render the internal status tab view in place of the terminal viewport.
 pub fn status_view(state: &AppState) -> El {
-    let c = chrome();
+    let c = state.chrome();
     let count = state.status_entries.len();
     let count_label = if count == 1 {
         "1 message".to_string()
@@ -117,7 +116,7 @@ pub fn status_view(state: &AppState) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(BG_BLACK)
+        .fill(state.terminal_bg())
         .clip_rounded(0.0)
         .child(header)
         .child(list)

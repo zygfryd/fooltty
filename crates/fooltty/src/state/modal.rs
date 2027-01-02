@@ -4,7 +4,7 @@ use rune::{TextEdit, Tx};
 use ssh_agent::{RememberDuration, SignDecision};
 use zeroize::Zeroizing;
 
-use super::{AppState, MODAL_GRACE_SECS, MODAL_GRACE_WAKE_KEY};
+use super::{AppState, MODAL_GRACE_WAKE_KEY};
 
 /// Identity of the currently displayed modal on the active tab, used to detect transitions
 /// and arm the 0.5s anti-focus-stealing input grace period.
@@ -237,7 +237,7 @@ impl AppState {
         } else {
             self.ssh_modal_focus = SshModalFocus::RememberGroup;
             self.secure_modal_focus = SecureModalFocus::Input;
-            self.modal_grace_until = self.clock_secs + MODAL_GRACE_SECS;
+            self.modal_grace_until = self.clock_secs + self.config.security.modal_grace_secs();
         }
         true
     }
@@ -408,6 +408,7 @@ impl AppState {
             self.sync_modal_transition();
             return;
         }
+        let default_remember = self.config.security.ssh_default_remember;
         let req = {
             let Some(tab) = self.active_tab_mut() else {
                 return;
@@ -415,7 +416,7 @@ impl AppState {
             let Some(req) = tab.ssh_sign_queue.pop_front() else {
                 return;
             };
-            tab.ssh_remember = RememberDuration::Once;
+            tab.ssh_remember = default_remember;
             req
         };
         let tab_id = req.tab_id;

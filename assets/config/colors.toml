@@ -1,0 +1,67 @@
+# fooltty color palette and UI chrome overrides.
+# Uncomment any entry to override the built-in Konsole-matched pure-black theme.
+# Palette colors accept #RRGGBB; [ui] colors accept #RRGGBB or #RRGGBBAA.
+
+[primary]
+#foreground = "#ffffff"
+#dim_foreground = "#ffffff"
+#background = "#000000"
+#cursor = "#ffffff"
+
+[normal]
+#black = "#000000"
+#red = "#b21818"
+#green = "#18b218"
+#yellow = "#b26818"
+#blue = "#3a3dff"
+#magenta = "#b218b2"
+#cyan = "#18b2b2"
+#white = "#b2b2b2"
+
+[bright]
+#black = "#686868"
+#red = "#ff5454"
+#green = "#54ff54"
+#yellow = "#ffff54"
+#blue = "#6c76ff"
+#magenta = "#ff54ff"
+#cyan = "#54ffff"
+#white = "#ffffff"
+
+[dim]
+#black = "#181818"
+#red = "#650000"
+#green = "#006500"
+#yellow = "#654a00"
+#blue = "#000065"
+#magenta = "#5f055f"
+#cyan = "#18b2b2"
+#white = "#656565"
+
+[selection]
+#background = "#264f8a"
+#search_match = "#785c16"
+#search_active = "#e69418"
+
+[ui]
+#sidebar_bg = "#0c0d10"
+#sidebar_border = "#22252c"
+#tab_active_bg = "#1e222b"
+#tab_hover_bg = "#15181e"
+#text_primary = "#e8ebf0"
+#text_secondary = "#a8aeba"
+#text_muted = "#747a88"
+#panel_bg = "#121419"
+#panel_border = "#343844"
+#input_bg = "#08090c"
+#accent = "#66a8ff"
+#accent_bg = "#1c345c"
+#bell = "#f5b841"
+#security_key = "#4ed6e0"
+#danger = "#f56c6c"
+#danger_bg = "#4e181c"
+#success = "#62da8a"
+#success_bg = "#184226"
+#divider = "#2e323e"
+#scrollbar_thumb = "#b4bed287"
+#scrollbar_track = "#ffffff12"

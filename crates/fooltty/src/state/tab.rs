@@ -58,6 +58,7 @@ pub struct TabState {
     pub(crate) last_cell_px: (u16, u16),
     pub(crate) last_mouse_cell: Option<(u16, u16)>,
     pub bell_unread: bool,
+    pub termios_overlay_enabled: bool,
     pub termios_password_active: bool,
     pub termios_dismissed: bool,
     pub termios_caller: Option<CallerAttribution>,
@@ -94,6 +95,7 @@ impl TabState {
             last_cell_px: (0, 0),
             last_mouse_cell: None,
             bell_unread: false,
+            termios_overlay_enabled: true,
             termios_password_active: false,
             termios_dismissed: false,
             termios_caller: None,
@@ -134,7 +136,8 @@ impl TabState {
     /// Whether the centered Secure Input overlay should be displayed for this tab.
     pub fn has_secure_input_overlay(&self) -> bool {
         !self.askpass_queue.is_empty()
-            || (self.termios_password_active
+            || (self.termios_overlay_enabled
+                && self.termios_password_active
                 && !self.termios_dismissed
                 && !self.engine.is_alt_screen())
     }
@@ -202,6 +205,13 @@ impl TabState {
     /// Reactively probe PTY `termios` state (`!ECHO && ICANON` in primary buffer) for local
     /// password prompts, updating `termios_password_active` and `termios_caller`.
     pub fn refresh_termios_state(&mut self) -> bool {
+        if !self.termios_overlay_enabled {
+            if self.termios_password_active {
+                self.clear_termios_overlay();
+                return true;
+            }
+            return false;
+        }
         let Some(pty) = &self.pty else {
             return false;
         };

@@ -10,6 +10,7 @@ use crate::on_focus;
 use crate::state::AppState;
 use crate::view::root_view;
 
+mod config;
 mod keyboard;
 mod modals;
 mod mouse;

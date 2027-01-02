@@ -1,0 +1,24 @@
+# fooltty keybindings (action = "binding" or ["binding1", "binding2"]).
+# Uncomment any entry to override the built-in default; set to "" or [] to unbind.
+# Modifiers: Ctrl, Shift, Alt, LeftAlt, Cmd.
+
+#new_tab = "Ctrl+Shift+T"
+#close_tab = "Ctrl+Shift+W"
+#next_tab = "Ctrl+Tab"
+#prev_tab = "Ctrl+Shift+Tab"
+#toggle_status = ""
+#copy = "Cmd+C"
+#paste = "Cmd+V"
+#paste_primary = ""
+#copy_last_output = "Cmd+Shift+O"
+#prev_prompt = "Cmd+Up"
+#next_prompt = "Cmd+Down"
+#scroll_page_up = ["PageUp", "Shift+PageUp"]
+#scroll_page_down = ["PageDown", "Shift+PageDown"]
+#scroll_to_bottom = "Shift+End"
+#search_open = "Cmd+F"
+#search_next = ["Cmd+G", "F3"]
+#search_prev = ["Cmd+Shift+G", "Shift+F3"]
+#search_toggle_regex = "LeftAlt+X"
+#search_toggle_case = "LeftAlt+C"
+#live_restart = ""

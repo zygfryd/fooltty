@@ -24,7 +24,10 @@ use term_core::scrollback_writer::ScrollbackWriter;
 use ssh_agent::{BackingSshAgent, SshAgentHub};
 use term_core::terminal::{GridPos, SelectionKind, TerminalEngine};
 
-use crate::fonts::CellMetrics;
+use crate::config::AppConfig;
+use crate::fonts::{CellMetrics, TerminalFontSpec};
+use crate::grid_render::{GridColors, rgb_to_color};
+use crate::view::ChromeColors;
 pub use modal::{
     ActiveModalId, CloseConfirmFocus, SecureModalFocus, SshModalFocus, StartupModalFocus,
     StartupRestoreStage, StartupUnlockState,
@@ -43,6 +46,18 @@ pub const SPLIT_DIVIDER_H: f32 = 6.0;
 pub const DEFAULT_SPLIT_RATIO: f32 = 0.75;
 pub const MIN_SPLIT_RATIO: f32 = 0.20;
 pub const MAX_SPLIT_RATIO: f32 = 0.88;
+
+/// Clamp a split-scrollback top-pane ratio, preserving exact `1.0` (full-screen scrollback).
+#[inline]
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() && ratio >= 0.9999 {
+        1.0
+    } else if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    }
+}
 pub const SCROLLBAR_IDLE_SECS: f64 = 1.2;
 pub const SCROLLBAR_FADE_SECS: f64 = 0.125;
 pub const SCROLLBAR_WAKE_KEY: WakeKey = WakeKey::new(1);
@@ -50,7 +65,8 @@ pub const PTY_DRAIN_WAKE_KEY: WakeKey = WakeKey::new(2);
 pub const PTY_WRITE_STALL_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 pub const PTY_WRITE_STALL_WAKE_KEY: WakeKey = WakeKey::new(4);
 pub const MODAL_GRACE_WAKE_KEY: WakeKey = WakeKey::new(5);
-/// Half-second input guard whenever a modal overlay steals focus from the terminal.
+/// Default half-second input guard whenever a modal overlay steals focus from the terminal.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MODAL_GRACE_SECS: f64 = 0.5;
 
 /// Active context menu item list (in-window menu on Linux/headless; native `Tx::popup_menu` on macOS).
@@ -66,6 +82,8 @@ pub struct ContextMenuState {
 
 /// Top-level single-window state for `fooltty`.
 pub struct AppState {
+    pub config: AppConfig,
+    pub terminal_font: TerminalFontSpec,
     pub tabs: Vec<TabState>,
     pub active_tab_id: u64,
     pub next_tab_id: u64,
@@ -155,8 +173,18 @@ const MAX_STATUS_ENTRIES: usize = 2000;
 
 impl AppState {
     /// Construct a fresh production `AppState` using the validated startup runtime directory.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_live(runtime_dir: PathBuf) -> Self {
-        let mut s = Self::new_empty(false, runtime_dir, 0);
+        Self::new_live_with_config(runtime_dir, AppConfig::default(), TerminalFontSpec::default())
+    }
+
+    /// Construct a fresh production `AppState` with resolved user configuration and font metrics.
+    pub fn new_live_with_config(
+        runtime_dir: PathBuf,
+        config: AppConfig,
+        terminal_font: TerminalFontSpec,
+    ) -> Self {
+        let mut s = Self::new_empty(false, runtime_dir, 0, config, terminal_font);
         s.poll_status_log();
         s
     }
@@ -164,18 +192,32 @@ impl AppState {
     /// Construct a headless/test `AppState` with no OS PTYs or Unix sockets.
     #[cfg(test)]
     pub fn new_headless(cols: u16, rows: u16) -> Self {
+        Self::new_headless_with_config(cols, rows, AppConfig::default())
+    }
+
+    /// Construct a headless/test `AppState` with an explicit [`AppConfig`].
+    #[cfg(test)]
+    pub fn new_headless_with_config(cols: u16, rows: u16, config: AppConfig) -> Self {
         let runtime_dir = term_core::runtime::window_runtime_dir()
             .expect("create headless test runtime directory");
-        let mut s = Self::new_empty(true, runtime_dir, term_core::log::latest_seq());
-        let tab = TabState::new(
+        let font = TerminalFontSpec {
+            size: config.font.terminal.size,
+            line_height: config.font.terminal.effective_line_height(),
+            advance_em: crate::fonts::FANTASQUE_ADVANCE_EM,
+        };
+        let mut s = Self::new_empty(true, runtime_dir, term_core::log::latest_seq(), config, font);
+        let engine = s.new_terminal_engine(cols, rows);
+        let mut tab = TabState::new(
             1,
-            TerminalEngine::new(cols, rows),
+            engine,
             TabRuntime {
                 askpass_token: "test-token".into(),
                 fallback_title: "bash".into(),
                 ..TabRuntime::default()
             },
         );
+        tab.ssh_remember = s.config.security.ssh_default_remember;
+        tab.termios_overlay_enabled = s.config.security.termios_password_overlay;
         s.tabs.push(tab);
         s.active_tab_id = 1;
         s.next_tab_id = 2;
@@ -207,30 +249,37 @@ impl AppState {
         s
     }
 
-    fn new_empty(headless_no_pty: bool, runtime_dir: PathBuf, status_log_cursor: u64) -> Self {
+    fn new_empty(
+        headless_no_pty: bool,
+        runtime_dir: PathBuf,
+        status_log_cursor: u64,
+        config: AppConfig,
+        terminal_font: TerminalFontSpec,
+    ) -> Self {
+        let window_size = (config.window.width, config.window.height);
+        let sidebar_width = config.sidebar.width;
+        let split_ratio = config.scrollback.default_split_ratio();
         Self {
+            config,
+            terminal_font,
             tabs: Vec::new(),
             active_tab_id: 0,
             next_tab_id: 1,
             session_name: None,
             scrollback_state_home: None,
-            window_size: DEFAULT_WINDOW_SIZE,
+            window_size,
             scale: 1.0,
-            observed_window: std::cell::Cell::new((
-                DEFAULT_WINDOW_SIZE.0,
-                DEFAULT_WINDOW_SIZE.1,
-                1.0,
-            )),
+            observed_window: std::cell::Cell::new((window_size.0, window_size.1, 1.0)),
             window_focused: true,
             clock_secs: 0.0,
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_width,
             sidebar_scroll_y: 0.0,
             sidebar_scroll_max: 0.0,
             sidebar_viewport_h: 0.0,
             hovered_tab_id: None,
             dragging_tab_id: None,
             drag_target_index: None,
-            split_ratio: DEFAULT_SPLIT_RATIO,
+            split_ratio,
             scrollbar_hovered: false,
             scrollbar_dragging: false,
             scrollbar_visible_until: 0.0,
@@ -269,6 +318,38 @@ impl AppState {
             last_persisted_window_layout: None,
             next_bg_drain_index: 0,
         }
+    }
+
+    #[inline]
+    pub fn chrome(&self) -> ChromeColors {
+        self.config.colors.chrome
+    }
+
+    #[inline]
+    pub fn terminal_bg(&self) -> rune::Color {
+        rgb_to_color(self.config.colors.palette.bg)
+    }
+
+    #[inline]
+    pub fn grid_colors(&self) -> GridColors {
+        GridColors::from_colors_config(&self.config.colors)
+    }
+
+    #[inline]
+    pub fn terminal_text_style(&self) -> rune::TextStyle {
+        self.terminal_font.text_style()
+    }
+
+    /// Construct a fresh [`TerminalEngine`] using the configured scrollback limit, color palette,
+    /// and default cursor shape.
+    pub fn new_terminal_engine(&self, cols: u16, rows: u16) -> TerminalEngine {
+        TerminalEngine::with_options(
+            cols,
+            rows,
+            self.config.scrollback.lines,
+            self.config.colors.palette,
+            self.config.terminal.cursor_shape,
+        )
     }
 
     /// Consume any deferred sidebar scroll-into-view request for the active tab (set on
@@ -461,25 +542,29 @@ impl AppState {
         }
 
         let dir = self.runtime_dir.clone();
-        match ensure_askpass_helper_script(&dir) {
-            Ok(path) => self.askpass_helper_path = Some(path),
-            Err(err) => term_core::log::log_warn(format!(
-                "could not prepare askpass helper script: {err}"
-            )),
-        }
-        match AskpassServer::bind(&dir, Arc::clone(&wake_fn)) {
-            Ok(server) => self.askpass_server = Some(server),
-            Err(err) => term_core::log::log_warn(format!(
-                "could not bind askpass server: {err}"
-            )),
-        }
-        match BackingSshAgent::discover_or_spawn(&dir) {
-            Ok(backing) => {
-                self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+        if self.config.security.askpass {
+            match ensure_askpass_helper_script(&dir) {
+                Ok(path) => self.askpass_helper_path = Some(path),
+                Err(err) => term_core::log::log_warn(format!(
+                    "could not prepare askpass helper script: {err}"
+                )),
             }
-            Err(err) => term_core::log::log_warn(format!(
-                "SSH agent proxy unavailable: {err}"
-            )),
+            match AskpassServer::bind(&dir, Arc::clone(&wake_fn)) {
+                Ok(server) => self.askpass_server = Some(server),
+                Err(err) => term_core::log::log_warn(format!(
+                    "could not bind askpass server: {err}"
+                )),
+            }
+        }
+        if self.config.security.ssh_agent {
+            match BackingSshAgent::discover_or_spawn(&dir) {
+                Ok(backing) => {
+                    self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+                }
+                Err(err) => term_core::log::log_warn(format!(
+                    "SSH agent proxy unavailable: {err}"
+                )),
+            }
         }
 
         if self.tabs.is_empty() && !self.headless_no_pty && self.session_name.is_none() {
@@ -497,17 +582,23 @@ impl AppState {
 
     /// Compute terminal `(cols, rows)` for the current viewport size and display scale.
     pub fn compute_grid_dims(&self) -> (u16, u16, CellMetrics) {
-        let m = CellMetrics::measure(self.scale);
+        let m = CellMetrics::measure_with(self.terminal_font, self.scale);
         let (vw, vh) = self.viewport_rect_size();
         let cols = (vw / m.cell_w).floor().max(2.0) as u16;
         let rows = (vh / m.cell_h).floor().max(2.0) as u16;
         (cols, rows, m)
     }
 
-    /// Compute row counts `(top_rows, bottom_rows)` for 75/25 split scrollback without resizing PTY
+    /// Compute row counts `(top_rows, bottom_rows)` for split scrollback without resizing PTY
     /// or shifting the bottom live-tail pane off its unsplit row grid.
+    /// When `split_ratio >= 1.0` (`scrollback.split_percent = 0`), returns `(total, 0)` for
+    /// full-screen scrollback with no bottom live pane.
     pub fn compute_split_rows(&self, total_rows: u16, _cell_h: f32) -> (usize, usize) {
-        let total = usize::from(total_rows).max(4);
+        let total = usize::from(total_rows).max(2);
+        if self.split_ratio >= 0.9999 {
+            return (total, 0);
+        }
+        let total = total.max(4);
         let min_each = 2usize.min(total / 2);
         let top = ((total as f32 * self.split_ratio).round() as usize)
             .clamp(min_each, total.saturating_sub(min_each));
@@ -657,15 +748,16 @@ impl AppState {
             }
         };
         let token = generate_tab_token();
-        let mut engine = existing_engine.unwrap_or_else(|| TerminalEngine::new(cols, rows));
+        let mut engine = existing_engine.unwrap_or_else(|| self.new_terminal_engine(cols, rows));
 
         let (pty, pty_io, ssh_proxy, fallback_title, configured_shell_history) =
             if self.headless_no_pty {
                 (None, None, None, format!("tab-{tab_id}"), None)
             } else {
                 let mut env = HashMap::new();
-                if let (Some(askpass), Some(helper)) =
-                    (&self.askpass_server, &self.askpass_helper_path)
+                if self.config.security.askpass
+                    && let (Some(askpass), Some(helper)) =
+                        (&self.askpass_server, &self.askpass_helper_path)
                 {
                     let h = helper.to_string_lossy().into_owned();
                     env.insert("SSH_ASKPASS".into(), h.clone());
@@ -679,10 +771,13 @@ impl AppState {
                     env.insert(ENV_ASKPASS_TOKEN.into(), token.clone());
                 }
 
-                let proxy = self
-                    .ssh_hub
-                    .as_ref()
-                    .and_then(|hub| hub.spawn_tab_proxy(&self.runtime_dir, tab_id, 0, false).ok());
+                let proxy = if self.config.security.ssh_agent {
+                    self.ssh_hub
+                        .as_ref()
+                        .and_then(|hub| hub.spawn_tab_proxy(&self.runtime_dir, tab_id, 0, false).ok())
+                } else {
+                    None
+                };
                 if let Some(ref p) = proxy {
                     env.insert(
                         "SSH_AUTH_SOCK".into(),
@@ -691,20 +786,25 @@ impl AppState {
                 }
 
                 let mut cfg = PtySpawnConfig {
+                    program: (!self.config.terminal.shell.is_empty())
+                        .then(|| self.config.terminal.shell.clone()),
+                    args: self.config.terminal.shell_args.clone(),
                     cwd: cwd.clone(),
                     cols,
                     rows,
                     pixel_width: (f32::from(cols) * m.cell_w * self.scale).round() as u16,
                     pixel_height: (f32::from(rows) * m.cell_h * self.scale).round() as u16,
                     env,
-                    ..PtySpawnConfig::default()
+                    login_shell: self.config.terminal.login_shell,
                 };
                 let mut configured_hist = None;
-                if let (Some(session), Some(master), Ok(state_home)) = (
-                    self.session_name.as_deref(),
-                    self.master_key.as_ref(),
-                    self.history_state_home(),
-                ) {
+                if self.config.session.isolate_shell_history
+                    && let (Some(session), Some(master), Ok(state_home)) = (
+                        self.session_name.as_deref(),
+                        self.master_key.as_ref(),
+                        self.history_state_home(),
+                    )
+                {
                     let seed = history_seed_for_spawn(
                         forced_id,
                         active_seed_source
@@ -728,11 +828,13 @@ impl AppState {
                         }
                     }
                 }
-                let banner = format_shell_launch_banner(
-                    &cfg,
-                    configured_hist.as_ref().map(|c| c.history.shell),
-                );
-                let _ = engine.feed(banner.as_bytes());
+                if self.config.terminal.show_launch_banner {
+                    let banner = format_shell_launch_banner(
+                        &cfg,
+                        configured_hist.as_ref().map(|c| c.history.shell),
+                    );
+                    let _ = engine.feed(banner.as_bytes());
+                }
                 let pty = PtySession::spawn(&cfg).map_err(|e| io::Error::other(e.to_string()))?;
                 if let Some(ref pr) = proxy {
                     pr.set_shell_pid(pty.child_pid());
@@ -756,6 +858,8 @@ impl AppState {
                 fallback_title,
             },
         );
+        tab.ssh_remember = self.config.security.ssh_default_remember;
+        tab.termios_overlay_enabled = self.config.security.termios_password_overlay;
         if let Some(configured) = configured_shell_history {
             tab.shell_history = Some(configured.history);
             tab.shell_history_initial_sync = configured.initial_sync;
