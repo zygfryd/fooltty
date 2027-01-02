@@ -59,6 +59,8 @@ pub struct ContextMenuState {
     pub y: f32,
     pub selected_text: Option<String>,
     pub link_url: Option<String>,
+    pub command_text: Option<String>,
+    pub output_text: Option<String>,
 }
 
 /// Top-level single-window state for `fooltty`.

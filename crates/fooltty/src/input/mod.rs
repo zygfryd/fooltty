@@ -378,6 +378,23 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             });
             return true;
         }
+        // Copy last OSC 133 command output: Ctrl+Shift+O (Linux) or Cmd+Shift+O (macOS)
+        let is_copy_last_output = key_ascii_char(ev, tx) == Some('o')
+            && if is_mac {
+                ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt
+            } else {
+                ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && !ev.mods.logo
+            };
+        if is_copy_last_output
+            && state
+                .active_tab()
+                .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.has_osc133_prompts())
+        {
+            if let Some(output) = state.active_tab().and_then(|t| t.engine.last_command_output()) {
+                tx.copy(output);
+            }
+            return true;
+        }
     }
 
     // 7. Route remaining keys to the active terminal PTY if no text field has focus.
@@ -390,8 +407,39 @@ pub fn on_key_capture(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
 /// Fallback key handler for keys delivered directly to the terminal viewport.
 pub fn handle_terminal_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let is_mac = matches!(tx.key_platform(), KeyPlatform::Mac);
     let is_alt_gr = tx.key_modifier_state().alt_graph() || state.right_alt_held;
     let alt_for_term = ev.mods.alt && !is_alt_gr;
+
+    // OSC 133 prompt-to-prompt scrollback jump:
+    // Ctrl+Shift+Up / Ctrl+Shift+Down (Linux) or Cmd+Up / Cmd+Down (macOS) on primary screen.
+    if matches!(ev.key, Key::Up | Key::Down) && !is_alt_gr && !alt_for_term {
+        let is_prompt_jump = if is_mac {
+            ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift
+        } else {
+            ev.mods.ctrl && ev.mods.shift && !ev.mods.logo
+        };
+        if is_prompt_jump
+            && state
+                .active_tab()
+                .is_some_and(|t| !t.engine.is_alt_screen() && t.engine.has_osc133_prompts())
+        {
+            let jumped = if let Some(tab) = state.active_tab_mut() {
+                if ev.key == Key::Up {
+                    tab.engine.jump_prev_prompt()
+                } else {
+                    tab.engine.jump_next_prompt()
+                }
+            } else {
+                false
+            };
+            if jumped {
+                state.poke_scrollbar();
+                state.schedule_scrollbar_wake(tx);
+            }
+            return true;
+        }
+    }
 
     // Shift+End collapses split scrollback back to 100% live view (leaving plain End free for Readline).
     if ev.key == Key::End && ev.mods.shift && !ev.mods.ctrl && !alt_for_term

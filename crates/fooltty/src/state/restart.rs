@@ -193,6 +193,7 @@ fn perform_session_restore(
                 .then(|| Zeroizing::new(snapshot_screen_text(&engine)));
             if alt_text.is_some() || !loaded.bytes.is_empty() {
                 engine.reset_input_parser();
+                engine.finalize_open_command();
                 let mut reset = String::from(
                     "\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1007l\x1b[?1004l\x1b[?12l\x1b[?25h\x1b[20l\x1b>\x1b(B\x1b)B\x0f\x1b[2 q\x1b[3g",
                 );

@@ -376,15 +376,21 @@ pub fn on_terminal_secondary_press(
     let (cols, _, metrics) = state.compute_grid_dims();
     let pos = local_xy_to_grid_pos(ev.x, ev.y, metrics, cols, pane_rows, start_grid_line);
 
-    let (selected_text, link_url) = match state.active_tab() {
+    let (selected_text, link_url, command_text, output_text) = match state.active_tab() {
         Some(tab) => (
             tab.engine.selected_text(),
             tab.engine.link_at(pos.line, pos.col),
+            tab.engine.command_text_at(pos),
+            tab.engine.output_text_at(pos),
         ),
         None => return,
     };
 
-    if selected_text.is_none() && link_url.is_none() {
+    if selected_text.is_none()
+        && link_url.is_none()
+        && command_text.is_none()
+        && output_text.is_none()
+    {
         state.context_menu = None;
         return;
     }
@@ -399,9 +405,17 @@ pub fn on_terminal_secondary_press(
         if link_url.is_some() {
             items.push(PopupItem::new("copy_link", "Copy Link"));
         }
+        if command_text.is_some() {
+            items.push(PopupItem::new("copy_command", "Copy Command"));
+        }
+        if output_text.is_some() {
+            items.push(PopupItem::new("copy_output", "Copy Output"));
+        }
         let menu = PopupMenu::new().items(items);
         let sel_clone = selected_text.clone();
         let link_clone = link_url.clone();
+        let cmd_clone = command_text.clone();
+        let out_clone = output_text.clone();
         tx.popup_menu(menu, press, move |_s: &mut AppState, picked, tx| match picked {
             Some("copy") => {
                 if let Some(txt) = sel_clone {
@@ -413,6 +427,16 @@ pub fn on_terminal_secondary_press(
                     tx.copy(url);
                 }
             }
+            Some("copy_command") => {
+                if let Some(cmd) = cmd_clone {
+                    tx.copy(cmd);
+                }
+            }
+            Some("copy_output") => {
+                if let Some(out) = out_clone {
+                    tx.copy(out);
+                }
+            }
             _ => {}
         });
     } else {
@@ -421,6 +445,8 @@ pub fn on_terminal_secondary_press(
             y: press.y,
             selected_text,
             link_url,
+            command_text,
+            output_text,
         });
     }
 }

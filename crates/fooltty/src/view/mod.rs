@@ -124,17 +124,39 @@ fn context_menu_overlay(state: &AppState) -> Option<El> {
         .fill(c.panel_bg)
         .border(1.0, c.panel_border);
 
+    let mut item_count = 0usize;
     if let Some(item) = context_menu_item("ctx-copy", "Copy", menu.selected_text.clone(), &c) {
         items = items.child(item);
+        item_count += 1;
     }
     if let Some(item) =
         context_menu_item("ctx-copy-link", "Copy Link", menu.link_url.clone(), &c)
     {
         items = items.child(item);
+        item_count += 1;
+    }
+    if let Some(item) = context_menu_item(
+        "ctx-copy-command",
+        "Copy Command",
+        menu.command_text.clone(),
+        &c,
+    ) {
+        items = items.child(item);
+        item_count += 1;
+    }
+    if let Some(item) = context_menu_item(
+        "ctx-copy-output",
+        "Copy Output",
+        menu.output_text.clone(),
+        &c,
+    ) {
+        items = items.child(item);
+        item_count += 1;
     }
 
+    let menu_h = 10.0 + (item_count as f32) * 30.0;
     let x = menu.x.clamp(4.0, (state.window_size.0 - 164.0).max(4.0));
-    let y = menu.y.clamp(4.0, (state.window_size.1 - 80.0).max(4.0));
+    let y = menu.y.clamp(4.0, (state.window_size.1 - menu_h - 4.0).max(4.0));
 
     Some(
         el().key("context-menu-backdrop")

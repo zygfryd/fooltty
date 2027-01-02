@@ -6,7 +6,7 @@ A security-focused terminal emulator for Linux and macOS written in Rust, built 
 
 - **Vertical tab sidebar** with resizable width, drag-to-reorder tabs, unread bell badges, and security prompt indicators.
 - **Split scrollback & search**: scrolling up splits the viewport so the live prompt stays visible at the bottom without resizing the PTY; built-in scrollback search supports regex and case-sensitivity toggles.
-- **Modern terminal emulation**: Kitty Keyboard Protocol, X10/UTF-8/SGR mouse reporting (`Shift` for local selection), OSC 8 hyperlinks, bracketed paste, focus reporting, and bundled Fantasque Sans Mono Nerd Font.
+- **Modern terminal emulation**: Kitty Keyboard Protocol, X10/UTF-8/SGR mouse reporting (`Shift` for local selection), OSC 8 hyperlinks, OSC 133 semantic prompts (prompt-to-prompt jumping and Copy Command / Copy Output), bracketed paste, focus reporting, and bundled Fantasque Sans Mono Nerd Font.
 - **Encrypted named sessions (`--session <name>`)**: password-protected persistent sessions that restore tab order, working directories, encrypted scrollback, and isolated per-tab shell history (`bash` and `zsh`). Launching without `--session` is completely ephemeral.
 - **Integrated per-tab SSH agent proxy**: gates signing requests per tab with caller attribution and in-memory allow/deny policies (`once`, `1m`, `1h`, `1d`, `1w`) that clear on tab close or restart.
 - **Built-in askpass & secure input**: intercepts `SSH_ASKPASS` / `GIT_ASKPASS` / `SUDO_ASKPASS` and local no-echo PTY password prompts with a centered secure-input overlay and focus-steal protection.
@@ -39,6 +39,8 @@ Run `fooltty --help` for all CLI flags.
 | Toggle regex / match case | `Left Alt+X` / `Left Alt+C` | `Left Alt+X` / `Left Alt+C` |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Copy / paste (PRIMARY) | `Ctrl+Insert` / `Shift+Insert` | — |
+| Copy last command output (OSC 133) | `Ctrl+Shift+O` | `Cmd+Shift+O` |
+| Previous / next prompt (OSC 133) | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | `Cmd+Up` / `Cmd+Down` |
 | Scrollback page up / down | `PageUp` / `PageDown` | `PageUp` / `PageDown` |
 | Return to live view | `Shift+End` | `Shift+End` |
 | Live restart in place | `Ctrl+Shift+R` | — |

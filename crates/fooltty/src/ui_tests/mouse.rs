@@ -306,3 +306,69 @@ fn mouse_wheel_supports_vertical_horizontal_alt_scroll_1007_and_shift_override()
     rt.frame(1.0 / 60.0);
     assert!(take_writes(&rt).is_empty());
 }
+
+#[test]
+fn osc133_right_click_context_menu_offers_and_copies_command_and_output() {
+    let mut rt = make_headless_app();
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo hello\r\n\x1b]133;C\x07hello\r\nworld\r\n\x1b]133;D;0\x07",
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Right-click on the command's output row (row 1) -> context menu exposes Copy Command & Copy Output.
+    let (x, y) = cell_center(&rt, 2, 1);
+    rt.secondary_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+
+    let menu = rt
+        .state
+        .context_menu
+        .as_ref()
+        .expect("right-click on OSC 133 block must open context menu");
+    assert_eq!(menu.command_text.as_deref(), Some("echo hello"));
+    assert_eq!(menu.output_text.as_deref(), Some("hello\nworld"));
+
+    // Click "Copy Output" item -> copies exact output and dismisses menu.
+    let (bx, by) = rt
+        .find("ctx-copy-output")
+        .expect("ctx-copy-output menu item must be rendered");
+    rt.pointer_down(bx, by);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.context_menu.is_none());
+    let copied_out = rt
+        .take_copy_request()
+        .expect("clicking Copy Output must copy command output");
+    assert_eq!(copied_out.content().text(), "hello\nworld");
+
+    // Re-open menu and click "Copy Command".
+    rt.secondary_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    let (cx, cy) = rt
+        .find("ctx-copy-command")
+        .expect("ctx-copy-command menu item must be rendered");
+    rt.pointer_down(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    let copied_cmd = rt
+        .take_copy_request()
+        .expect("clicking Copy Command must copy command text");
+    assert_eq!(copied_cmd.content().text(), "echo hello");
+
+    // Right-click on a blank row below the finished block -> no context menu.
+    let (empty_x, empty_y) = cell_center(&rt, 2, 10);
+    rt.secondary_down(empty_x, empty_y);
+    rt.frame(1.0 / 60.0);
+    rt.secondary_up(empty_x, empty_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.context_menu.is_none());
+}
+

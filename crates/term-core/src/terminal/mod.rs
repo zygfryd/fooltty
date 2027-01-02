@@ -4,12 +4,14 @@
 //! - Dual-viewport snapshot support (single 100% live or MUD-style 75/25 split scrollback)
 //! - Full scrollback search (literal / regex, case-insensitive / match-case)
 //! - Mouse text selection (char, word, logical wrapped line)
-//! - OSC 0/2 title, OSC 7 CWD, OSC 8 hyperlinks, plain URL detection, and BEL notifications.
+//! - OSC 0/2 title, OSC 7 CWD, OSC 8 hyperlinks, OSC 133 semantic prompts, plain URL detection, and BEL notifications.
 
+mod osc133;
 mod palette;
 mod snapshot;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -20,9 +22,12 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, Rgb};
+use serde::{Deserialize, Serialize};
 
 use crate::DEFAULT_SCROLLBACK_LINES;
 
+pub use osc133::CommandBlock;
+use osc133::{Osc133Scanner, Osc133State, TermTracker};
 pub use palette::{
     CellLink, CellView, ColorPalette, RenderCell, RenderRow, RgbColor, TermCursorShape,
     UnderlineStyle,
@@ -32,7 +37,7 @@ pub use snapshot::VtSnapshot;
 use snapshot::{write_grid_as_vt_replay, write_vt_trailer};
 
 /// Signed grid position (`Line(i32)`, `Column(usize)`), inclusive on both ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridPos {
     pub line: i32,
     pub col: usize,
@@ -262,6 +267,8 @@ pub struct TerminalEngine {
     sink: Arc<SharedEventSink>,
     palette: ColorPalette,
     osc7: Osc7Scanner,
+    osc133_scanner: Osc133Scanner,
+    osc133: Osc133State,
     title: Option<String>,
     osc7_cwd: Option<PathBuf>,
     selection: Option<TextSelection>,
@@ -299,6 +306,8 @@ impl TerminalEngine {
             sink,
             palette,
             osc7: Osc7Scanner::default(),
+            osc133_scanner: Osc133Scanner::default(),
+            osc133: Osc133State::new(rows),
             title: None,
             osc7_cwd: None,
             selection: None,
@@ -318,7 +327,28 @@ impl TerminalEngine {
             self.osc7_cwd = Some(cwd.clone());
         }
 
-        self.processor.advance(&mut self.term, bytes);
+        let mut offset = 0usize;
+        while let Some((next_offset, osc133_ev)) = self.osc133_scanner.next_event(bytes, offset) {
+            if next_offset > offset {
+                let mut tracker = TermTracker {
+                    term: &mut self.term,
+                    osc133: &mut self.osc133,
+                };
+                self.processor.advance(&mut tracker, &bytes[offset..next_offset]);
+            }
+            if !self.is_alt_screen() {
+                let pos = self.cursor_grid_pos();
+                self.osc133.record_event(osc133_ev, pos);
+            }
+            offset = next_offset;
+        }
+        if offset < bytes.len() {
+            let mut tracker = TermTracker {
+                term: &mut self.term,
+                osc133: &mut self.osc133,
+            };
+            self.processor.advance(&mut tracker, &bytes[offset..]);
+        }
         self.generation = self.generation.wrapping_add(1);
 
         let mut events = if self
@@ -360,8 +390,17 @@ impl TerminalEngine {
         if self.cols() == cols && self.rows() == rows {
             return;
         }
+        let resize_anchors = if !self.is_alt_screen() {
+            self.osc133.capture_resize_anchors(self.term.grid())
+        } else {
+            None
+        };
         let dims = TermDimensions { cols: usize::from(cols), lines: usize::from(rows) };
         self.term.resize(dims);
+        self.osc133.reset_scroll_region(rows);
+        if let Some(anchors) = resize_anchors {
+            self.osc133.apply_resize_anchors(anchors, self.term.grid());
+        }
         self.selection = None;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -375,6 +414,8 @@ impl TerminalEngine {
     /// Discard any partial escape/UTF-8 parser state (used when a restored replay is cut off).
     pub fn reset_input_parser(&mut self) {
         self.processor = Processor::new();
+        self.osc7.reset();
+        self.osc133_scanner.reset();
     }
 
     #[inline]
@@ -864,6 +905,247 @@ impl TerminalEngine {
         find_url_at_byte(&text, target_byte)
     }
 
+    // --- OSC 133 Semantic Prompt Navigation & Command/Output Extraction ---
+
+    #[inline]
+    fn cursor_grid_pos(&self) -> GridPos {
+        let grid = self.term.grid();
+        let line = grid.cursor.point.line.0;
+        let col = if grid.cursor.input_needs_wrap {
+            grid.columns()
+        } else {
+            grid.cursor.point.column.0
+        };
+        GridPos::new(line, col)
+    }
+
+    /// Whether any OSC 133 command/prompt blocks have been recorded on the primary screen.
+    #[inline]
+    pub fn has_osc133_prompts(&self) -> bool {
+        !self.osc133.is_empty()
+    }
+
+    /// All retained OSC 133 command blocks ordered from oldest to newest.
+    #[inline]
+    pub fn command_blocks(&self) -> &VecDeque<CommandBlock> {
+        self.osc133.blocks()
+    }
+
+    /// Largest prompt start line strictly above `from_line` still present in scrollback/viewport.
+    pub fn prev_prompt_line(&self, from_line: i32) -> Option<i32> {
+        let min_line = -(self.history_size() as i32);
+        self.osc133.prev_prompt_line(from_line, min_line)
+    }
+
+    /// Smallest prompt start line strictly below `from_line` still present in scrollback/viewport.
+    pub fn next_prompt_line(&self, from_line: i32) -> Option<i32> {
+        let min_line = -(self.history_size() as i32);
+        self.osc133.next_prompt_line(from_line, min_line)
+    }
+
+    /// Scroll up to the previous OSC 133 prompt above the current scrollback top line.
+    /// Returns `true` if `display_offset` changed.
+    pub fn jump_prev_prompt(&mut self) -> bool {
+        if self.is_alt_screen() {
+            return false;
+        }
+        let cur_offset = self.display_offset();
+        let top_line = -(cur_offset as i32);
+        let Some(target) = self.prev_prompt_line(top_line) else {
+            return false;
+        };
+        if target >= 0 {
+            return false;
+        }
+        let target_offset = (-target) as usize;
+        self.scroll_to_offset(target_offset);
+        self.display_offset() != cur_offset
+    }
+
+    /// Scroll down to the next OSC 133 prompt below the current scrollback top line,
+    /// collapsing back to live view (`display_offset == 0`) once past the last scrollback prompt.
+    /// Returns `true` if `display_offset` changed.
+    pub fn jump_next_prompt(&mut self) -> bool {
+        if self.is_alt_screen() {
+            return false;
+        }
+        let cur_offset = self.display_offset();
+        if cur_offset == 0 {
+            return false;
+        }
+        let top_line = -(cur_offset as i32);
+        if let Some(target) = self.next_prompt_line(top_line)
+            && target < 0
+        {
+            self.scroll_to_offset((-target) as usize);
+        } else {
+            self.scroll_to_bottom();
+        }
+        self.display_offset() != cur_offset
+    }
+
+    /// Finalize an in-progress OSC 133 command block at the current cursor position
+    /// (used when restoring a saved scrollback session before starting a fresh shell).
+    pub fn finalize_open_command(&mut self) {
+        if !self.is_alt_screen() {
+            let pos = self.cursor_grid_pos();
+            self.osc133.finalize_open_command(pos);
+        }
+    }
+
+    /// Extract the command text (`OSC 133;B..C`) for the command block covering `pos`.
+    pub fn command_text_at(&self, pos: GridPos) -> Option<String> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let idx = self.osc133.block_index_at(pos, self.active_block_end_line())?;
+        self.extract_block_command(idx)
+    }
+
+    /// Extract the command output (`OSC 133;C..D`) for the command block covering `pos`.
+    pub fn output_text_at(&self, pos: GridPos) -> Option<String> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let idx = self.osc133.block_index_at(pos, self.active_block_end_line())?;
+        self.extract_block_output(idx)
+    }
+
+    /// Extract the output of the most recently executed OSC 133 command (`output_start.is_some()`).
+    pub fn last_command_output(&self) -> Option<String> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let idx = self
+            .osc133
+            .blocks()
+            .iter()
+            .rposition(|b| b.output_start.is_some())?;
+        self.extract_block_output(idx)
+    }
+
+    fn active_block_end_line(&self) -> i32 {
+        let cur_line = self.term.grid().cursor.point.line.0;
+        let (_, l_end) = self.expand_logical_line(self.clamp_pos(GridPos::new(cur_line, 0)));
+        l_end.line
+    }
+
+    fn extract_block_command(&self, idx: usize) -> Option<String> {
+        let blocks = self.osc133.blocks();
+        let block = blocks.get(idx)?;
+        let cmd_start = block.command_start?;
+        let end_exclusive = if let Some(out_start) = block.output_start {
+            out_start
+        } else if let Some(end) = block.output_end {
+            end
+        } else if let Some(next) = blocks.get(idx + 1) {
+            next.prompt_start
+        } else {
+            GridPos::new(self.active_block_end_line().saturating_add(1), 0)
+        };
+        let raw = self.extract_grid_range(cmd_start, end_exclusive)?;
+        let trimmed = raw.trim_end();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+    }
+
+    fn extract_block_output(&self, idx: usize) -> Option<String> {
+        let blocks = self.osc133.blocks();
+        let block = blocks.get(idx)?;
+        let out_start = block.output_start?;
+        let end_exclusive = if let Some(end) = block.output_end {
+            end
+        } else if let Some(next) = blocks.get(idx + 1) {
+            next.prompt_start
+        } else {
+            self.cursor_grid_pos()
+        };
+        let mut text = self.extract_grid_range(out_start, end_exclusive)?;
+        // When a shell emits `OSC 133;C` at the end of the command line before Enter's newline,
+        // `out_start.col > 0` produces a single empty leading line before the actual output.
+        if out_start.col > 0
+            && let Some(stripped) = text.strip_prefix('\n')
+        {
+            text = stripped.to_owned();
+        }
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn extract_grid_range(&self, start: GridPos, end_exclusive: GridPos) -> Option<String> {
+        if end_exclusive <= start {
+            return None;
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 {
+            return None;
+        }
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (grid.screen_lines() as i32) - 1;
+
+        let (mut s_line, mut s_col) = (start.line, start.col);
+        if s_col >= cols {
+            s_line = s_line.saturating_add(1);
+            s_col = 0;
+        }
+        if s_line < min_line {
+            s_line = min_line;
+            s_col = 0;
+        }
+        if s_line > max_line {
+            return None;
+        }
+
+        let (mut e_line, mut e_col) = if end_exclusive.col == 0 {
+            (end_exclusive.line.saturating_sub(1), cols - 1)
+        } else {
+            (end_exclusive.line, (end_exclusive.col - 1).min(cols - 1))
+        };
+        if e_line < min_line {
+            return None;
+        }
+        if e_line > max_line {
+            e_line = max_line;
+            e_col = cols - 1;
+        }
+        if e_line < s_line || (e_line == s_line && e_col < s_col) {
+            return None;
+        }
+
+        let mut out = String::new();
+        for line_num in s_line..=e_line {
+            let row = &grid[Line(line_num)];
+            let c0 = if line_num == s_line { s_col } else { 0 };
+            let c1 = if line_num == e_line { e_col } else { cols - 1 };
+            let line_start = out.len();
+            for c in c0..=c1 {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                out.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &z in zw {
+                        out.push(z);
+                    }
+                }
+            }
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if line_num < e_line {
+                if !wraps {
+                    let trimmed = out[line_start..].trim_end_matches(' ').len();
+                    out.truncate(line_start + trimmed);
+                    out.push('\n');
+                }
+            } else {
+                let trimmed = out[line_start..].trim_end_matches(' ').len();
+                out.truncate(line_start + trimmed);
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     // --- State Snapshot Export / Import (used by Linux memfd live restart) ---
 
     /// Export full VT state, capturing BOTH alternate and underlying primary scrollback buffers
@@ -903,6 +1185,7 @@ impl TerminalEngine {
             cursor_shape,
             title: self.title.clone(),
             osc7_cwd: self.osc7_cwd.clone(),
+            command_blocks: self.osc133.export_blocks(),
             vt_replay,
         }
     }
@@ -912,8 +1195,11 @@ impl TerminalEngine {
         self.resize(snap.cols, snap.rows, 9, 19);
         self.title = snap.title.clone();
         self.osc7_cwd = snap.osc7_cwd.clone();
+        self.osc7.reset();
+        self.osc133_scanner.reset();
 
         self.processor.advance(&mut self.term, &snap.vt_replay);
+        self.osc133.restore_blocks(&snap.command_blocks, snap.rows);
         if snap.primary_active && snap.display_offset > 0 {
             self.scroll_to_offset(snap.display_offset);
         }
@@ -940,6 +1226,11 @@ enum Osc7State {
 }
 
 impl Osc7Scanner {
+    fn reset(&mut self) {
+        self.state = Osc7State::Ground;
+        self.buf.clear();
+    }
+
     fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
         let mut latest = None;
         let mut i = 0;

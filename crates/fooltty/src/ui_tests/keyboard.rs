@@ -235,3 +235,127 @@ fn decset_1004_focus_reporting_emits_on_window_focus_and_tab_switch() {
         vec![b"\x1b[O".to_vec()]
     );
 }
+
+#[test]
+fn osc133_prompt_jump_shortcuts_navigate_split_scrollback_and_respect_alt_screen() {
+    let mut rt = make_headless_app();
+
+    // Without any OSC 133 prompts, Ctrl+Shift+Up forwards to the PTY normally.
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(take_writes(&rt), vec![b"\x1b[1;6A".to_vec()]);
+
+    // Feed enough OSC 133 commands to push earlier prompts into scrollback.
+    rt.update(|s, _| {
+        let engine = &mut s.active_tab_mut().unwrap().engine;
+        for i in 0..12 {
+            let chunk = format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07line-{i}-a\r\nline-{i}-b\r\nline-{i}-c\r\n\x1b]133;D;0\x07"
+            );
+            engine.feed(chunk.as_bytes());
+        }
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    });
+    rt.frame(1.0 / 60.0);
+
+    let neg_prompts: Vec<i32> = rt
+        .state
+        .active_tab()
+        .unwrap()
+        .engine
+        .command_blocks()
+        .iter()
+        .map(|b| b.prompt_start.line)
+        .filter(|&ln| ln < 0)
+        .collect();
+    assert!(neg_prompts.len() >= 2, "expected prompts in scrollback: {neg_prompts:?}");
+
+    // Linux: Ctrl+Shift+Up jumps to newest scrollback prompt and opens split scrollback.
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert!(take_writes(&rt).is_empty(), "prompt jump must not leak to PTY");
+    assert_eq!(
+        rt.state.active_tab().unwrap().engine.display_offset(),
+        (-neg_prompts[neg_prompts.len() - 1]) as usize
+    );
+    assert!(rt.find("scrollback-pane").is_some());
+
+    // Ctrl+Shift+Up again jumps to the earlier prompt.
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_tab().unwrap().engine.display_offset(),
+        (-neg_prompts[neg_prompts.len() - 2]) as usize
+    );
+
+    // Ctrl+Shift+Down steps forward, and a second press collapses back to live view.
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_tab().unwrap().engine.display_offset(),
+        (-neg_prompts[neg_prompts.len() - 1]) as usize
+    );
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().engine.display_offset(), 0);
+    assert!(rt.find("scrollback-pane").is_none());
+
+    // macOS: Cmd+Up / Cmd+Down jump prompts.
+    let orig_platform = rt.key_platform();
+    rt.set_key_platform(rune::KeyPlatform::Mac);
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::CMD });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_tab().unwrap().engine.display_offset(),
+        (-neg_prompts[neg_prompts.len() - 1]) as usize
+    );
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::CMD });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_tab().unwrap().engine.display_offset(), 0);
+
+    // Alternate screen: Ctrl+Shift+Up forwards directly to the TUI app.
+    rt.set_key_platform(orig_platform);
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.feed(b"\x1b[?1049h");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::CTRL | Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(take_writes(&rt), vec![b"\x1b[1;6A".to_vec()]);
+}
+
+#[test]
+fn osc133_copy_last_output_shortcut_copies_output_without_leaking_to_pty() {
+    let mut rt = make_headless_app();
+    rt.update(|s, _| {
+        s.active_tab_mut().unwrap().engine.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07alpha\r\nbeta\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Linux: Ctrl+Shift+O copies the last executed command's output.
+    rt.key(KeyEvent {
+        key: Key::Command('o'),
+        mods: Mods::CTRL | Mods::SHIFT,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(take_writes(&rt).is_empty());
+    let copied = rt
+        .take_copy_request()
+        .expect("Ctrl+Shift+O must copy last command output");
+    assert_eq!(copied.content().text(), "alpha\nbeta");
+
+    // macOS: Cmd+Shift+O copies the last executed command's output.
+    rt.set_key_platform(rune::KeyPlatform::Mac);
+    rt.key(KeyEvent {
+        key: Key::Command('o'),
+        mods: Mods::CMD | Mods::SHIFT,
+    });
+    rt.frame(1.0 / 60.0);
+    let copied_mac = rt
+        .take_copy_request()
+        .expect("Cmd+Shift+O must copy last command output on macOS");
+    assert_eq!(copied_mac.content().text(), "alpha\nbeta");
+}
+

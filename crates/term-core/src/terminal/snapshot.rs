@@ -13,6 +13,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use serde::{Deserialize, Serialize};
 
+use super::osc133::CommandBlock;
 use super::palette::{
     ColorPalette, ResolvedCellStyle, TermCursorShape, UnderlineStyle, resolve_cell_style,
 };
@@ -30,6 +31,8 @@ pub struct VtSnapshot {
     pub cursor_shape: TermCursorShape,
     pub title: Option<String>,
     pub osc7_cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub command_blocks: Vec<CommandBlock>,
     /// Compact VT replay stream (raw bytes, stored outside JSON in the `memfd` binary envelope).
     #[serde(skip)]
     pub vt_replay: Vec<u8>,

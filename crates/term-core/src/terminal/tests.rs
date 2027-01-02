@@ -298,3 +298,278 @@ fn tracks_kitty_keyboard_modes_app_keypad_lnm_focus_and_snapshot_roundtrip() {
     assert!(!restored.is_line_feed_new_line());
     assert!(!restored.is_focus_reporting());
 }
+
+#[test]
+fn osc133_tracks_prompts_commands_output_exit_codes_and_chunk_splits() {
+    let mut engine = TerminalEngine::new(20, 10);
+    assert!(!engine.has_osc133_prompts());
+
+    // Command 1: BEL terminators, split mid-sequence across feed() calls, plus continuation prompt k=s.
+    let cmd1 = concat!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo hello world\r\n",
+        "\x1b]133;A;k=s\x07> \x1b]133;B\x07",
+        "\x1b]133;C\x07hello\r\nworld\r\n",
+        "\x1b]133;D;0;aid=42\x07",
+    );
+    for chunk in cmd1.as_bytes().chunks(3) {
+        engine.feed(chunk);
+    }
+
+    // Command 2: ST terminators, 133;C emitted BEFORE \r\n, output without trailing newline, exit 127.
+    engine.feed(
+        b"\x1b]133;A;k=i\x1b\\$ \x1b]133;B\x1b\\printf ok\x1b]133;C\x1b\\\r\nok\x1b]133;D;127\x1b\\\r\n",
+    );
+
+    // Command 3: Same-line prompt redraw (SIGWINCH / async prompt) must not duplicate the block.
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\r\x1b[K\x1b]133;A\x07[git] $ \x1b]133;B\x07draft");
+
+    assert!(engine.has_osc133_prompts());
+    let blocks = engine.command_blocks();
+    assert_eq!(blocks.len(), 3, "blocks={blocks:?}");
+    assert_eq!(blocks[0].exit_code, Some(0));
+    assert_eq!(blocks[1].exit_code, Some(127));
+    assert_eq!(blocks[2].exit_code, None);
+
+    // Command 1 starts on line 0: command text and output text.
+    assert_eq!(
+        engine.command_text_at(GridPos::new(0, 0)).as_deref(),
+        Some("echo hello world\n>")
+    );
+    assert_eq!(
+        engine.output_text_at(GridPos::new(2, 1)).as_deref(),
+        Some("hello\nworld")
+    );
+
+    // Command 2: 133;C before \r\n strips the single leading empty newline, preserves no-newline output.
+    let cmd2_line = blocks[1].prompt_start.line;
+    assert_eq!(
+        engine.command_text_at(GridPos::new(cmd2_line, 3)).as_deref(),
+        Some("printf ok")
+    );
+    assert_eq!(
+        engine.output_text_at(GridPos::new(cmd2_line + 1, 0)).as_deref(),
+        Some("ok")
+    );
+
+    // Command 3 (active open prompt): command text works, output is None, and last_command_output
+    // skips the fresh prompt to return Command 2's output.
+    let cmd3_line = blocks[2].prompt_start.line;
+    assert_eq!(
+        engine.command_text_at(GridPos::new(cmd3_line, 0)).as_deref(),
+        Some("draft")
+    );
+    assert_eq!(engine.output_text_at(GridPos::new(cmd3_line, 0)), None);
+    assert_eq!(engine.last_command_output().as_deref(), Some("ok"));
+
+    // Blank viewport row below the latest prompt returns None.
+    assert_eq!(engine.command_text_at(GridPos::new(9, 0)), None);
+    assert_eq!(engine.output_text_at(GridPos::new(9, 0)), None);
+}
+
+#[test]
+fn osc133_handles_full_width_input_needs_wrap_output() {
+    let mut engine = TerminalEngine::new(5, 4);
+    // Exact 5-char output with no trailing newline leaves cursor.input_needs_wrap == true when 133;D arrives.
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cat\r\n\x1b]133;C\x0712345\x1b]133;D;0\x07\r\n");
+    assert_eq!(engine.last_command_output().as_deref(), Some("12345"));
+    assert_eq!(
+        engine.command_text_at(GridPos::new(0, 0)).as_deref(),
+        Some("cat")
+    );
+}
+
+#[test]
+fn osc133_tracks_scrolling_prompt_jumps_clear_alt_screen_and_ring_buffer_eviction() {
+    let mut engine = TerminalEngine::new(40, 6);
+
+    // Emit 5 commands, each printing 4 lines so early prompts scroll into scrollback.
+    for i in 0..5 {
+        let s = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07out-{i}-a\r\nout-{i}-b\r\nout-{i}-c\r\n\x1b]133;D;0\x07"
+        );
+        engine.feed(s.as_bytes());
+    }
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+
+    let prompt_lines: Vec<i32> = engine
+        .command_blocks()
+        .iter()
+        .map(|b| b.prompt_start.line)
+        .collect();
+    assert_eq!(prompt_lines.len(), 6);
+    assert!(prompt_lines[0] < 0, "oldest prompt must be in scrollback: {prompt_lines:?}");
+
+    // Verify command & output extraction from scrollback coordinates.
+    assert_eq!(
+        engine.command_text_at(GridPos::new(prompt_lines[0], 0)).as_deref(),
+        Some("cmd-0")
+    );
+    assert_eq!(
+        engine.output_text_at(GridPos::new(prompt_lines[0] + 1, 0)).as_deref(),
+        Some("out-0-a\nout-0-b\nout-0-c")
+    );
+
+    // Jump backwards through every scrollback prompt.
+    let neg_prompts: Vec<i32> = prompt_lines.iter().copied().filter(|&l| l < 0).collect();
+    assert!(neg_prompts.len() >= 3);
+    for &expected in neg_prompts.iter().rev() {
+        assert!(engine.jump_prev_prompt());
+        assert_eq!(engine.display_offset(), (-expected) as usize);
+    }
+    assert!(!engine.jump_prev_prompt(), "cannot jump above oldest prompt");
+
+    // Jump forward through scrollback prompts and collapse back to live view.
+    for &expected in neg_prompts.iter().skip(1) {
+        assert!(engine.jump_next_prompt());
+        assert_eq!(engine.display_offset(), (-expected) as usize);
+    }
+    assert!(engine.jump_next_prompt(), "final next-prompt must collapse to live view");
+    assert_eq!(engine.display_offset(), 0);
+    assert!(!engine.jump_next_prompt());
+
+    // Alternate screen ignores alt-screen OSC 133 and preserves primary blocks.
+    let count_before_alt = engine.command_blocks().len();
+    engine.feed(b"\x1b[?1049h\x1b]133;A\x07alt\x1b]133;C\x07altout\x1b]133;D;0\x07");
+    assert!(!engine.jump_prev_prompt());
+    assert_eq!(engine.last_command_output(), None);
+    engine.feed(b"\x1b[?1049l");
+    assert_eq!(engine.command_blocks().len(), count_before_alt);
+    assert_eq!(
+        engine.last_command_output().as_deref(),
+        Some("out-4-a\nout-4-b\nout-4-c")
+    );
+
+    // CSI 2J clears viewport by scrolling non-empty primary rows into scrollback.
+    let p_last_before_clear = engine.command_blocks().back().unwrap().prompt_start.line;
+    engine.feed(b"\x1b[2J\x1b[H");
+    let p_last_after_clear = engine.command_blocks().back().unwrap().prompt_start.line;
+    assert!(
+        p_last_after_clear < p_last_before_clear,
+        "CSI 2J must shift primary prompt into scrollback"
+    );
+
+    // Ring-buffer saturation: push > 10,000 lines after a fresh command, then emit another command.
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07early-evicted\r\n\x1b]133;C\x07bye\r\n\x1b]133;D;0\x07");
+    let bulk: String = (0..10_050).map(|i| format!("filler-{i:05}\r\n")).collect();
+    engine.feed(bulk.as_bytes());
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07after-overflow\r\n\x1b]133;C\x07survivor-1\r\nsurvivor-2\r\n\x1b]133;D;0\x07");
+    // Push a few more lines past the full ring buffer to confirm shifts stay exact at capacity.
+    for i in 0..10 {
+        engine.feed(format!("tail-{i}\r\n").as_bytes());
+    }
+    let last_block = engine.command_blocks().back().unwrap();
+    assert_eq!(
+        engine.command_text_at(last_block.prompt_start).as_deref(),
+        Some("after-overflow")
+    );
+    assert_eq!(
+        engine.output_text_at(last_block.prompt_start).as_deref(),
+        Some("survivor-1\nsurvivor-2")
+    );
+    assert!(
+        engine.command_blocks().len() < 4,
+        "evicted commands past 10k scrollback must be pruned"
+    );
+
+    // CSI 3J drops history blocks; RIS clears everything.
+    engine.feed(b"\x1b[3J");
+    assert!(engine.command_blocks().iter().all(|b| b.prompt_start.line >= 0));
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07alive");
+    assert!(engine.has_osc133_prompts());
+    engine.feed(b"\x1bc");
+    assert!(!engine.has_osc133_prompts());
+}
+
+#[test]
+fn osc133_remaps_marks_across_width_reflow_and_height_resize() {
+    let mut engine = TerminalEngine::new(40, 8);
+    engine.feed(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07echo alpha beta gamma delta\r\n\x1b]133;C\x070123456789abcdefghij0123456789\r\n\x1b]133;D;0\x07",
+    );
+    engine.feed(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07second-out\r\n\x1b]133;D;0\x07",
+    );
+
+    // Narrow to 15 cols (wraps both command 1 and its output across multiple physical rows).
+    engine.resize(15, 6, 9, 19);
+    let b0 = engine.command_blocks()[0].clone();
+    let b1 = engine.command_blocks()[1].clone();
+    assert_eq!(
+        engine.command_text_at(b0.prompt_start).as_deref(),
+        Some("echo alpha beta gamma delta")
+    );
+    assert_eq!(
+        engine.output_text_at(b0.prompt_start).as_deref(),
+        Some("0123456789abcdefghij0123456789")
+    );
+    assert_eq!(
+        engine.command_text_at(b1.prompt_start).as_deref(),
+        Some("second")
+    );
+    assert_eq!(
+        engine.output_text_at(b1.prompt_start).as_deref(),
+        Some("second-out")
+    );
+
+    // Widen back to 50 cols and grow height to 12 rows (unwraps lines & pulls history back).
+    engine.resize(50, 12, 9, 19);
+    let b0 = engine.command_blocks()[0].clone();
+    let b1 = engine.command_blocks()[1].clone();
+    assert_eq!(
+        engine.command_text_at(b0.prompt_start).as_deref(),
+        Some("echo alpha beta gamma delta")
+    );
+    assert_eq!(
+        engine.output_text_at(b0.prompt_start).as_deref(),
+        Some("0123456789abcdefghij0123456789")
+    );
+    assert_eq!(
+        engine.command_text_at(b1.prompt_start).as_deref(),
+        Some("second")
+    );
+    assert_eq!(
+        engine.output_text_at(b1.prompt_start).as_deref(),
+        Some("second-out")
+    );
+}
+
+#[test]
+fn osc133_survives_vt_snapshot_roundtrip_primary_and_alt_screen() {
+    let mut engine = TerminalEngine::new(40, 6);
+    for i in 0..4 {
+        let s = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07run-{i}\r\n\x1b]133;C\x07res-{i}-1\r\nres-{i}-2\r\n\x1b]133;D;{i}\x07"
+        );
+        engine.feed(s.as_bytes());
+    }
+    let snap = engine.export_vt_snapshot();
+    assert_eq!(snap.command_blocks.len(), 4);
+
+    let mut restored = TerminalEngine::new(40, 6);
+    restored.restore_vt_snapshot(&snap);
+    assert_eq!(restored.command_blocks().len(), 4);
+    let first = restored.command_blocks()[0].clone();
+    assert_eq!(
+        restored.command_text_at(first.prompt_start).as_deref(),
+        Some("run-0")
+    );
+    assert_eq!(
+        restored.output_text_at(first.prompt_start).as_deref(),
+        Some("res-0-1\nres-0-2")
+    );
+    assert!(restored.jump_prev_prompt());
+
+    // Roundtrip while alternate screen is active: exiting alt screen must still have OSC 133 marks.
+    engine.feed(b"\x1b[?1049hALT_VIEW");
+    let alt_snap = engine.export_vt_snapshot();
+    let mut restored_alt = TerminalEngine::new(40, 6);
+    restored_alt.restore_vt_snapshot(&alt_snap);
+    assert!(restored_alt.is_alt_screen());
+    restored_alt.feed(b"\x1b[?1049l");
+    assert_eq!(restored_alt.command_blocks().len(), 4);
+    assert_eq!(
+        restored_alt.last_command_output().as_deref(),
+        Some("res-3-1\nres-3-2")
+    );
+}
+
