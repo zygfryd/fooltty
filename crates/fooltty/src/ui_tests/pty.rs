@@ -116,4 +116,72 @@ fn global_pty_drain_budget_prioritizes_active_tab_and_defers_noisy_background_ta
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn live_pty_resize_defers_sigwinch_for_inactive_tabs_until_focus() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-lazy-pty-resize-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
 
+    struct Cleanup {
+        base: std::path::PathBuf,
+        pids: Vec<i32>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for &pid in &self.pids {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    let mut cleanup = Cleanup { base: base.clone(), pids: Vec::new() };
+    let mut state = AppState::new_live(base);
+    state.config.terminal.shell = "/bin/sh".into();
+    state.config.terminal.shell_args = vec!["-c".into(), "sleep 10".into()];
+    state.config.terminal.login_shell = false;
+    state.config.security.askpass = false;
+    state.config.security.ssh_agent = false;
+    state.config.session.isolate_shell_history = false;
+    state.window_size = (1000.0, 640.0);
+    state.observed_window.set((1000.0, 640.0, 1.0));
+
+    let inactive_id = state.spawn_tab_below_active(None).unwrap();
+    let active_id = state.spawn_tab_below_active(None).unwrap();
+    for tab in &state.tabs {
+        cleanup.pids.push(tab.pty.as_ref().unwrap().child_pid());
+    }
+
+    let get_winsize = |s: &AppState, tab_id: u64| -> (u16, u16) {
+        let pty = s.tabs.iter().find(|t| t.id == tab_id).unwrap().pty.as_ref().unwrap();
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(pty.master_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+        assert_eq!(rc, 0, "TIOCGWINSZ failed");
+        (ws.ws_col, ws.ws_row)
+    };
+
+    let (cols0, rows0, _) = state.compute_grid_dims();
+    assert_eq!(get_winsize(&state, inactive_id), (cols0, rows0));
+    assert_eq!(get_winsize(&state, active_id), (cols0, rows0));
+
+    // Window resize updates active tab's PTY immediately while leaving inactive tab unchanged.
+    state.observed_window.set((1300.0, 800.0, 1.0));
+    assert!(state.poll_background(1.0));
+    let (cols1, rows1, _) = state.compute_grid_dims();
+    assert_ne!((cols1, rows1), (cols0, rows0));
+    assert_eq!(get_winsize(&state, active_id), (cols1, rows1));
+    assert_eq!(get_winsize(&state, inactive_id), (cols0, rows0));
+
+    // Focusing the inactive tab updates its PTY geometry.
+    state.focus_tab(inactive_id);
+    assert_eq!(get_winsize(&state, inactive_id), (cols1, rows1));
+
+    drop(state);
+    drop(cleanup);
+}

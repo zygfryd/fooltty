@@ -599,3 +599,81 @@ fn status_tab_button_sits_left_of_new_tab_logs_internal_messages_and_isolates_in
         "tab spawned from Status must not inherit the previously active terminal tab's CWD"
     );
 }
+
+#[test]
+fn resize_only_updates_visible_tab_and_lazily_resizes_inactive_tabs_on_focus() {
+    let mut state = AppState::new_headless_unlocked(80, 24);
+    state.window_size = (1000.0, 640.0);
+    state.observed_window.set((1000.0, 640.0, 1.0));
+    state.sync_pty_dimensions();
+
+    let inactive_id = state.tabs[0].id;
+    let active_id = state.spawn_tab_below_active(None).unwrap();
+    assert_eq!(state.active_tab_id, active_id);
+
+    let (cols0, rows0, _) = state.compute_grid_dims();
+    for tab in &mut state.tabs {
+        tab.engine.feed(b"some content to reflow\r\n");
+    }
+    let inactive_gen0 = state.tabs.iter().find(|t| t.id == inactive_id).unwrap().engine.generation();
+    let active_gen0 = state.tabs.iter().find(|t| t.id == active_id).unwrap().engine.generation();
+    assert_eq!(
+        (
+            state.tabs.iter().find(|t| t.id == inactive_id).unwrap().engine.cols(),
+            state.tabs.iter().find(|t| t.id == inactive_id).unwrap().engine.rows(),
+        ),
+        (cols0, rows0)
+    );
+    assert_eq!(
+        (
+            state.tabs.iter().find(|t| t.id == active_id).unwrap().engine.cols(),
+            state.tabs.iter().find(|t| t.id == active_id).unwrap().engine.rows(),
+        ),
+        (cols0, rows0)
+    );
+
+    // 1. Window resize immediately updates only the active tab.
+    state.observed_window.set((1300.0, 800.0, 1.0));
+    assert!(state.poll_background(1.0));
+    let (cols1, rows1, _) = state.compute_grid_dims();
+    assert_ne!((cols1, rows1), (cols0, rows0));
+
+    let active = state.tabs.iter().find(|t| t.id == active_id).unwrap();
+    assert_eq!((active.engine.cols(), active.engine.rows()), (cols1, rows1));
+    assert!(active.engine.generation() > active_gen0);
+    let active_gen1 = active.engine.generation();
+
+    let inactive = state.tabs.iter().find(|t| t.id == inactive_id).unwrap();
+    assert_eq!((inactive.engine.cols(), inactive.engine.rows()), (cols0, rows0));
+    assert_eq!(inactive.engine.generation(), inactive_gen0);
+
+    // 2. Sidebar resize while the status tab is open defers resizing both terminal tabs
+    //    until the status tab is closed.
+    state.open_status_tab();
+    state.sidebar_width = (state.sidebar_width + 120.0).min(crate::state::MAX_SIDEBAR_WIDTH);
+    let (cols2, rows2, _) = state.compute_grid_dims();
+    assert_ne!(cols2, cols1);
+    state.sync_pty_dimensions();
+
+    let active = state.tabs.iter().find(|t| t.id == active_id).unwrap();
+    assert_eq!((active.engine.cols(), active.engine.rows()), (cols1, rows1));
+    assert_eq!(active.engine.generation(), active_gen1);
+    let inactive = state.tabs.iter().find(|t| t.id == inactive_id).unwrap();
+    assert_eq!((inactive.engine.cols(), inactive.engine.rows()), (cols0, rows0));
+    assert_eq!(inactive.engine.generation(), inactive_gen0);
+
+    state.close_status_tab();
+    let active = state.tabs.iter().find(|t| t.id == active_id).unwrap();
+    assert_eq!((active.engine.cols(), active.engine.rows()), (cols2, rows2));
+    assert!(active.engine.generation() > active_gen1);
+    let inactive = state.tabs.iter().find(|t| t.id == inactive_id).unwrap();
+    assert_eq!((inactive.engine.cols(), inactive.engine.rows()), (cols0, rows0));
+    assert_eq!(inactive.engine.generation(), inactive_gen0);
+
+    // 3. Focusing the inactive tab lazily resizes it to the current dimensions.
+    state.focus_tab(inactive_id);
+    let inactive = state.tabs.iter().find(|t| t.id == inactive_id).unwrap();
+    assert_eq!((inactive.engine.cols(), inactive.engine.rows()), (cols2, rows2));
+    assert!(inactive.engine.generation() > inactive_gen0);
+}
+

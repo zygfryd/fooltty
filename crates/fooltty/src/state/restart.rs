@@ -370,6 +370,14 @@ impl AppState {
             self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
         }
 
+        let resolved_active_tab_id = saved
+            .tabs
+            .iter()
+            .any(|t| t.tab_id == saved_active_tab_id)
+            .then_some(saved_active_tab_id)
+            .or_else(|| saved.tabs.first().map(|t| t.tab_id))
+            .unwrap_or(0);
+
         let (grid_cols, grid_rows, m) = self.compute_grid_dims();
         let cw_px = (m.cell_w * self.scale).round().max(1.0) as u16;
         let ch_px = (m.cell_h * self.scale).round().max(1.0) as u16;
@@ -377,9 +385,12 @@ impl AppState {
         let ph = grid_rows.saturating_mul(ch_px);
 
         for st in saved.tabs {
+            let is_active = st.tab_id == resolved_active_tab_id;
             let mut engine = self.new_terminal_engine(st.vt.cols, st.vt.rows);
             engine.restore_vt_snapshot(&st.vt);
-            engine.resize(grid_cols, grid_rows, cw_px, ch_px);
+            if is_active {
+                engine.resize(grid_cols, grid_rows, cw_px, ch_px);
+            }
             let pty = unsafe { PtySession::from_inherited(st.pty_master_fd, st.shell_pid) }.ok();
             let ssh_proxy = match (self.ssh_hub.as_ref(), st.ssh_proxy_listener_fd) {
                 (Some(hub), Some(fd)) => unsafe {
@@ -397,7 +408,10 @@ impl AppState {
                 let io = PtyIo::spawn(p, Arc::clone(&wake_fn));
                 // Send SIGWINCH with real pixel dimensions so TUIs redraw cleanly and
                 // TIOCGWINSZ / CSI 14 t report accurate geometry right after reload.
-                let _ = p.resize(grid_cols, grid_rows, pw, ph);
+                // Inactive tabs keep their inherited PTY geometry and resize lazily on focus.
+                if is_active {
+                    let _ = p.resize(grid_cols, grid_rows, pw, ph);
+                }
                 (Some(io), fb)
             } else {
                 (None, "shell".into())
@@ -425,7 +439,7 @@ impl AppState {
             );
             tab.ssh_remember = self.config.security.ssh_default_remember;
             tab.termios_overlay_enabled = self.config.security.termios_password_overlay;
-            tab.last_cell_px = (cw_px, ch_px);
+            tab.last_cell_px = if is_active { (cw_px, ch_px) } else { (0, 0) };
             tab.bell_unread = st.bell_unread;
             tab.shell_history = st.shell_history;
             tab.shell_history_initial_sync = None;

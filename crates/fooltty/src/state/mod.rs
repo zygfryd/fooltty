@@ -425,6 +425,7 @@ impl AppState {
         }
         self.status_open = false;
         self.context_menu = None;
+        self.sync_pty_dimensions();
         if self.window_focused
             && let Some(tab) = self.active_tab_mut()
         {
@@ -636,6 +637,8 @@ impl AppState {
         {
             prev.write_pty(b"\x1b[O");
         }
+        self.active_tab_id = tab_id;
+        self.sync_tab_dimensions(tab_id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.bell_unread = false;
             tab.refresh_termios_state();
@@ -646,7 +649,6 @@ impl AppState {
                 tab.write_pty(b"\x1b[I");
             }
         }
-        self.active_tab_id = tab_id;
         self.context_menu = None;
         if prev_id != tab_id {
             self.persist_tab_order();
@@ -958,16 +960,16 @@ impl AppState {
         self.persist_tab_order();
     }
 
-    /// Resize all tabs' VT engines & PTYs when the window or sidebar width changes (`SIGWINCH`).
+    /// Resize a single tab's VT engine & PTY to match the current viewport dimensions (`SIGWINCH`).
     /// Never called when opening/resizing/closing split scrollback!
-    pub fn sync_pty_dimensions(&mut self) {
+    pub fn sync_tab_dimensions(&mut self, tab_id: u64) {
         let (cols, rows, m) = self.compute_grid_dims();
         let cw_px = (m.cell_w * self.scale).round().max(1.0) as u16;
         let ch_px = (m.cell_h * self.scale).round().max(1.0) as u16;
         let pw = cols.saturating_mul(cw_px);
         let ph = rows.saturating_mul(ch_px);
 
-        for tab in &mut self.tabs {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             let dims_changed = tab.engine.cols() != cols || tab.engine.rows() != rows;
             let px_changed = tab.last_cell_px != (cw_px, ch_px);
             if dims_changed || px_changed {
@@ -978,6 +980,16 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Resize the currently visible tab's VT engine & PTY when the window or sidebar width changes
+    /// (`SIGWINCH`). Inactive tabs are resized lazily when focused.
+    /// Never called when opening/resizing/closing split scrollback!
+    pub fn sync_pty_dimensions(&mut self) {
+        if self.status_open {
+            return;
+        }
+        self.sync_tab_dimensions(self.active_tab_id);
     }
 
     /// Trigger overlay scrollbar visibility timer (Section 3).
