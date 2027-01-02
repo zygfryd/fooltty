@@ -42,7 +42,7 @@ fn setup(state: &mut AppState, waker: Waker) {
     state.setup_live(waker, restored);
 }
 
-fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
+pub(crate) fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
     if state.is_startup_locked() {
         sync_focus_for_active_tab(state, tx);
     }
@@ -59,7 +59,11 @@ fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
         return true;
     }
 
-    let changed = state.poll_background(now_secs);
+    let mut changed = state.poll_background(now_secs);
+    if let Some(tab_id) = state.take_pending_scroll_active_tab() {
+        tx.scroll_into_view_in("sidebar-scroll", format!("tab-row-{tab_id}"));
+        changed = true;
+    }
     state.schedule_scrollbar_wake(tx);
     state.schedule_search_wake(tx);
     state.schedule_pty_write_stall_wake(tx);

@@ -144,6 +144,7 @@ pub struct AppState {
     pub pty_drain_pending: bool,
     pub should_close_window: bool,
     pub headless_no_pty: bool,
+    pub(crate) pending_scroll_active_tab: bool,
     last_window_title: String,
     pub(super) last_persisted_window_layout:
         Option<term_core::scrollback_store::SessionWindowLayout>,
@@ -263,10 +264,22 @@ impl AppState {
             pty_drain_pending: false,
             should_close_window: false,
             headless_no_pty,
+            pending_scroll_active_tab: false,
             last_window_title: String::new(),
             last_persisted_window_layout: None,
             next_bg_drain_index: 0,
         }
+    }
+
+    /// Consume any deferred sidebar scroll-into-view request for the active tab (set on
+    /// session restore and live reload).
+    pub fn take_pending_scroll_active_tab(&mut self) -> Option<u64> {
+        if !self.pending_scroll_active_tab || self.status_open || self.is_startup_locked() {
+            return None;
+        }
+        self.pending_scroll_active_tab = false;
+        let id = self.active_tab_id;
+        self.tabs.iter().any(|t| t.id == id).then_some(id)
     }
 
     fn push_status_entry(&mut self, entry: LogEntry) {

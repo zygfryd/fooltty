@@ -974,4 +974,125 @@ fn named_session_persists_and_restores_window_layout_per_session() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn session_restore_scrolls_active_tab_into_view_in_sidebar() {
+    use term_core::scrollback_store::{SessionTabOrder, ensure_or_verify_session_verifier};
+    use term_core::scrollback_writer::ScrollbackWriter;
+    use zeroize::Zeroizing;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-scroll-active-tab-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let session = "many-tabs";
+    let key = term_core::master_key::MasterKey::derive("pw");
+    ensure_or_verify_session_verifier(&base, session, &key).expect("init verifier");
+
+    let tab_ids: Vec<u64> = (1..=26).collect();
+    let active_id = 26u64;
+    let mut writer = ScrollbackWriter::new().expect("scrollback writer");
+    let sender = writer.sender();
+    for &id in &tab_ids {
+        sender.register(base.clone(), session, id, &key, None, Zeroizing::new(Vec::new()));
+        sender.append_owned(
+            session,
+            id,
+            Zeroizing::new(format!("tab-{id}\r\n").into_bytes()),
+        );
+    }
+    sender.save_tab_order(
+        base.clone(),
+        session,
+        SessionTabOrder {
+            tab_ids: tab_ids.clone(),
+            active_tab_id: Some(active_id),
+        },
+    );
+    writer.shutdown();
+
+    let base_for_init = base.clone();
+    let mut spec = AppSpec::without_init("fooltty-test", (1000.0, 640.0), root_view);
+    spec.fonts = BUNDLED_FONTS;
+    spec.families = (TERMINAL_FONT_FAMILY, TERMINAL_FONT_FAMILY);
+    spec.poll = Some(crate::poll);
+    let mut rt = spec
+        .with_init(move || {
+            let mut state = AppState::new_headless_unlocked(80, 24);
+            state.tabs.clear();
+            state.active_tab_id = 0;
+            state.next_tab_id = 1;
+            state.scrollback_state_home = Some(base_for_init.clone());
+            state.set_session_name(Some(session.to_string()));
+            state.window_size = (1000.0, 640.0);
+            state.observed_window.set((1000.0, 640.0, 1.0));
+            state
+        })
+        .headless_runtime((1000.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Unlock the named session and wait for background restore to finish via real `poll`.
+    rt.update(|s, _| {
+        assert!(
+            !s.startup_unlock.as_ref().unwrap().requires_confirmation,
+            "existing session should not ask for new password confirmation"
+        );
+        s.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw");
+        s.submit_startup_password();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        rt.update(|s, tx| {
+            crate::poll(s, 0.1, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        if !rt.state.is_startup_locked() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for session restore"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Pump an extra frame so Rune finishes applying the queued scroll_into_view_in offset.
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.tabs.len(), 26);
+    assert_eq!(rt.state.active_tab_id, active_id);
+    assert!(
+        rt.state.sidebar_scroll_max > 100.0,
+        "expected overflowing sidebar, got scroll_max={}",
+        rt.state.sidebar_scroll_max
+    );
+    assert!(
+        rt.state.sidebar_scroll_y > 100.0,
+        "expected restored active tab {active_id} to be scrolled into view, got scroll_y={} (max={})",
+        rt.state.sidebar_scroll_y,
+        rt.state.sidebar_scroll_max
+    );
+
+    // Also verify scrolling back to top and simulating a deferred live-reload scroll scrolls it back.
+    rt.update(|_, tx| {
+        tx.scroll_to_y("sidebar-scroll", 0.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar_scroll_y < 1.0);
+    rt.update(|s, tx| {
+        s.pending_scroll_active_tab = true;
+        crate::poll(s, 0.2, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.sidebar_scroll_y > 100.0,
+        "expected live-reload deferred scroll to reveal active tab {active_id}, got scroll_y={}",
+        rt.state.sidebar_scroll_y
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 

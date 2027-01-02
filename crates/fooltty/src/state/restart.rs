@@ -414,6 +414,7 @@ impl AppState {
         } else if !self.tabs.is_empty() {
             self.active_tab_id = self.tabs[0].id;
         }
+        self.pending_scroll_active_tab = !self.tabs.is_empty();
         self.attach_persistence_to_tabs();
     }
 
@@ -554,6 +555,7 @@ impl AppState {
                 .unwrap_or(self.tabs[0].id);
             self.sync_pty_dimensions();
         }
+        self.pending_scroll_active_tab = !self.tabs.is_empty();
         let restored_count = registrations.len();
         for (tab_id, next_id, transition) in registrations {
             if let Some(next_id) = next_id {
