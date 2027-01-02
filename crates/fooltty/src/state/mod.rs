@@ -1102,7 +1102,7 @@ pub(crate) fn format_shell_launch_banner(
         }
         None => {
             out.push_str(
-                "\x1b[0;2;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
+                "\x1b[0;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
             );
         }
     }
@@ -1118,7 +1118,7 @@ pub(crate) fn format_shell_launch_banner(
     for (k, v) in env_vars {
         let _ = write!(
             out,
-            "\x1b[0;2;33m{}=\x1b[0;2;37m{}\x1b[0m\r\n",
+            "\x1b[0;33m{}=\x1b[0;37m{}\x1b[0m\r\n",
             shell_quote(k),
             shell_quote(v),
         );
@@ -1127,14 +1127,14 @@ pub(crate) fn format_shell_launch_banner(
     if let Some(arg0) = login_argv0 {
         let _ = write!(
             out,
-            "\x1b[0;2;37mexec -a {} \x1b[0;2;33m{}\x1b[0m\r\n",
+            "\x1b[0;37mexec -a {} \x1b[0;33m{}\x1b[0m\r\n",
             shell_quote(&arg0),
             shell_quote(&program),
         );
     } else {
-        let _ = write!(out, "\x1b[0;2;33m{}", shell_quote(&program));
+        let _ = write!(out, "\x1b[0;33m{}", shell_quote(&program));
         if !args.is_empty() {
-            out.push_str("\x1b[0;2;37m");
+            out.push_str("\x1b[0;37m");
             for arg in &args {
                 out.push(' ');
                 out.push_str(&shell_quote(arg));

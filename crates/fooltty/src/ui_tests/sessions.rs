@@ -1128,9 +1128,9 @@ fn shell_launch_banner_formats_shell_config_and_omits_agent_askpass() {
     assert!(banner.starts_with(
         "\x1b[0;94mShell detected: \x1b[96mBASH\x1b[94m. Individual tab command history enabled.\x1b[0m\r\n"
     ));
-    assert!(banner.contains("\x1b[0;2;33mHISTFILE=\x1b[0;2;37m/run/user/1000/h/t1.bash\x1b[0m\r\n"));
-    assert!(banner.contains("\x1b[0;2;33mZDOTDIR=\x1b[0;2;37m$'/tmp/my zdot\\u{1b}[31m'\x1b[0m\r\n"));
-    assert!(banner.contains("\x1b[0;2;33m/bin/bash\x1b[0;2;37m --rcfile /run/user/1000/bashrc\x1b[0m\r\n"));
+    assert!(banner.contains("\x1b[0;33mHISTFILE=\x1b[0;37m/run/user/1000/h/t1.bash\x1b[0m\r\n"));
+    assert!(banner.contains("\x1b[0;33mZDOTDIR=\x1b[0;37m$'/tmp/my zdot\\u{1b}[31m'\x1b[0m\r\n"));
+    assert!(banner.contains("\x1b[0;33m/bin/bash\x1b[0;37m --rcfile /run/user/1000/bashrc\x1b[0m\r\n"));
     assert!(!banner.contains("fooltty:"));
     for excluded in [
         "SSH_AUTH_SOCK",
@@ -1152,7 +1152,7 @@ fn shell_launch_banner_formats_shell_config_and_omits_agent_askpass() {
         );
     }
 
-    // Unrecognized shell shows dim red warning line and colored executable.
+    // Unrecognized shell shows normal red warning line and colored executable.
     let fish_cfg = PtySpawnConfig {
         program: Some("/usr/bin/fish".into()),
         ..PtySpawnConfig::default()
@@ -1161,8 +1161,8 @@ fn shell_launch_banner_formats_shell_config_and_omits_agent_askpass() {
     assert_eq!(
         fish_banner,
         concat!(
-            "\x1b[0;2;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
-            "\x1b[0;2;33m/usr/bin/fish\x1b[0m\r\n",
+            "\x1b[0;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
+            "\x1b[0;33m/usr/bin/fish\x1b[0m\r\n",
         )
     );
 
@@ -1173,7 +1173,7 @@ fn shell_launch_banner_formats_shell_config_and_omits_agent_askpass() {
     let expected_arg0 = login_argv0.expect("default shell uses login argv0");
     assert!(
         login_banner.contains(&format!(
-            "\x1b[0;2;37mexec -a {expected_arg0} \x1b[0;2;33m{program}\x1b[0m\r\n"
+            "\x1b[0;37mexec -a {expected_arg0} \x1b[0;33m{program}\x1b[0m\r\n"
         )),
         "unexpected login banner: {login_banner:?}"
     );
