@@ -326,6 +326,7 @@ fn split_horizontal_divider(state: &AppState, viewport_h: f32, top_h: f32) -> El
                     let next = (base + drag.dy / vh)
                         .clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO);
                     s.split_ratio = next;
+                    s.persist_window_layout_if_changed();
                 }
             }
         })

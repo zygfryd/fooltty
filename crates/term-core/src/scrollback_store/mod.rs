@@ -227,19 +227,28 @@ const MIN_SESSION_WINDOW_HEIGHT: u32 = 200;
 const MAX_SESSION_WINDOW_DIM: u32 = 16_384;
 const MIN_SESSION_SIDEBAR_WIDTH: u32 = 120;
 const MAX_SESSION_SIDEBAR_WIDTH: u32 = 420;
+const MIN_SESSION_SPLIT_RATIO_BPS: u16 = 2_000;
+const MAX_SESSION_SPLIT_RATIO_BPS: u16 = 8_800;
 
-/// Persisted logical window dimensions and sidebar width (in points) for a named session.
+/// Persisted logical window dimensions, sidebar width, and split-scrollback ratio for a named session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionWindowLayout {
     pub width: u32,
     pub height: u32,
     pub sidebar_width: Option<u32>,
+    /// Split-scrollback top-pane fraction in basis points (`2000..=8800` for `0.20..=0.88`).
+    pub split_ratio_bps: Option<u16>,
 }
 
 impl SessionWindowLayout {
-    /// Convert floating-point logical window and sidebar dimensions into validated integer values.
-    /// Returns `None` if `width` or `height` is non-finite or non-positive.
-    pub fn from_logical(width: f32, height: f32, sidebar_width: f32) -> Option<Self> {
+    /// Convert floating-point logical window dimensions, sidebar width, and split ratio into
+    /// validated integer values. Returns `None` if `width` or `height` is non-finite or non-positive.
+    pub fn from_logical(
+        width: f32,
+        height: f32,
+        sidebar_width: f32,
+        split_ratio: f32,
+    ) -> Option<Self> {
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return None;
         }
@@ -250,7 +259,18 @@ impl SessionWindowLayout {
             (sidebar_width.round() as u32)
                 .clamp(MIN_SESSION_SIDEBAR_WIDTH, MAX_SESSION_SIDEBAR_WIDTH)
         });
-        Some(Self { width, height, sidebar_width })
+        let split_ratio_bps = (split_ratio.is_finite() && split_ratio > 0.0).then(|| {
+            ((split_ratio * 10_000.0).round() as u32).clamp(
+                u32::from(MIN_SESSION_SPLIT_RATIO_BPS),
+                u32::from(MAX_SESSION_SPLIT_RATIO_BPS),
+            ) as u16
+        });
+        Some(Self {
+            width,
+            height,
+            sidebar_width,
+            split_ratio_bps,
+        })
     }
 
     #[inline]
@@ -263,26 +283,35 @@ impl SessionWindowLayout {
         self.sidebar_width.map(|w| w as f32)
     }
 
+    #[inline]
+    pub fn to_logical_split_ratio(self) -> Option<f32> {
+        self.split_ratio_bps.map(|bps| f32::from(bps) / 10_000.0)
+    }
+
     fn is_valid_window_size(self) -> bool {
         (MIN_SESSION_WINDOW_WIDTH..=MAX_SESSION_WINDOW_DIM).contains(&self.width)
             && (MIN_SESSION_WINDOW_HEIGHT..=MAX_SESSION_WINDOW_DIM).contains(&self.height)
     }
 }
 
-/// Atomically persist the logical window size and sidebar width for a named session.
+/// Atomically persist the logical window size, sidebar width, and split ratio for a named session.
 pub fn save_session_window_layout_in(
     state_home: &Path,
     session: &str,
     layout: SessionWindowLayout,
 ) -> std::io::Result<()> {
+    use std::fmt::Write as _;
     let width = layout.width.clamp(MIN_SESSION_WINDOW_WIDTH, MAX_SESSION_WINDOW_DIM);
     let height = layout.height.clamp(MIN_SESSION_WINDOW_HEIGHT, MAX_SESSION_WINDOW_DIM);
     let path = paths::window_layout_path_in(state_home, session);
     let mut payload = format!("{WINDOW_LAYOUT_HEADER}\nwidth={width}\nheight={height}\n");
     if let Some(sb) = layout.sidebar_width {
-        use std::fmt::Write as _;
         let sb = sb.clamp(MIN_SESSION_SIDEBAR_WIDTH, MAX_SESSION_SIDEBAR_WIDTH);
         let _ = writeln!(payload, "sidebar_width={sb}");
+    }
+    if let Some(bps) = layout.split_ratio_bps {
+        let bps = bps.clamp(MIN_SESSION_SPLIT_RATIO_BPS, MAX_SESSION_SPLIT_RATIO_BPS);
+        let _ = writeln!(payload, "split_ratio={:.4}", f32::from(bps) / 10_000.0);
     }
     fs_util::write_private_atomic(&path, payload.as_bytes())
 }
@@ -302,6 +331,7 @@ pub fn load_session_window_layout_in(
     let mut width = None;
     let mut height = None;
     let mut sidebar_width = None;
+    let mut split_ratio_bps = None;
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() {
@@ -317,12 +347,25 @@ pub fn load_session_window_layout_in(
                 .parse::<u32>()
                 .ok()
                 .filter(|w| (MIN_SESSION_SIDEBAR_WIDTH..=MAX_SESSION_SIDEBAR_WIDTH).contains(w));
+        } else if let Some(val) = line.strip_prefix("split_ratio=") {
+            split_ratio_bps = val
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .map(|r| (r * 10_000.0).round() as u32)
+                .filter(|bps| {
+                    (u32::from(MIN_SESSION_SPLIT_RATIO_BPS)..=u32::from(MAX_SESSION_SPLIT_RATIO_BPS))
+                        .contains(bps)
+                })
+                .map(|bps| bps as u16);
         }
     }
     let layout = SessionWindowLayout {
         width: width?,
         height: height?,
         sidebar_width,
+        split_ratio_bps,
     };
     layout.is_valid_window_size().then_some(layout)
 }

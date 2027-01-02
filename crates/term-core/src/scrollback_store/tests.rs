@@ -575,32 +575,35 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
     assert_eq!(load_session_window_layout_in(&base, "work"), None);
 
     // Invalid floating-point window inputs return None; valid values round and clamp cleanly.
-    assert_eq!(SessionWindowLayout::from_logical(f32::NAN, 800.0, 216.0), None);
-    assert_eq!(SessionWindowLayout::from_logical(1000.0, f32::INFINITY, 216.0), None);
-    assert_eq!(SessionWindowLayout::from_logical(0.0, 800.0, 216.0), None);
-    assert_eq!(SessionWindowLayout::from_logical(-10.0, 800.0, 216.0), None);
+    assert_eq!(SessionWindowLayout::from_logical(f32::NAN, 800.0, 216.0, 0.75), None);
+    assert_eq!(SessionWindowLayout::from_logical(1000.0, f32::INFINITY, 216.0, 0.75), None);
+    assert_eq!(SessionWindowLayout::from_logical(0.0, 800.0, 216.0, 0.75), None);
+    assert_eq!(SessionWindowLayout::from_logical(-10.0, 800.0, 216.0, 0.75), None);
     assert_eq!(
-        SessionWindowLayout::from_logical(1439.6, 900.2, 279.6),
+        SessionWindowLayout::from_logical(1439.6, 900.2, 279.6, 0.625),
         Some(SessionWindowLayout {
             width: 1440,
             height: 900,
             sidebar_width: Some(280),
+            split_ratio_bps: Some(6250),
         })
     );
     assert_eq!(
-        SessionWindowLayout::from_logical(100.0, 50_000.0, 999.0),
+        SessionWindowLayout::from_logical(100.0, 50_000.0, 999.0, 0.99),
         Some(SessionWindowLayout {
             width: 320,
             height: 16_384,
             sidebar_width: Some(420),
+            split_ratio_bps: Some(8800),
         })
     );
     assert_eq!(
-        SessionWindowLayout::from_logical(1000.0, 700.0, 20.0),
+        SessionWindowLayout::from_logical(1000.0, 700.0, 20.0, 0.05),
         Some(SessionWindowLayout {
             width: 1000,
             height: 700,
             sidebar_width: Some(120),
+            split_ratio_bps: Some(2000),
         })
     );
 
@@ -612,6 +615,7 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
             width: 1440,
             height: 900,
             sidebar_width: Some(280),
+            split_ratio_bps: Some(6250),
         },
     )
     .unwrap();
@@ -622,6 +626,7 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
             width: 960,
             height: 640,
             sidebar_width: Some(160),
+            split_ratio_bps: Some(4500),
         },
     )
     .unwrap();
@@ -631,6 +636,7 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
             width: 1440,
             height: 900,
             sidebar_width: Some(280),
+            split_ratio_bps: Some(6250),
         })
     );
     assert_eq!(
@@ -639,6 +645,7 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
             width: 960,
             height: 640,
             sidebar_width: Some(160),
+            split_ratio_bps: Some(4500),
         })
     );
 
@@ -648,14 +655,31 @@ fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
         Some("window_layout")
     );
 
-    // Missing or out-of-range sidebar_width still keeps valid window size and defaults sidebar.
-    fs::write(&wl_path, b"v1\nwidth=1440\nheight=900\nsidebar_width=9999\n").unwrap();
+    // Missing or out-of-range optional fields still keep valid window size and default them.
+    fs::write(
+        &wl_path,
+        b"v1\nwidth=1440\nheight=900\nsidebar_width=9999\nsplit_ratio=0.95\n",
+    )
+    .unwrap();
     assert_eq!(
         load_session_window_layout_in(&base, "work"),
         Some(SessionWindowLayout {
             width: 1440,
             height: 900,
             sidebar_width: None,
+            split_ratio_bps: None,
+        })
+    );
+
+    // Older files without split_ratio still load cleanly.
+    fs::write(&wl_path, b"v1\nwidth=1440\nheight=900\nsidebar_width=240\n").unwrap();
+    assert_eq!(
+        load_session_window_layout_in(&base, "work"),
+        Some(SessionWindowLayout {
+            width: 1440,
+            height: 900,
+            sidebar_width: Some(240),
+            split_ratio_bps: None,
         })
     );
 

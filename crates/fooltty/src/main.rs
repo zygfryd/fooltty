@@ -124,12 +124,15 @@ pub(crate) fn resolve_initial_window_layout(
     restored: Option<&LiveRestartState>,
     session: Option<&str>,
     state_home: Option<&std::path::Path>,
-) -> ((f32, f32), f32) {
+) -> ((f32, f32), f32, f32) {
     if let Some(r) = restored {
         let sidebar_width = r
             .sidebar_width
             .clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH);
-        return (r.window_size, sidebar_width);
+        let split_ratio = r
+            .split_ratio
+            .clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO);
+        return (r.window_size, sidebar_width, split_ratio);
     }
     if let Some(name) = session.map(str::trim).filter(|s| !s.is_empty()) {
         let saved = match state_home {
@@ -141,12 +144,17 @@ pub(crate) fn resolve_initial_window_layout(
                 crate::state::DEFAULT_SIDEBAR_WIDTH,
                 |w| w.clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH),
             );
-            return (layout.to_logical_window_size(), sidebar_width);
+            let split_ratio = layout.to_logical_split_ratio().map_or(
+                crate::state::DEFAULT_SPLIT_RATIO,
+                |r| r.clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO),
+            );
+            return (layout.to_logical_window_size(), sidebar_width, split_ratio);
         }
     }
     (
         crate::state::DEFAULT_WINDOW_SIZE,
         crate::state::DEFAULT_SIDEBAR_WIDTH,
+        crate::state::DEFAULT_SPLIT_RATIO,
     )
 }
 
@@ -154,7 +162,7 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
     let effective_session = session
         .clone()
         .or_else(|| restored.as_ref().and_then(|r| r.session_name.clone()));
-    let (initial_size, initial_sidebar_width) = resolve_initial_window_layout(
+    let (initial_size, initial_sidebar_width, initial_split_ratio) = resolve_initial_window_layout(
         restored.as_ref(),
         effective_session.as_deref(),
         None,
@@ -186,6 +194,7 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
         let mut state = AppState::new_live(runtime_dir);
         state.window_size = initial_size;
         state.sidebar_width = initial_sidebar_width;
+        state.split_ratio = initial_split_ratio;
         state.observed_window.set((initial_size.0, initial_size.1, 1.0));
         state
     })

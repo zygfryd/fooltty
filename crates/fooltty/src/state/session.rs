@@ -212,6 +212,7 @@ impl AppState {
             self.window_size.0,
             self.window_size.1,
             self.sidebar_width,
+            self.split_ratio,
         ) else {
             return;
         };

@@ -357,6 +357,7 @@ fn pending_meta_coalesces_tab_order_and_cwd_writes_until_due() {
             width: 1320,
             height: 840,
             sidebar_width: Some(260),
+            split_ratio_bps: Some(6000),
         },
     );
     meta.tab_cwds.insert(
@@ -388,6 +389,7 @@ fn pending_meta_coalesces_tab_order_and_cwd_writes_until_due() {
             width: 1320,
             height: 840,
             sidebar_width: Some(260),
+            split_ratio_bps: Some(6000),
         })
     );
     assert_eq!(

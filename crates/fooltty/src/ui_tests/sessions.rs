@@ -894,6 +894,7 @@ fn named_session_persists_and_restores_window_layout_per_session() {
     locked.observed_window.set((1440.0, 920.0, 1.0));
     locked.poll_background(0.2);
     locked.sidebar_width = 310.0;
+    locked.split_ratio = 0.625;
     locked.persist_window_layout_if_changed();
     locked.persist_scrollback_now();
     assert_eq!(
@@ -902,11 +903,12 @@ fn named_session_persists_and_restores_window_layout_per_session() {
             width: 1440,
             height: 920,
             sidebar_width: Some(310),
+            split_ratio_bps: Some(6250),
         })
     );
     drop(locked);
 
-    // 3. Separate session "personal" stores its own independent window size & sidebar width.
+    // 3. Separate session "personal" stores its own independent window size, sidebar width & split ratio.
     let mut other = AppState::new_headless_named_empty(80, 24, "personal");
     other.scrollback_state_home = Some(base.clone());
     other.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw-personal");
@@ -915,25 +917,27 @@ fn named_session_persists_and_restores_window_layout_per_session() {
     wait_for_session_restore(&mut other);
     other.observed_window.set((960.0, 640.0, 1.0));
     other.sidebar_width = 160.0;
+    other.split_ratio = 0.45;
     other.poll_background(0.2);
     other.persist_scrollback_now();
     drop(other);
 
-    // 4. Startup layout resolution picks each session's saved window size + sidebar width,
+    // 4. Startup layout resolution picks each session's saved layout,
     //    defaults for unnamed/new sessions, and gives LiveRestartState precedence on live restart.
     assert_eq!(
         crate::resolve_initial_window_layout(None, Some("work"), Some(&base)),
-        ((1440.0, 920.0), 310.0)
+        ((1440.0, 920.0), 310.0, 0.625)
     );
     assert_eq!(
         crate::resolve_initial_window_layout(None, Some("personal"), Some(&base)),
-        ((960.0, 640.0), 160.0)
+        ((960.0, 640.0), 160.0, 0.45)
     );
     assert_eq!(
         crate::resolve_initial_window_layout(None, Some("brand-new"), Some(&base)),
         (
             crate::state::DEFAULT_WINDOW_SIZE,
             crate::state::DEFAULT_SIDEBAR_WIDTH,
+            crate::state::DEFAULT_SPLIT_RATIO,
         )
     );
     assert_eq!(
@@ -941,6 +945,7 @@ fn named_session_persists_and_restores_window_layout_per_session() {
         (
             crate::state::DEFAULT_WINDOW_SIZE,
             crate::state::DEFAULT_SIDEBAR_WIDTH,
+            crate::state::DEFAULT_SPLIT_RATIO,
         )
     );
 
@@ -948,7 +953,7 @@ fn named_session_persists_and_restores_window_layout_per_session() {
         version: LIVE_RESTART_FORMAT_VERSION,
         window_size: (1280.0, 800.0),
         sidebar_width: 264.0,
-        split_ratio: 0.75,
+        split_ratio: 0.72,
         active_tab_id: 1,
         next_tab_id: 2,
         session_name: Some("work".into()),
@@ -963,7 +968,7 @@ fn named_session_persists_and_restores_window_layout_per_session() {
     };
     assert_eq!(
         crate::resolve_initial_window_layout(Some(&restart_state), Some("work"), Some(&base)),
-        ((1280.0, 800.0), 264.0)
+        ((1280.0, 800.0), 264.0, 0.72)
     );
 
     let _ = std::fs::remove_dir_all(&base);
