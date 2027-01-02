@@ -82,10 +82,11 @@ pub(crate) fn poll(state: &mut AppState, now_secs: f64, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if let Some(title) = state.take_changed_window_title() {
+        tx.set_title(title);
+    }
+
     if changed {
-        if let Some(title) = state.take_changed_window_title() {
-            tx.set_title(title);
-        }
         sync_focus_for_active_tab(state, tx);
     }
 

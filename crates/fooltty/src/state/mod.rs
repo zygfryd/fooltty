@@ -434,6 +434,11 @@ impl AppState {
         Some(next)
     }
 
+    #[cfg(test)]
+    pub fn last_window_title_for_test(&self) -> &str {
+        &self.last_window_title
+    }
+
     /// Initialize runtime directory, askpass socket, SSH agent hub, and spawn first tab
     /// (or restore tabs from a Linux `memfd` live restart snapshot).
     pub fn setup_live(&mut self, waker: Waker, restored: Option<LiveRestartState>) {

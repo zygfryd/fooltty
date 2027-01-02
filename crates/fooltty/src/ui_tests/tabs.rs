@@ -439,6 +439,29 @@ fn take_changed_window_title_deduplicates_unchanged_titles() {
 }
 
 #[test]
+fn poll_refreshes_window_title_even_when_background_idle() {
+    let mut rt = make_headless_app();
+    // Pre-populate window_size == observed_window (as live reload / startup does) with no pending
+    // scroll or PTY activity so `poll_background` returns false.
+    let mut changed = true;
+    rt.update(|s, tx| {
+        s.pending_scroll_active_tab = false;
+        assert_eq!(s.last_window_title_for_test(), "");
+        changed = crate::poll(s, 0.0, tx);
+    });
+    assert!(!changed, "idle poll with matching window_size should not claim background change");
+    assert_eq!(rt.state.last_window_title_for_test(), "bash — fooltty");
+
+    // Switching active tab or updating title without background change still refreshes OS title.
+    rt.update(|s, tx| {
+        s.tabs[0].engine.feed(b"\x1b]0;vim main.rs\x07");
+        changed = crate::poll(s, 0.0, tx);
+    });
+    assert!(!changed);
+    assert_eq!(rt.state.last_window_title_for_test(), "vim main.rs — fooltty");
+}
+
+#[test]
 fn overlay_scrollbar_hit_zone_omitted_without_history() {
     let mut rt = make_headless_app();
     assert_eq!(rt.state.active_tab().unwrap().engine.history_size(), 0);
