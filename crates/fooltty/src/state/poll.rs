@@ -23,13 +23,15 @@ impl AppState {
         let (ow, oh, os) = self.observed_window.get();
         let next_window_size = (ow.max(320.0), oh.max(200.0));
         let next_scale = if os.is_finite() && os > 0.0 { os } else { 1.0 };
-        if (next_window_size.0 - self.window_size.0).abs() > 0.5
-            || (next_window_size.1 - self.window_size.1).abs() > 0.5
-            || (next_scale - self.scale).abs() > 0.01
-        {
+        let size_changed = (next_window_size.0 - self.window_size.0).abs() > 0.5
+            || (next_window_size.1 - self.window_size.1).abs() > 0.5;
+        if size_changed || (next_scale - self.scale).abs() > 0.01 {
             self.window_size = next_window_size;
             self.scale = next_scale;
             self.sync_pty_dimensions();
+            if size_changed {
+                self.persist_window_layout_if_changed();
+            }
             changed = true;
         }
         let was_sb_op = self.scrollbar_opacity();

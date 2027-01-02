@@ -565,6 +565,114 @@ fn session_tab_order_roundtrips_reconciles_and_handles_corrupt_files() {
 }
 
 #[test]
+fn session_window_layout_roundtrips_clamps_and_rejects_corrupt_files() {
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-window-layout-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
+
+    // Invalid floating-point window inputs return None; valid values round and clamp cleanly.
+    assert_eq!(SessionWindowLayout::from_logical(f32::NAN, 800.0, 216.0), None);
+    assert_eq!(SessionWindowLayout::from_logical(1000.0, f32::INFINITY, 216.0), None);
+    assert_eq!(SessionWindowLayout::from_logical(0.0, 800.0, 216.0), None);
+    assert_eq!(SessionWindowLayout::from_logical(-10.0, 800.0, 216.0), None);
+    assert_eq!(
+        SessionWindowLayout::from_logical(1439.6, 900.2, 279.6),
+        Some(SessionWindowLayout {
+            width: 1440,
+            height: 900,
+            sidebar_width: Some(280),
+        })
+    );
+    assert_eq!(
+        SessionWindowLayout::from_logical(100.0, 50_000.0, 999.0),
+        Some(SessionWindowLayout {
+            width: 320,
+            height: 16_384,
+            sidebar_width: Some(420),
+        })
+    );
+    assert_eq!(
+        SessionWindowLayout::from_logical(1000.0, 700.0, 20.0),
+        Some(SessionWindowLayout {
+            width: 1000,
+            height: 700,
+            sidebar_width: Some(120),
+        })
+    );
+
+    // Per-session isolation and atomic roundtrip.
+    save_session_window_layout_in(
+        &base,
+        "work",
+        SessionWindowLayout {
+            width: 1440,
+            height: 900,
+            sidebar_width: Some(280),
+        },
+    )
+    .unwrap();
+    save_session_window_layout_in(
+        &base,
+        "personal",
+        SessionWindowLayout {
+            width: 960,
+            height: 640,
+            sidebar_width: Some(160),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load_session_window_layout_in(&base, "work"),
+        Some(SessionWindowLayout {
+            width: 1440,
+            height: 900,
+            sidebar_width: Some(280),
+        })
+    );
+    assert_eq!(
+        load_session_window_layout_in(&base, "personal"),
+        Some(SessionWindowLayout {
+            width: 960,
+            height: 640,
+            sidebar_width: Some(160),
+        })
+    );
+
+    let wl_path = paths::window_layout_path_in(&base, "work");
+    assert_eq!(
+        wl_path.file_name().and_then(|n| n.to_str()),
+        Some("window_layout")
+    );
+
+    // Missing or out-of-range sidebar_width still keeps valid window size and defaults sidebar.
+    fs::write(&wl_path, b"v1\nwidth=1440\nheight=900\nsidebar_width=9999\n").unwrap();
+    assert_eq!(
+        load_session_window_layout_in(&base, "work"),
+        Some(SessionWindowLayout {
+            width: 1440,
+            height: 900,
+            sidebar_width: None,
+        })
+    );
+
+    // Corrupt header, missing dimension, or out-of-bounds window size fall back cleanly to None.
+    fs::write(&wl_path, b"v99\nwidth=1440\nheight=900\n").unwrap();
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
+
+    fs::write(&wl_path, b"v1\nwidth=1440\n").unwrap();
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
+
+    fs::write(&wl_path, b"v1\nwidth=50\nheight=900\n").unwrap();
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn tab_cwd_is_encrypted_authenticated_and_isolated_per_tab() {
     let base = std::env::temp_dir().join(format!(
         "fooltty-tab-cwd-crypto-test-{}",

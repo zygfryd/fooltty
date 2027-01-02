@@ -29,6 +29,7 @@ impl AppState {
                 writer.shutdown();
             }
             self.session_lock = None;
+            self.last_persisted_window_layout = None;
             for tab in &mut self.tabs {
                 tab.scrollback_registered = false;
                 tab.scrollback_pending_prefix.zeroize();
@@ -122,6 +123,7 @@ impl AppState {
         }
         if sender.is_some() {
             self.persist_all_tab_cwds();
+            self.persist_window_layout_if_changed();
         }
     }
 
@@ -196,6 +198,32 @@ impl AppState {
         );
     }
 
+    pub(crate) fn persist_window_layout_if_changed(&mut self) {
+        let Some(session) = self.session_name.clone() else {
+            return;
+        };
+        if self.master_key.is_none() {
+            return;
+        }
+        let Ok(state_home) = self.history_state_home() else {
+            return;
+        };
+        let Some(layout) = scrollback_store::SessionWindowLayout::from_logical(
+            self.window_size.0,
+            self.window_size.1,
+            self.sidebar_width,
+        ) else {
+            return;
+        };
+        if self.last_persisted_window_layout == Some(layout) {
+            return;
+        }
+        self.last_persisted_window_layout = Some(layout);
+        if let Some(sender) = self.ensure_scrollback_sender() {
+            sender.save_window_layout(state_home, &session, layout);
+        }
+    }
+
     pub(super) fn persist_tab_cwd_if_changed(&mut self, tab_id: u64) {
         let Some(session) = self.session_name.clone() else {
             return;
@@ -243,6 +271,7 @@ impl AppState {
         }
         self.persist_tab_order();
         self.persist_all_tab_cwds();
+        self.persist_window_layout_if_changed();
     }
 
     /// Flush all previously queued scrollback I/O and wait for the worker to finish.
@@ -255,6 +284,7 @@ impl AppState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn persist_scrollback_now(&mut self) {
         self.persist_all_tab_cwds();
+        self.persist_window_layout_if_changed();
         if let Some(writer) = &self.scrollback_writer {
             let _ = writer.sender().flush_sync();
         }

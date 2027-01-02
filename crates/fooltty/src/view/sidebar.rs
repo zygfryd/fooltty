@@ -460,6 +460,7 @@ pub fn sidebar_resize_divider(state: &AppState) -> El {
                     if (next_w - s.sidebar_width).abs() > 0.5 {
                         s.sidebar_width = next_w;
                         s.sync_pty_dimensions();
+                        s.persist_window_layout_if_changed();
                     }
                 }
             }

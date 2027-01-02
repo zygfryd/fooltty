@@ -867,3 +867,106 @@ fn named_session_encrypts_live_shell_history_and_restores_across_cold_restart() 
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn named_session_persists_and_restores_window_layout_per_session() {
+    use term_core::live_restart::{LIVE_RESTART_FORMAT_VERSION, LiveRestartState};
+    use term_core::scrollback_store::{SessionWindowLayout, load_session_window_layout_in};
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-session-window-layout-ui-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 1. Before unlock, resizing a locked named session must NOT write anything to disk.
+    let mut locked = AppState::new_headless_named_empty(80, 24, "work");
+    locked.scrollback_state_home = Some(base.clone());
+    locked.observed_window.set((1500.0, 950.0, 1.0));
+    locked.sidebar_width = 300.0;
+    locked.poll_background(0.1);
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
+
+    // 2. Unlock "work", resize window and sidebar -> persisted cleanly to disk on flush.
+    locked.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw-work");
+    locked.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw-work");
+    locked.submit_startup_password();
+    wait_for_session_restore(&mut locked);
+    locked.observed_window.set((1440.0, 920.0, 1.0));
+    locked.poll_background(0.2);
+    locked.sidebar_width = 310.0;
+    locked.persist_window_layout_if_changed();
+    locked.persist_scrollback_now();
+    assert_eq!(
+        load_session_window_layout_in(&base, "work"),
+        Some(SessionWindowLayout {
+            width: 1440,
+            height: 920,
+            sidebar_width: Some(310),
+        })
+    );
+    drop(locked);
+
+    // 3. Separate session "personal" stores its own independent window size & sidebar width.
+    let mut other = AppState::new_headless_named_empty(80, 24, "personal");
+    other.scrollback_state_home = Some(base.clone());
+    other.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("pw-personal");
+    other.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("pw-personal");
+    other.submit_startup_password();
+    wait_for_session_restore(&mut other);
+    other.observed_window.set((960.0, 640.0, 1.0));
+    other.sidebar_width = 160.0;
+    other.poll_background(0.2);
+    other.persist_scrollback_now();
+    drop(other);
+
+    // 4. Startup layout resolution picks each session's saved window size + sidebar width,
+    //    defaults for unnamed/new sessions, and gives LiveRestartState precedence on live restart.
+    assert_eq!(
+        crate::resolve_initial_window_layout(None, Some("work"), Some(&base)),
+        ((1440.0, 920.0), 310.0)
+    );
+    assert_eq!(
+        crate::resolve_initial_window_layout(None, Some("personal"), Some(&base)),
+        ((960.0, 640.0), 160.0)
+    );
+    assert_eq!(
+        crate::resolve_initial_window_layout(None, Some("brand-new"), Some(&base)),
+        (
+            crate::state::DEFAULT_WINDOW_SIZE,
+            crate::state::DEFAULT_SIDEBAR_WIDTH,
+        )
+    );
+    assert_eq!(
+        crate::resolve_initial_window_layout(None, None, Some(&base)),
+        (
+            crate::state::DEFAULT_WINDOW_SIZE,
+            crate::state::DEFAULT_SIDEBAR_WIDTH,
+        )
+    );
+
+    let restart_state = LiveRestartState {
+        version: LIVE_RESTART_FORMAT_VERSION,
+        window_size: (1280.0, 800.0),
+        sidebar_width: 264.0,
+        split_ratio: 0.75,
+        active_tab_id: 1,
+        next_tab_id: 2,
+        session_name: Some("work".into()),
+        runtime_dir: base.clone(),
+        backing_agent_socket: base.join("agent.sock"),
+        managed_agent_pid: None,
+        askpass_listener_fd: None,
+        askpass_socket_path: base.join("askpass.sock"),
+        session_lock_fd: None,
+        master_key: None,
+        tabs: Vec::new(),
+    };
+    assert_eq!(
+        crate::resolve_initial_window_layout(Some(&restart_state), Some("work"), Some(&base)),
+        ((1280.0, 800.0), 264.0)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+

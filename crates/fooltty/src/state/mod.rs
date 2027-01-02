@@ -34,6 +34,7 @@ pub use tab::TabState;
 use tab::{TabRuntime, make_askpass_binding};
 pub use term_core::pty_io::PtyMsg;
 
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 216.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 120.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
@@ -144,6 +145,8 @@ pub struct AppState {
     pub should_close_window: bool,
     pub headless_no_pty: bool,
     last_window_title: String,
+    pub(super) last_persisted_window_layout:
+        Option<term_core::scrollback_store::SessionWindowLayout>,
     pub(super) next_bg_drain_index: usize,
 }
 
@@ -210,9 +213,13 @@ impl AppState {
             next_tab_id: 1,
             session_name: None,
             scrollback_state_home: None,
-            window_size: (1160.0, 760.0),
+            window_size: DEFAULT_WINDOW_SIZE,
             scale: 1.0,
-            observed_window: std::cell::Cell::new((1160.0, 760.0, 1.0)),
+            observed_window: std::cell::Cell::new((
+                DEFAULT_WINDOW_SIZE.0,
+                DEFAULT_WINDOW_SIZE.1,
+                1.0,
+            )),
             window_focused: true,
             clock_secs: 0.0,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -257,6 +264,7 @@ impl AppState {
             should_close_window: false,
             headless_no_pty,
             last_window_title: String::new(),
+            last_persisted_window_layout: None,
             next_bg_drain_index: 0,
         }
     }

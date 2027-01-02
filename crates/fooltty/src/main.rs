@@ -120,13 +120,45 @@ fn app_id_for_session(session: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn resolve_initial_window_layout(
+    restored: Option<&LiveRestartState>,
+    session: Option<&str>,
+    state_home: Option<&std::path::Path>,
+) -> ((f32, f32), f32) {
+    if let Some(r) = restored {
+        let sidebar_width = r
+            .sidebar_width
+            .clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH);
+        return (r.window_size, sidebar_width);
+    }
+    if let Some(name) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        let saved = match state_home {
+            Some(home) => term_core::scrollback_store::load_session_window_layout_in(home, name),
+            None => term_core::scrollback_store::load_session_window_layout(name),
+        };
+        if let Some(layout) = saved {
+            let sidebar_width = layout.to_logical_sidebar_width().map_or(
+                crate::state::DEFAULT_SIDEBAR_WIDTH,
+                |w| w.clamp(crate::state::MIN_SIDEBAR_WIDTH, crate::state::MAX_SIDEBAR_WIDTH),
+            );
+            return (layout.to_logical_window_size(), sidebar_width);
+        }
+    }
+    (
+        crate::state::DEFAULT_WINDOW_SIZE,
+        crate::state::DEFAULT_SIDEBAR_WIDTH,
+    )
+}
+
 fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
-    let initial_size = restored
-        .as_ref()
-        .map_or((1160.0, 760.0), |r| r.window_size);
     let effective_session = session
         .clone()
         .or_else(|| restored.as_ref().and_then(|r| r.session_name.clone()));
+    let (initial_size, initial_sidebar_width) = resolve_initial_window_layout(
+        restored.as_ref(),
+        effective_session.as_deref(),
+        None,
+    );
     let app_id = app_id_for_session(effective_session.as_deref());
     let runtime_dir = match restored.as_ref() {
         Some(restored) => restored.runtime_dir.clone(),
@@ -150,7 +182,13 @@ fn run_window(restored: Option<LiveRestartState>, session: Option<String>) {
     spec.poll = Some(poll);
     spec.on_key = Some(on_modifier_key);
 
-    spec.with_init(move || AppState::new_live(runtime_dir))
+    spec.with_init(move || {
+        let mut state = AppState::new_live(runtime_dir);
+        state.window_size = initial_size;
+        state.sidebar_width = initial_sidebar_width;
+        state.observed_window.set((initial_size.0, initial_size.1, 1.0));
+        state
+    })
         .app_id(app_id)
         .modifier_keys()
         .on_key_capture(on_key_capture)

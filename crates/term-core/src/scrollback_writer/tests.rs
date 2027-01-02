@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::scrollback_store::{
-    load_chunk_plaintext, load_tab_cmdhist_in, load_tab_cwd_in, list_ordered_session_tab_ids_in,
-    tab_cmdhist_path_in, tab_history_dir_in,
+    list_ordered_session_tab_ids_in, load_chunk_plaintext, load_session_window_layout_in,
+    load_tab_cmdhist_in, load_tab_cwd_in, tab_cmdhist_path_in, tab_history_dir_in,
 };
 use crate::shell_history::SupportedShell;
 
@@ -351,6 +351,14 @@ fn pending_meta_coalesces_tab_order_and_cwd_writes_until_due() {
         (base.clone(), "work".into()),
         SessionTabOrder { tab_ids: vec![2, 1], active_tab_id: Some(2) },
     );
+    meta.window_layouts.insert(
+        (base.clone(), "work".into()),
+        SessionWindowLayout {
+            width: 1320,
+            height: 840,
+            sidebar_width: Some(260),
+        },
+    );
     meta.tab_cwds.insert(
         (base.clone(), "work".into(), 1),
         (master.clone(), PathBuf::from("/tmp/final-cwd")),
@@ -360,6 +368,7 @@ fn pending_meta_coalesces_tab_order_and_cwd_writes_until_due() {
     // Before debounce deadline elapses, flush_if_due(false) writes nothing.
     assert!(meta.flush_if_due(false, &slot));
     assert_eq!(load_tab_cwd_in(&base, "work", 1, &master), None);
+    assert_eq!(load_session_window_layout_in(&base, "work"), None);
     assert_eq!(
         list_ordered_session_tab_ids_in(&base, "work"),
         SessionTabOrder { tab_ids: vec![1, 2], active_tab_id: None }
@@ -372,6 +381,14 @@ fn pending_meta_coalesces_tab_order_and_cwd_writes_until_due() {
     assert_eq!(
         load_tab_cwd_in(&base, "work", 1, &master),
         Some(PathBuf::from("/tmp/final-cwd"))
+    );
+    assert_eq!(
+        load_session_window_layout_in(&base, "work"),
+        Some(SessionWindowLayout {
+            width: 1320,
+            height: 840,
+            sidebar_width: Some(260),
+        })
     );
     assert_eq!(
         list_ordered_session_tab_ids_in(&base, "work"),

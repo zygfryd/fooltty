@@ -5,10 +5,10 @@
 //! staging buffer (zeroizing plaintext promptly without hitting disk). Chunks rotate at 10 MB of
 //! uncompressed input and superseded chunks are pruned in memory before ever touching disk.
 //! Durable checkpoints to `state_home` run on a coarse timer (~30 s), on large staged bursts, on
-//! explicit flush, and on shutdown. Session metadata (`tab_order`, `cwd`) is similarly coalesced
-//! (~5 s), and ephemeral live shell command history files are mirrored to encrypted
-//! `<tab_id>/history` logs (~30 s, append-only frames, plus immediate flush on live restart and
-//! shutdown).
+//! explicit flush, and on shutdown. Session metadata (`tab_order`, `window_layout`, `cwd`) is
+//! similarly coalesced (~5 s), and ephemeral live shell command history files are mirrored to
+//! encrypted `<tab_id>/history` logs (~30 s, append-only frames, plus immediate flush on live
+//! restart and shutdown).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -24,10 +24,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::master_key::MasterKey;
 use crate::scrollback_store::{
     CMDHIST_MAX_PLAINTEXT_BYTES, SCROLLBACK_CHUNK_MAX_BYTES, SCROLLBACK_RESTORE_MAX_BYTES,
-    SessionTabOrder, StagedChunkEncryptWriter, StagedFinalizedChunk, TabCmdHistAppender,
-    create_staged_chunk_writer, derive_tab_key, derive_tab_mac_key, next_chunk_id_in,
-    prune_old_chunks, remove_tab_history_in, save_session_tab_order_in, save_tab_cwd_in,
-    tab_history_chunk_path_in, tab_history_finalized_chunk_path_in,
+    SessionTabOrder, SessionWindowLayout, StagedChunkEncryptWriter, StagedFinalizedChunk,
+    TabCmdHistAppender, create_staged_chunk_writer, derive_tab_key, derive_tab_mac_key,
+    next_chunk_id_in, prune_old_chunks, remove_tab_history_in, save_session_tab_order_in,
+    save_session_window_layout_in, save_tab_cwd_in, tab_history_chunk_path_in,
+    tab_history_finalized_chunk_path_in,
 };
 use crate::shell_history::{
     FileStatStamp, InitialHistorySync, LiveHistoryRead, TabShellHistory, parse_shell_history,
@@ -92,6 +93,11 @@ enum Cmd {
         state_home: PathBuf,
         session: String,
         order: SessionTabOrder,
+    },
+    SaveWindowLayout {
+        state_home: PathBuf,
+        session: String,
+        layout: SessionWindowLayout,
     },
     SaveTabCwd {
         state_home: PathBuf,
@@ -789,13 +795,14 @@ fn next_timeout(tabs: &HashMap<TabKey, TabWriter>, pending_meta: &PendingMeta) -
 #[derive(Default)]
 struct PendingMeta {
     tab_orders: HashMap<(PathBuf, String), SessionTabOrder>,
+    window_layouts: HashMap<(PathBuf, String), SessionWindowLayout>,
     tab_cwds: HashMap<(PathBuf, String, u64), (MasterKey, PathBuf)>,
     due: Option<Instant>,
 }
 
 impl PendingMeta {
     fn is_empty(&self) -> bool {
-        self.tab_orders.is_empty() && self.tab_cwds.is_empty()
+        self.tab_orders.is_empty() && self.window_layouts.is_empty() && self.tab_cwds.is_empty()
     }
 
     fn arm_due(&mut self) {
@@ -823,6 +830,12 @@ impl PendingMeta {
         for ((state_home, session), order) in self.tab_orders.drain() {
             if let Err(err) = save_session_tab_order_in(&state_home, &session, &order) {
                 note_error(slot, format!("failed to persist session tab order: {err}"));
+                ok = false;
+            }
+        }
+        for ((state_home, session), layout) in self.window_layouts.drain() {
+            if let Err(err) = save_session_window_layout_in(&state_home, &session, layout) {
+                note_error(slot, format!("failed to persist session window layout: {err}"));
                 ok = false;
             }
         }
@@ -985,6 +998,16 @@ fn process_cmd(
             order,
         } => {
             pending_meta.tab_orders.insert((state_home, session), order);
+            pending_meta.arm_due();
+        }
+        Cmd::SaveWindowLayout {
+            state_home,
+            session,
+            layout,
+        } => {
+            pending_meta
+                .window_layouts
+                .insert((state_home, session), layout);
             pending_meta.arm_due();
         }
         Cmd::SaveTabCwd {
@@ -1214,6 +1237,22 @@ impl ScrollbackSender {
         };
         if self.tx.send(cmd).is_err() {
             note_error(&self.error, "scrollback writer unavailable during save_tab_order");
+        }
+    }
+
+    pub fn save_window_layout(
+        &self,
+        state_home: PathBuf,
+        session: &str,
+        layout: SessionWindowLayout,
+    ) {
+        let cmd = Cmd::SaveWindowLayout {
+            state_home,
+            session: session.to_string(),
+            layout,
+        };
+        if self.tx.send(cmd).is_err() {
+            note_error(&self.error, "scrollback writer unavailable during save_window_layout");
         }
     }
 

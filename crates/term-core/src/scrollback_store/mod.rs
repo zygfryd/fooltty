@@ -6,6 +6,7 @@
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/verifier`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/lock`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/tab_order`
+//! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/window_layout`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/cwd`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/history`
 //! `<XDG_STATE_HOME>/fooltty/sessions/<encoded-session>/<tab_id>/<chunk_id>.fthy` (active)
@@ -217,6 +218,119 @@ pub fn list_ordered_session_tab_ids_in(state_home: &Path, session: &str) -> Sess
     }
     let active_tab_id = saved.active_tab_id.filter(|id| placed.contains(id));
     SessionTabOrder { tab_ids: ordered, active_tab_id }
+}
+
+const WINDOW_LAYOUT_HEADER: &str = "v1";
+const WINDOW_LAYOUT_MAX_BYTES: usize = 4 * 1024;
+const MIN_SESSION_WINDOW_WIDTH: u32 = 320;
+const MIN_SESSION_WINDOW_HEIGHT: u32 = 200;
+const MAX_SESSION_WINDOW_DIM: u32 = 16_384;
+const MIN_SESSION_SIDEBAR_WIDTH: u32 = 120;
+const MAX_SESSION_SIDEBAR_WIDTH: u32 = 420;
+
+/// Persisted logical window dimensions and sidebar width (in points) for a named session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionWindowLayout {
+    pub width: u32,
+    pub height: u32,
+    pub sidebar_width: Option<u32>,
+}
+
+impl SessionWindowLayout {
+    /// Convert floating-point logical window and sidebar dimensions into validated integer values.
+    /// Returns `None` if `width` or `height` is non-finite or non-positive.
+    pub fn from_logical(width: f32, height: f32, sidebar_width: f32) -> Option<Self> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let width = (width.round() as u32).clamp(MIN_SESSION_WINDOW_WIDTH, MAX_SESSION_WINDOW_DIM);
+        let height =
+            (height.round() as u32).clamp(MIN_SESSION_WINDOW_HEIGHT, MAX_SESSION_WINDOW_DIM);
+        let sidebar_width = (sidebar_width.is_finite() && sidebar_width > 0.0).then(|| {
+            (sidebar_width.round() as u32)
+                .clamp(MIN_SESSION_SIDEBAR_WIDTH, MAX_SESSION_SIDEBAR_WIDTH)
+        });
+        Some(Self { width, height, sidebar_width })
+    }
+
+    #[inline]
+    pub fn to_logical_window_size(self) -> (f32, f32) {
+        (self.width as f32, self.height as f32)
+    }
+
+    #[inline]
+    pub fn to_logical_sidebar_width(self) -> Option<f32> {
+        self.sidebar_width.map(|w| w as f32)
+    }
+
+    fn is_valid_window_size(self) -> bool {
+        (MIN_SESSION_WINDOW_WIDTH..=MAX_SESSION_WINDOW_DIM).contains(&self.width)
+            && (MIN_SESSION_WINDOW_HEIGHT..=MAX_SESSION_WINDOW_DIM).contains(&self.height)
+    }
+}
+
+/// Atomically persist the logical window size and sidebar width for a named session.
+pub fn save_session_window_layout_in(
+    state_home: &Path,
+    session: &str,
+    layout: SessionWindowLayout,
+) -> std::io::Result<()> {
+    let width = layout.width.clamp(MIN_SESSION_WINDOW_WIDTH, MAX_SESSION_WINDOW_DIM);
+    let height = layout.height.clamp(MIN_SESSION_WINDOW_HEIGHT, MAX_SESSION_WINDOW_DIM);
+    let path = paths::window_layout_path_in(state_home, session);
+    let mut payload = format!("{WINDOW_LAYOUT_HEADER}\nwidth={width}\nheight={height}\n");
+    if let Some(sb) = layout.sidebar_width {
+        use std::fmt::Write as _;
+        let sb = sb.clamp(MIN_SESSION_SIDEBAR_WIDTH, MAX_SESSION_SIDEBAR_WIDTH);
+        let _ = writeln!(payload, "sidebar_width={sb}");
+    }
+    fs_util::write_private_atomic(&path, payload.as_bytes())
+}
+
+/// Load the persisted logical window layout for a named session, returning `None` if missing or invalid.
+pub fn load_session_window_layout_in(
+    state_home: &Path,
+    session: &str,
+) -> Option<SessionWindowLayout> {
+    let path = paths::window_layout_path_in(state_home, session);
+    let bytes = fs_util::read_bounded_file(&path, WINDOW_LAYOUT_MAX_BYTES).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some(WINDOW_LAYOUT_HEADER) {
+        return None;
+    }
+    let mut width = None;
+    let mut height = None;
+    let mut sidebar_width = None;
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("width=") {
+            width = val.trim().parse::<u32>().ok();
+        } else if let Some(val) = line.strip_prefix("height=") {
+            height = val.trim().parse::<u32>().ok();
+        } else if let Some(val) = line.strip_prefix("sidebar_width=") {
+            sidebar_width = val
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|w| (MIN_SESSION_SIDEBAR_WIDTH..=MAX_SESSION_SIDEBAR_WIDTH).contains(w));
+        }
+    }
+    let layout = SessionWindowLayout {
+        width: width?,
+        height: height?,
+        sidebar_width,
+    };
+    layout.is_valid_window_size().then_some(layout)
+}
+
+/// Load the persisted logical window layout for a named session from the user's XDG state home.
+pub fn load_session_window_layout(session: &str) -> Option<SessionWindowLayout> {
+    let state_home = xdg_state_home().ok()?;
+    load_session_window_layout_in(&state_home, session)
 }
 
 /// Result of restoring chunks for one tab with a per-tab uncompressed byte budget.
