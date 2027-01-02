@@ -367,6 +367,7 @@ impl AppState {
                 saved.backing_agent_socket,
                 saved.managed_agent_pid,
             );
+            super::log_backing_ssh_agent(&backing, true);
             self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
         }
 

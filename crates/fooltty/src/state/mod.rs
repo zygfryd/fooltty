@@ -560,6 +560,7 @@ impl AppState {
         if self.config.security.ssh_agent {
             match BackingSshAgent::discover_or_spawn(&dir) {
                 Ok(backing) => {
+                    log_backing_ssh_agent(&backing, false);
                     self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
                 }
                 Err(err) => term_core::log::log_warn(format!(
@@ -1260,3 +1261,65 @@ pub(crate) fn format_shell_launch_banner(
     }
     out
 }
+
+pub(super) fn log_backing_ssh_agent(backing: &BackingSshAgent, reattached: bool) {
+    if backing.is_managed() {
+        let verb = if reattached {
+            "reattached to"
+        } else {
+            "started new"
+        };
+        if let Some(pid) = backing.managed_pid() {
+            term_core::log::log_info(format!("{verb} managed ssh-agent (pid {pid})"));
+        } else {
+            term_core::log::log_info(format!("{verb} managed ssh-agent"));
+        }
+    } else {
+        term_core::log::log_info("using existing upstream ssh-agent");
+    }
+}
+
+#[cfg(test)]
+mod ssh_agent_log_tests {
+    use super::*;
+
+    #[test]
+    fn logs_backing_ssh_agent_source_without_socket_path() {
+        let mut state = AppState::new_headless_unlocked(80, 24);
+        state.poll_status_log();
+        state.clear_status_log();
+
+        let upstream =
+            BackingSshAgent::from_inherited(PathBuf::from("/tmp/secret-agent-sock-1"), None);
+        log_backing_ssh_agent(&upstream, false);
+
+        let managed_new =
+            BackingSshAgent::from_inherited(PathBuf::from("/tmp/secret-agent-sock-2"), Some(42424));
+        log_backing_ssh_agent(&managed_new, false);
+        log_backing_ssh_agent(&managed_new, true);
+
+        // Disarm Drop cleanup for synthetic test PIDs before leaving scope.
+        let _ = upstream.release_for_exec();
+        let _ = managed_new.release_for_exec();
+
+        assert!(state.poll_status_log());
+        let text = state.format_status_log_text();
+        assert!(
+            text.contains("using existing upstream ssh-agent"),
+            "missing upstream entry in: {text}"
+        );
+        assert!(
+            text.contains("started new managed ssh-agent (pid 42424)"),
+            "missing started managed entry in: {text}"
+        );
+        assert!(
+            text.contains("reattached to managed ssh-agent (pid 42424)"),
+            "missing reattached managed entry in: {text}"
+        );
+        assert!(
+            !text.contains("secret-agent-sock-1") && !text.contains("secret-agent-sock-2"),
+            "status log must not leak socket paths: {text}"
+        );
+    }
+}
+
