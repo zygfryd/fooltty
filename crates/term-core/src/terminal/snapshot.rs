@@ -11,12 +11,11 @@ use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use serde::{Deserialize, Serialize};
 
 use super::osc133::CommandBlock;
-use super::palette::{
-    ColorPalette, ResolvedCellStyle, TermCursorShape, UnderlineStyle, resolve_cell_style,
-};
+use super::palette::{ColorPalette, TermCursorShape, UnderlineStyle};
 
 /// Compact serializable VT state snapshot for Linux live restart (`memfd_create`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,7 +43,7 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
     let screen = grid.screen_lines();
     let total_lines = hist + screen;
 
-    let mut prev_sgr: Option<ResolvedCellStyle> = None;
+    let mut prev_sgr: Option<RawCellSgr> = None;
     let mut prev_hl: Option<String> = None;
     let mut utf8_buf = [0u8; 4];
 
@@ -59,7 +58,7 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
             for c in (0..cols).rev() {
                 let cell = &row[Column(c)];
                 if cell.c != ' '
-                    || !is_default_bg(cell, palette)
+                    || !is_default_bg(cell)
                     || cell.flags.intersects(
                         Flags::UNDERLINE
                             | Flags::DOUBLE_UNDERLINE
@@ -98,7 +97,7 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
                 prev_hl = hl.map(str::to_owned);
             }
 
-            let cur = cell_sgr(cell, palette);
+            let cur = RawCellSgr::from_cell(cell);
             if prev_sgr != Some(cur) {
                 write_sgr(out, cur, palette);
                 prev_sgr = Some(cur);
@@ -117,9 +116,9 @@ pub(crate) fn write_grid_as_vt_replay(out: &mut Vec<u8>, grid: &Grid<Cell>, pale
             prev_hl = None;
         }
         if idx + 1 < total_lines && !wraps {
-            if prev_sgr.is_some_and(|s| !s.is_default(palette)) {
+            if prev_sgr.is_some_and(|s| !s.is_default()) {
                 out.extend_from_slice(b"\x1b[0m");
-                prev_sgr = Some(ResolvedCellStyle::default_for(palette));
+                prev_sgr = Some(RawCellSgr::DEFAULT);
             }
             out.extend_from_slice(b"\r\n");
         }
@@ -132,7 +131,7 @@ pub(crate) fn write_vt_trailer(
     rows: u16,
     cursor_col: u16,
     cursor_row: u16,
-    cursor_shape: TermCursorShape,
+    cursor_override: Option<TermCursorShape>,
     mode_bits: u32,
 ) {
     out.extend_from_slice(b"\x1b[0m");
@@ -140,13 +139,15 @@ pub(crate) fn write_vt_trailer(
     let c = cursor_col.min(cols.saturating_sub(1)) + 1;
     let _ = write!(out, "\x1b[{r};{c}H");
 
-    let decscusr = match cursor_shape {
-        TermCursorShape::Block | TermCursorShape::HollowBlock => 2,
-        TermCursorShape::Underline => 4,
-        TermCursorShape::Beam => 6,
-        TermCursorShape::Hidden => 2,
-    };
-    let _ = write!(out, "\x1b[{decscusr} q");
+    if let Some(cursor_shape) = cursor_override {
+        let decscusr = match cursor_shape {
+            TermCursorShape::Block | TermCursorShape::HollowBlock => 2,
+            TermCursorShape::Underline => 4,
+            TermCursorShape::Beam => 6,
+            TermCursorShape::Hidden => 2,
+        };
+        let _ = write!(out, "\x1b[{decscusr} q");
+    }
 
     let modes = TermMode::from_bits_truncate(mode_bits);
     if !modes.contains(TermMode::SHOW_CURSOR) {
@@ -206,22 +207,96 @@ pub(crate) fn write_vt_trailer(
     }
 }
 
-#[inline]
-fn is_default_bg(cell: &Cell, palette: &ColorPalette) -> bool {
-    resolve_cell_style(cell, palette).bg == palette.bg
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawCellSgr {
+    fg: AnsiColor,
+    bg: AnsiColor,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    inverse: bool,
+    hidden: bool,
+    strikeout: bool,
+    underline: UnderlineStyle,
+}
+
+impl RawCellSgr {
+    const DEFAULT: Self = Self {
+        fg: AnsiColor::Named(NamedColor::Foreground),
+        bg: AnsiColor::Named(NamedColor::Background),
+        bold: false,
+        dim: false,
+        italic: false,
+        inverse: false,
+        hidden: false,
+        strikeout: false,
+        underline: UnderlineStyle::None,
+    };
+
+    #[inline]
+    fn from_cell(cell: &Cell) -> Self {
+        let flags = cell.flags;
+        let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            UnderlineStyle::Double
+        } else if flags.contains(Flags::UNDERCURL) {
+            UnderlineStyle::Curly
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            UnderlineStyle::Dotted
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            UnderlineStyle::Dashed
+        } else if flags.contains(Flags::UNDERLINE) {
+            UnderlineStyle::Single
+        } else {
+            UnderlineStyle::None
+        };
+        Self {
+            fg: cell.fg,
+            bg: cell.bg,
+            bold: flags.contains(Flags::BOLD),
+            dim: flags.contains(Flags::DIM),
+            italic: flags.contains(Flags::ITALIC),
+            inverse: flags.contains(Flags::INVERSE),
+            hidden: flags.contains(Flags::HIDDEN),
+            strikeout: flags.contains(Flags::STRIKEOUT),
+            underline,
+        }
+    }
+
+    #[inline]
+    fn is_default(self) -> bool {
+        self == Self::DEFAULT
+    }
 }
 
 #[inline]
-fn cell_sgr(cell: &Cell, palette: &ColorPalette) -> ResolvedCellStyle {
-    resolve_cell_style(cell, palette)
+fn is_default_bg(cell: &Cell) -> bool {
+    !cell.flags.contains(Flags::INVERSE) && cell.bg == AnsiColor::Named(NamedColor::Background)
 }
 
-fn write_sgr(out: &mut Vec<u8>, cur: ResolvedCellStyle, palette: &ColorPalette) {
+#[inline]
+fn is_dim_named_fg(color: AnsiColor) -> bool {
+    matches!(
+        color,
+        AnsiColor::Named(
+            NamedColor::DimForeground
+                | NamedColor::DimBlack
+                | NamedColor::DimRed
+                | NamedColor::DimGreen
+                | NamedColor::DimYellow
+                | NamedColor::DimBlue
+                | NamedColor::DimMagenta
+                | NamedColor::DimCyan
+                | NamedColor::DimWhite
+        )
+    )
+}
+
+fn write_sgr(out: &mut Vec<u8>, cur: RawCellSgr, palette: &ColorPalette) {
     out.extend_from_slice(b"\x1b[0");
     if cur.bold {
         out.extend_from_slice(b";1");
     }
-    if cur.dim {
+    if cur.dim || is_dim_named_fg(cur.fg) {
         out.extend_from_slice(b";2");
     }
     if cur.italic {
@@ -235,24 +310,110 @@ fn write_sgr(out: &mut Vec<u8>, cur: ResolvedCellStyle, palette: &ColorPalette) 
         UnderlineStyle::Dotted => out.extend_from_slice(b";4:4"),
         UnderlineStyle::Dashed => out.extend_from_slice(b";4:5"),
     }
+    if cur.inverse {
+        out.extend_from_slice(b";7");
+    }
+    if cur.hidden {
+        out.extend_from_slice(b";8");
+    }
     if cur.strikeout {
         out.extend_from_slice(b";9");
     }
-    if cur.fg != palette.fg {
-        out.extend_from_slice(b";38;2;");
-        push_u8(out, cur.fg.r);
-        out.push(b';');
-        push_u8(out, cur.fg.g);
-        out.push(b';');
-        push_u8(out, cur.fg.b);
+    match cur.fg {
+        AnsiColor::Named(
+            NamedColor::Foreground
+            | NamedColor::BrightForeground
+            | NamedColor::Cursor
+            | NamedColor::DimForeground,
+        ) => {}
+        AnsiColor::Named(NamedColor::Black | NamedColor::DimBlack) => out.extend_from_slice(b";30"),
+        AnsiColor::Named(NamedColor::Red | NamedColor::DimRed) => out.extend_from_slice(b";31"),
+        AnsiColor::Named(NamedColor::Green | NamedColor::DimGreen) => out.extend_from_slice(b";32"),
+        AnsiColor::Named(NamedColor::Yellow | NamedColor::DimYellow) => {
+            out.extend_from_slice(b";33")
+        }
+        AnsiColor::Named(NamedColor::Blue | NamedColor::DimBlue) => out.extend_from_slice(b";34"),
+        AnsiColor::Named(NamedColor::Magenta | NamedColor::DimMagenta) => {
+            out.extend_from_slice(b";35")
+        }
+        AnsiColor::Named(NamedColor::Cyan | NamedColor::DimCyan) => out.extend_from_slice(b";36"),
+        AnsiColor::Named(NamedColor::White | NamedColor::DimWhite) => out.extend_from_slice(b";37"),
+        AnsiColor::Named(NamedColor::BrightBlack) => out.extend_from_slice(b";90"),
+        AnsiColor::Named(NamedColor::BrightRed) => out.extend_from_slice(b";91"),
+        AnsiColor::Named(NamedColor::BrightGreen) => out.extend_from_slice(b";92"),
+        AnsiColor::Named(NamedColor::BrightYellow) => out.extend_from_slice(b";93"),
+        AnsiColor::Named(NamedColor::BrightBlue) => out.extend_from_slice(b";94"),
+        AnsiColor::Named(NamedColor::BrightMagenta) => out.extend_from_slice(b";95"),
+        AnsiColor::Named(NamedColor::BrightCyan) => out.extend_from_slice(b";96"),
+        AnsiColor::Named(NamedColor::BrightWhite) => out.extend_from_slice(b";97"),
+        AnsiColor::Named(NamedColor::Background) => {
+            out.extend_from_slice(b";38;2;");
+            push_u8(out, palette.bg.r);
+            out.push(b';');
+            push_u8(out, palette.bg.g);
+            out.push(b';');
+            push_u8(out, palette.bg.b);
+        }
+        AnsiColor::Indexed(idx) => {
+            out.extend_from_slice(b";38;5;");
+            push_u8(out, idx);
+        }
+        AnsiColor::Spec(Rgb { r, g, b }) => {
+            out.extend_from_slice(b";38;2;");
+            push_u8(out, r);
+            out.push(b';');
+            push_u8(out, g);
+            out.push(b';');
+            push_u8(out, b);
+        }
     }
-    if cur.bg != palette.bg {
-        out.extend_from_slice(b";48;2;");
-        push_u8(out, cur.bg.r);
-        out.push(b';');
-        push_u8(out, cur.bg.g);
-        out.push(b';');
-        push_u8(out, cur.bg.b);
+    match cur.bg {
+        AnsiColor::Named(NamedColor::Background) => {}
+        AnsiColor::Named(NamedColor::Black | NamedColor::DimBlack) => out.extend_from_slice(b";40"),
+        AnsiColor::Named(NamedColor::Red | NamedColor::DimRed) => out.extend_from_slice(b";41"),
+        AnsiColor::Named(NamedColor::Green | NamedColor::DimGreen) => out.extend_from_slice(b";42"),
+        AnsiColor::Named(NamedColor::Yellow | NamedColor::DimYellow) => {
+            out.extend_from_slice(b";43")
+        }
+        AnsiColor::Named(NamedColor::Blue | NamedColor::DimBlue) => out.extend_from_slice(b";44"),
+        AnsiColor::Named(NamedColor::Magenta | NamedColor::DimMagenta) => {
+            out.extend_from_slice(b";45")
+        }
+        AnsiColor::Named(NamedColor::Cyan | NamedColor::DimCyan) => out.extend_from_slice(b";46"),
+        AnsiColor::Named(NamedColor::White | NamedColor::DimWhite) => out.extend_from_slice(b";47"),
+        AnsiColor::Named(NamedColor::BrightBlack) => out.extend_from_slice(b";100"),
+        AnsiColor::Named(NamedColor::BrightRed) => out.extend_from_slice(b";101"),
+        AnsiColor::Named(NamedColor::BrightGreen) => out.extend_from_slice(b";102"),
+        AnsiColor::Named(NamedColor::BrightYellow) => out.extend_from_slice(b";103"),
+        AnsiColor::Named(NamedColor::BrightBlue) => out.extend_from_slice(b";104"),
+        AnsiColor::Named(NamedColor::BrightMagenta) => out.extend_from_slice(b";105"),
+        AnsiColor::Named(NamedColor::BrightCyan) => out.extend_from_slice(b";106"),
+        AnsiColor::Named(NamedColor::BrightWhite) => out.extend_from_slice(b";107"),
+        AnsiColor::Named(
+            NamedColor::Foreground
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground
+            | NamedColor::Cursor,
+        ) => {
+            out.extend_from_slice(b";48;2;");
+            push_u8(out, palette.fg.r);
+            out.push(b';');
+            push_u8(out, palette.fg.g);
+            out.push(b';');
+            push_u8(out, palette.fg.b);
+        }
+        AnsiColor::Indexed(idx) => {
+            out.extend_from_slice(b";48;5;");
+            push_u8(out, idx);
+        }
+        AnsiColor::Spec(Rgb { r, g, b }) => {
+            out.extend_from_slice(b";48;2;");
+            push_u8(out, r);
+            out.push(b';');
+            push_u8(out, g);
+            out.push(b';');
+            push_u8(out, b);
+        }
     }
     out.push(b'm');
 }

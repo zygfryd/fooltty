@@ -283,7 +283,7 @@ fn perform_session_restore(
 }
 
 impl AppState {
-    pub(super) fn restore_from_live_restart(
+    pub(crate) fn restore_from_live_restart(
         &mut self,
         mut saved: LiveRestartState,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
@@ -332,6 +332,8 @@ impl AppState {
             self.startup_unlock = None;
         }
         self.window_size = saved.window_size;
+        self.observed_window
+            .set((self.window_size.0, self.window_size.1, self.scale));
         self.sidebar_width = saved.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         self.split_ratio = clamp_split_ratio(saved.split_ratio);
         let saved_active_tab_id = saved.active_tab_id;
@@ -363,12 +365,25 @@ impl AppState {
             || saved.managed_agent_pid.is_some()
             || saved.tabs.iter().any(|t| t.ssh_proxy_listener_fd.is_some())
         {
-            let backing = BackingSshAgent::from_inherited(
-                saved.backing_agent_socket,
-                saved.managed_agent_pid,
-            );
-            super::log_backing_ssh_agent(&backing, true);
-            self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+            if !saved.backing_agent_socket.as_os_str().is_empty() || saved.managed_agent_pid.is_some()
+            {
+                let backing = BackingSshAgent::from_inherited(
+                    saved.backing_agent_socket,
+                    saved.managed_agent_pid,
+                );
+                super::log_backing_ssh_agent(&backing, true);
+                self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+            } else {
+                match BackingSshAgent::discover_or_spawn(&saved_runtime_dir) {
+                    Ok(backing) => {
+                        super::log_backing_ssh_agent(&backing, false);
+                        self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
+                    }
+                    Err(err) => term_core::log::log_warn(format!(
+                        "SSH agent proxy unavailable: {err}"
+                    )),
+                }
+            }
         }
 
         let resolved_active_tab_id = saved
@@ -650,7 +665,7 @@ impl AppState {
 
         let (backing_agent_socket, managed_agent_pid) = match self.ssh_hub.take() {
             Some(hub) => hub.backing.release_for_exec(),
-            None => (runtime_dir.join("agent"), None),
+            None => (PathBuf::new(), None),
         };
 
         // 3. Release per-tab PTY master FDs & SSH proxy listener FDs + export full VT snapshots

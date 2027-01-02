@@ -268,6 +268,7 @@ pub struct TerminalEngine {
     processor: Processor,
     sink: Arc<SharedEventSink>,
     palette: ColorPalette,
+    default_cursor_shape: TermCursorShape,
     osc7: Osc7Scanner,
     osc133_scanner: Osc133Scanner,
     osc133: Osc133State,
@@ -335,6 +336,7 @@ impl TerminalEngine {
             processor: Processor::new(),
             sink,
             palette,
+            default_cursor_shape,
             osc7: Osc7Scanner::default(),
             osc133_scanner: Osc133Scanner::default(),
             osc133: Osc133State::new(rows),
@@ -1208,7 +1210,8 @@ impl TerminalEngine {
             );
             vt_replay.extend_from_slice(&alt_replay);
         }
-        write_vt_trailer(&mut vt_replay, cols, rows, cx, cy, cursor_shape, mode_bits);
+        let cursor_override = (cursor_shape != self.default_cursor_shape).then_some(cursor_shape);
+        write_vt_trailer(&mut vt_replay, cols, rows, cx, cy, cursor_override, mode_bits);
 
         VtSnapshot {
             cols,

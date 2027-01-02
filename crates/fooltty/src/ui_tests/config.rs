@@ -381,3 +381,217 @@ split_percent = 30
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn fresh_start_and_live_reload_init_and_reload_config_without_overriding_dynamic_sizes() {
+    use crate::config::{KeyAction, load_or_init_config_in};
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-config-live-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let cfg_dir = base.join("config");
+    let state_home = base.join("state");
+
+    // 1. Fresh start creates {config,colors,keys}.toml and applies config defaults when no dynamic state exists.
+    let (cfg1, warn1) = load_or_init_config_in(&cfg_dir, false);
+    assert!(warn1.is_empty(), "unexpected init warnings: {warn1:?}");
+    assert!(cfg_dir.join("config.toml").is_file());
+    assert!(cfg_dir.join("colors.toml").is_file());
+    assert!(cfg_dir.join("keys.toml").is_file());
+
+    let (init_size, init_sb, init_split) =
+        resolve_initial_window_layout_with_config(None, None, Some(&state_home), &cfg1);
+    assert_eq!(init_size, (cfg1.window.width, cfg1.window.height));
+    assert_eq!(init_sb, cfg1.sidebar.width);
+    assert!((init_split - cfg1.scrollback.default_split_ratio()).abs() < 1e-4);
+
+    // 2. Named session cold start with saved window_layout keeps dynamic sizes even with custom config.toml defaults.
+    let saved_layout = term_core::scrollback_store::SessionWindowLayout::from_logical(
+        1440.0, 900.0, 280.0, 0.62,
+    )
+    .unwrap();
+    term_core::scrollback_store::save_session_window_layout_in(&state_home, "work", saved_layout)
+        .unwrap();
+
+    std::fs::remove_file(cfg_dir.join("colors.toml")).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        r#"
+[font.terminal]
+size = 20
+
+[window]
+width = 1111
+height = 777
+confirm_close = false
+
+[sidebar]
+width = 333
+tab_height = 44
+
+[scrollback]
+split_percent = 50
+
+[terminal]
+cursor_shape = "beam"
+"#,
+    )
+    .unwrap();
+    std::fs::write(cfg_dir.join("keys.toml"), "new_tab = \"Ctrl+Alt+T\"\n").unwrap();
+
+    // 3. Reload recreates deleted colors.toml and loads updated config.toml + keys.toml.
+    let (cfg2, warn2) = load_or_init_config_in(&cfg_dir, false);
+    assert!(warn2.is_empty(), "unexpected reload warnings: {warn2:?}");
+    assert!(cfg_dir.join("colors.toml").is_file());
+    assert_eq!(cfg2.font.terminal.size, 20.0);
+    assert_eq!(cfg2.sidebar.tab_height, 44.0);
+    assert!(!cfg2.window.confirm_close);
+    assert_eq!(cfg2.terminal.cursor_shape, TermCursorShape::Beam);
+    assert_eq!(
+        cfg2.keys
+            .get(KeyAction::NewTab)
+            .first()
+            .map(|b| (b.ctrl, b.alt, b.shift)),
+        Some((true, true, false))
+    );
+
+    // Saved named-session dynamic sizes win over new config.toml defaults.
+    let (cold_size, cold_sb, cold_split) =
+        resolve_initial_window_layout_with_config(None, Some("work"), Some(&state_home), &cfg2);
+    assert_eq!(cold_size, (1440.0, 900.0));
+    assert_eq!(cold_sb, 280.0);
+    assert!((cold_split - 0.62).abs() < 1e-4);
+
+    // Customize colors.toml palette red for live-reload verification.
+    std::fs::write(
+        cfg_dir.join("colors.toml"),
+        r##"
+[normal]
+red = "#11aa22"
+"##,
+    )
+    .unwrap();
+    let (cfg3, warn3) = load_or_init_config_in(&cfg_dir, false);
+    assert!(warn3.is_empty(), "unexpected color reload warnings: {warn3:?}");
+    assert_eq!(
+        cfg3.colors.palette.ansi[1],
+        term_core::terminal::RgbColor::new(0x11, 0xaa, 0x22)
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Arc;
+        use term_core::live_restart::{
+            LIVE_RESTART_FORMAT_VERSION, LiveRestartState, SavedTabState,
+        };
+        use term_core::pty::{PtySession, PtySpawnConfig};
+        use term_core::terminal::{RgbColor, TerminalEngine};
+
+        let rt_dir = base.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let pty = PtySession::spawn(&PtySpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 10".into()],
+            login_shell: false,
+            cols: 80,
+            rows: 24,
+            ..PtySpawnConfig::default()
+        })
+        .expect("spawn pty");
+        let shell_pid = pty.child_pid();
+        let pty_master_fd = pty.release_for_exec();
+
+        let mut engine = TerminalEngine::new(80, 24);
+        engine.feed(b"\x1b[31mRED\x1b[0m");
+        let saved = LiveRestartState {
+            version: LIVE_RESTART_FORMAT_VERSION,
+            window_size: (1360.0, 860.0),
+            sidebar_width: 264.0,
+            split_ratio: 0.68,
+            active_tab_id: 1,
+            next_tab_id: 2,
+            session_name: None,
+            runtime_dir: rt_dir.clone(),
+            backing_agent_socket: std::path::PathBuf::new(),
+            managed_agent_pid: None,
+            askpass_listener_fd: None,
+            askpass_socket_path: rt_dir.join("a"),
+            session_lock_fd: None,
+            master_key: None,
+            tabs: vec![SavedTabState {
+                tab_id: 1,
+                shell_pid,
+                pty_master_fd,
+                askpass_token: "tok".into(),
+                ssh_proxy_listener_fd: None,
+                ssh_proxy_socket_path: rt_dir.join("s1"),
+                bell_unread: false,
+                shell_history: None,
+                scrollback_prefix: Vec::new(),
+                pending_writes: Vec::new(),
+                vt: engine.export_vt_snapshot(),
+            }],
+        };
+
+        let (dyn_size, dyn_sb, dyn_split) =
+            resolve_initial_window_layout_with_config(Some(&saved), None, Some(&state_home), &cfg3);
+        assert_eq!(dyn_size, (1360.0, 860.0));
+        assert_eq!(dyn_sb, 264.0);
+        assert!((dyn_split - 0.68).abs() < 1e-4);
+
+        let font = crate::fonts::TerminalFontSpec::from_config(
+            &cfg3.font.terminal,
+            TERMINAL_FONT_FAMILY,
+            TERMINAL_FONT_FAMILY,
+        );
+        let mut state = AppState::new_live_with_config(rt_dir, cfg3, font);
+        state.config.security.ssh_agent = false;
+        // Simulate stale config-default window_size / observed_window before restore_from_live_restart.
+        assert_eq!(state.window_size, (1111.0, 777.0));
+        state.restore_from_live_restart(saved, Arc::new(|| {}));
+        // poll_background must not overwrite restored dynamic window_size back to config defaults.
+        let _ = state.poll_background(0.0);
+
+        assert_eq!(state.window_size, (1360.0, 860.0));
+        assert_eq!(state.sidebar_width, 264.0);
+        assert!((state.split_ratio - 0.68).abs() < 1e-4);
+        assert_eq!(state.config.sidebar.tab_height, 44.0);
+        assert!(!state.config.window.confirm_close);
+        assert_eq!(state.config.font.terminal.size, 20.0);
+        assert_eq!(state.config.terminal.cursor_shape, TermCursorShape::Beam);
+        assert_eq!(
+            state
+                .config
+                .keys
+                .get(KeyAction::NewTab)
+                .first()
+                .map(|b| (b.ctrl, b.alt, b.shift)),
+            Some((true, true, false))
+        );
+
+        let tab = state.active_tab().expect("restored tab");
+        let row0 = tab.engine.snapshot_rows(0, 1);
+        assert_eq!(row0[0].cells[0].ch, 'R');
+        assert_eq!(
+            row0[0].cells[0].fg,
+            RgbColor::new(0x11, 0xaa, 0x22),
+            "reloaded colors.toml ANSI palette must apply to restored tab content"
+        );
+        let (_, _, shape, _) = tab.engine.cursor();
+        assert_eq!(
+            shape,
+            TermCursorShape::Beam,
+            "reloaded cursor_shape must apply to restored tab"
+        );
+
+        unsafe {
+            libc::kill(shell_pid, libc::SIGKILL);
+        }
+        drop(state);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+

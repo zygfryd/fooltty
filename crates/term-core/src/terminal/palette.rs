@@ -351,24 +351,6 @@ pub(crate) struct ResolvedCellStyle {
     pub underline: UnderlineStyle,
 }
 
-impl ResolvedCellStyle {
-    pub(crate) fn default_for(palette: &ColorPalette) -> Self {
-        Self {
-            fg: palette.fg,
-            bg: palette.bg,
-            bold: false,
-            dim: false,
-            italic: false,
-            strikeout: false,
-            underline: UnderlineStyle::None,
-        }
-    }
-
-    pub(crate) fn is_default(&self, palette: &ColorPalette) -> bool {
-        *self == Self::default_for(palette)
-    }
-}
-
 pub(crate) fn resolve_cell_style(cell: &Cell, palette: &ColorPalette) -> ResolvedCellStyle {
     let flags = cell.flags;
     let bold = flags.contains(Flags::BOLD);

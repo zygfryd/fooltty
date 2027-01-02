@@ -622,3 +622,63 @@ fn osc133_survives_vt_snapshot_roundtrip_primary_and_alt_screen() {
     );
 }
 
+#[test]
+fn vt_snapshot_reapplies_new_palette_and_default_cursor_shape_on_reload() {
+    let old_palette = ColorPalette::default();
+    let mut new_palette = old_palette;
+    new_palette.ansi[1] = RgbColor::new(0xaa, 0x22, 0x33); // custom red
+
+    let mut engine =
+        TerminalEngine::with_options(40, 6, DEFAULT_SCROLLBACK_LINES, old_palette, TermCursorShape::Block);
+    engine.feed(b"\x1b[31mR\x1b[38;2;1;2;3mT\x1b[0m");
+    let snap = engine.export_vt_snapshot();
+
+    let mut restored = TerminalEngine::with_options(
+        40,
+        6,
+        DEFAULT_SCROLLBACK_LINES,
+        new_palette,
+        TermCursorShape::Beam,
+    );
+    restored.restore_vt_snapshot(&snap);
+
+    let row0 = restored.snapshot_rows(0, 1);
+    assert_eq!(row0[0].cells[0].ch, 'R');
+    assert_eq!(
+        row0[0].cells[0].fg,
+        RgbColor::new(0xaa, 0x22, 0x33),
+        "ANSI named red must re-resolve against the reloaded palette"
+    );
+    assert_eq!(row0[0].cells[1].ch, 'T');
+    assert_eq!(
+        row0[0].cells[1].fg,
+        RgbColor::new(1, 2, 3),
+        "truecolor cells must remain unchanged across palette reload"
+    );
+    let (_, _, shape, _) = restored.cursor();
+    assert_eq!(
+        shape,
+        TermCursorShape::Beam,
+        "default cursor shape must update to the reloaded config default"
+    );
+
+    // Explicit DECSCUSR override (Underline) must be preserved across reload.
+    engine.feed(b"\x1b[4 q");
+    let override_snap = engine.export_vt_snapshot();
+    let mut restored_override = TerminalEngine::with_options(
+        40,
+        6,
+        DEFAULT_SCROLLBACK_LINES,
+        new_palette,
+        TermCursorShape::Beam,
+    );
+    restored_override.restore_vt_snapshot(&override_snap);
+    let (_, _, override_shape, _) = restored_override.cursor();
+    assert_eq!(
+        override_shape,
+        TermCursorShape::Underline,
+        "explicit DECSCUSR override must survive live reload"
+    );
+}
+
+
