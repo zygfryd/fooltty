@@ -56,6 +56,29 @@ impl Default for PtySpawnConfig {
     }
 }
 
+impl PtySpawnConfig {
+    /// Resolve the executable path, optional login-shell `argv[0]` override, and argument list
+    /// that [`PtySession::spawn`] will launch.
+    pub fn resolved_command(&self) -> (String, Option<String>, Vec<String>) {
+        let (program, is_default_shell) = match &self.program {
+            Some(p) => (p.clone(), false),
+            None => (default_shell(), true),
+        };
+        if is_default_shell && self.login_shell && self.args.is_empty() {
+            // Set argv[0] with leading '-' so shells start as login shells inside the
+            // native Aqua session on macOS (enabling Touch ID sudo) and standard login shells on Linux.
+            let basename = Path::new(&program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sh");
+            let arg0 = format!("-{basename}");
+            (program, Some(arg0), Vec::new())
+        } else {
+            (program, None, self.args.clone())
+        }
+    }
+}
+
 /// Live PTY master handle and associated child shell PID.
 pub struct PtySession {
     master: OwnedFd,
@@ -82,22 +105,12 @@ impl PtySession {
         set_nonblocking(pty.master.as_raw_fd(), true).map_err(PtyError::Config)?;
         let slave_path = ptsname_for_master(pty.master.as_raw_fd());
 
-        let (program, is_default_shell) = match &cfg.program {
-            Some(p) => (p.clone(), false),
-            None => (default_shell(), true),
-        };
-
+        let (program, login_argv0, args) = cfg.resolved_command();
         let mut cmd = Command::new(&program);
-        if is_default_shell && cfg.login_shell && cfg.args.is_empty() {
-            // Set argv[0] with leading '-' so shells start as login shells inside the
-            // native Aqua session on macOS (enabling Touch ID sudo) and standard login shells on Linux.
-            let basename = Path::new(&program)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("sh");
-            cmd.arg0(format!("-{basename}"));
+        if let Some(arg0) = &login_argv0 {
+            cmd.arg0(arg0);
         } else {
-            cmd.args(&cfg.args);
+            cmd.args(&args);
         }
 
         if let Some(dir) = &cfg.cwd {

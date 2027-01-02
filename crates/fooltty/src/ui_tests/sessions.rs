@@ -1095,4 +1095,196 @@ fn session_restore_scrolls_active_tab_into_view_in_sidebar() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn shell_launch_banner_formats_shell_config_and_omits_agent_askpass() {
+    use std::collections::HashMap;
+    use term_core::askpass::{ENV_ASKPASS_SOCK, ENV_ASKPASS_TOKEN};
+    use term_core::pty::PtySpawnConfig;
+    use term_core::shell_history::SupportedShell;
+
+    let mut env = HashMap::new();
+    env.insert("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into());
+    env.insert("SSH_ASKPASS".into(), "/tmp/askpass".into());
+    env.insert("GIT_ASKPASS".into(), "/tmp/askpass".into());
+    env.insert("SUDO_ASKPASS".into(), "/tmp/askpass".into());
+    env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+    env.insert(ENV_ASKPASS_SOCK.into(), "/tmp/a.sock".into());
+    env.insert(ENV_ASKPASS_TOKEN.into(), "secret-token-value".into());
+    env.insert("HISTFILE".into(), "/run/user/1000/h/t1.bash".into());
+    env.insert("ZDOTDIR".into(), "/tmp/my zdot\x1b[31m".into());
+    env.insert("FOOLTTY_HISTFILE".into(), "/run/user/1000/h/t1.bash".into());
+    env.insert("FOOLTTY_ZDOTDIR".into(), "/run/user/1000/zdot".into());
+    env.insert("FOOLTTY_ORIG_ZDOTDIR".into(), "/home/user/.zsh".into());
+    env.insert("FOOLTTY_HAD_ZDOTDIR".into(), "1".into());
+
+    let cfg = PtySpawnConfig {
+        program: Some("/bin/bash".into()),
+        args: vec!["--rcfile".into(), "/run/user/1000/bashrc".into()],
+        env,
+        ..PtySpawnConfig::default()
+    };
+
+    let banner = crate::state::format_shell_launch_banner(&cfg, Some(SupportedShell::Bash));
+    assert!(banner.starts_with(
+        "\x1b[0;94mShell detected: \x1b[96mBASH\x1b[94m. Individual tab command history enabled.\x1b[0m\r\n"
+    ));
+    assert!(banner.contains("\x1b[0;2;33mHISTFILE=\x1b[0;2;37m/run/user/1000/h/t1.bash\x1b[0m\r\n"));
+    assert!(banner.contains("\x1b[0;2;33mZDOTDIR=\x1b[0;2;37m$'/tmp/my zdot\\u{1b}[31m'\x1b[0m\r\n"));
+    assert!(banner.contains("\x1b[0;2;33m/bin/bash\x1b[0;2;37m --rcfile /run/user/1000/bashrc\x1b[0m\r\n"));
+    assert!(!banner.contains("fooltty:"));
+    for excluded in [
+        "SSH_AUTH_SOCK",
+        "SSH_ASKPASS",
+        "GIT_ASKPASS",
+        "SUDO_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        ENV_ASKPASS_SOCK,
+        ENV_ASKPASS_TOKEN,
+        "secret-token-value",
+        "FOOLTTY_HISTFILE",
+        "FOOLTTY_ZDOTDIR",
+        "FOOLTTY_ORIG_ZDOTDIR",
+        "FOOLTTY_HAD_ZDOTDIR",
+    ] {
+        assert!(
+            !banner.contains(excluded),
+            "banner must omit agent/askpass/internal env {excluded}: {banner:?}"
+        );
+    }
+
+    // Unrecognized shell shows dim red warning line and colored executable.
+    let fish_cfg = PtySpawnConfig {
+        program: Some("/usr/bin/fish".into()),
+        ..PtySpawnConfig::default()
+    };
+    let fish_banner = crate::state::format_shell_launch_banner(&fish_cfg, None);
+    assert_eq!(
+        fish_banner,
+        concat!(
+            "\x1b[0;2;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
+            "\x1b[0;2;33m/usr/bin/fish\x1b[0m\r\n",
+        )
+    );
+
+    // Default login shell without explicit args displays `exec -a -<basename> <program>`.
+    let login_cfg = PtySpawnConfig::default();
+    let (program, login_argv0, _) = login_cfg.resolved_command();
+    let login_banner = crate::state::format_shell_launch_banner(&login_cfg, None);
+    let expected_arg0 = login_argv0.expect("default shell uses login argv0");
+    assert!(
+        login_banner.contains(&format!(
+            "\x1b[0;2;37mexec -a {expected_arg0} \x1b[0;2;33m{program}\x1b[0m\r\n"
+        )),
+        "unexpected login banner: {login_banner:?}"
+    );
+}
+
+#[test]
+fn live_tabs_output_shell_launch_banner_on_new_and_restored_tabs() {
+    use std::os::unix::fs::DirBuilderExt;
+    use term_core::shell_history::detect_shell;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-shell-launch-banner-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let rt1 = base.join("rt1");
+    let rt2 = base.join("rt2");
+    std::fs::DirBuilder::new().mode(0o700).create(&rt1).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&rt2).unwrap();
+    let session = "launch-banner";
+
+    let screen_text = |state: &AppState| -> String {
+        let engine = &state.tabs[0].engine;
+        let hist = engine.history_size() as i32;
+        let total = engine.history_size() + usize::from(engine.rows());
+        engine
+            .render_rows(-hist, total)
+            .map(|r| r.cells().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let default_shell = term_core::pty::default_shell();
+    let is_supported = detect_shell(&default_shell).is_some();
+
+    // 1. Fresh named-session tab shows launch banner immediately before shell output is drained.
+    let mut live = AppState::new_live(rt1);
+    live.scrollback_state_home = Some(base.clone());
+    live.set_session_name(Some(session.into()));
+    live.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("banner-pw");
+    live.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("banner-pw");
+    live.submit_startup_password();
+    wait_for_session_restore(&mut live);
+
+    let text1 = screen_text(&live);
+    assert!(
+        text1.contains(&default_shell),
+        "new tab must display shell commandline banner before shell output: {text1:?}"
+    );
+    if is_supported {
+        assert!(
+            text1.contains("Shell detected:") && text1.contains("Individual tab command history enabled."),
+            "supported shell tab must display shell detection header: {text1:?}"
+        );
+        assert!(
+            text1.contains("HISTFILE="),
+            "supported shell tab must display injected HISTFILE env var: {text1:?}"
+        );
+    } else {
+        assert!(
+            text1.contains("Shell unrecognized. Individual tab command history disabled."),
+            "unrecognized shell tab must display warning header: {text1:?}"
+        );
+    }
+    assert!(!text1.contains("fooltty:"));
+    assert!(!text1.contains("FOOLTTY_HISTFILE"));
+    assert!(!text1.contains("SSH_AUTH_SOCK"));
+    assert!(!text1.contains("SSH_ASKPASS"));
+    assert!(!text1.contains("FOOLTTY_ASKPASS_TOKEN"));
+
+    let tab_id = live.tabs[0].id;
+    live.feed_tab_output(tab_id, b"PREV_SESSION_MARKER\r\n");
+    live.persist_scrollback_now();
+    drop(live);
+
+    // 2. Cold-restored tab keeps restored scrollback AND outputs the fresh shell launch banner.
+    let mut restored = AppState::new_live(rt2);
+    restored.scrollback_state_home = Some(base.clone());
+    restored.set_session_name(Some(session.into()));
+    restored.startup_unlock.as_mut().unwrap().password = rune::TextEdit::new("banner-pw");
+    restored.startup_unlock.as_mut().unwrap().confirm_password = rune::TextEdit::new("banner-pw");
+    restored.submit_startup_password();
+    wait_for_session_restore(&mut restored);
+
+    let text2 = screen_text(&restored);
+    assert!(
+        text2.contains("PREV_SESSION_MARKER"),
+        "restored tab must retain saved scrollback: {text2:?}"
+    );
+    assert!(
+        text2.contains(&default_shell),
+        "restored tab must display fresh shell commandline banner: {text2:?}"
+    );
+    if is_supported {
+        assert!(
+            text2.contains("Shell detected:") && text2.contains("Individual tab command history enabled."),
+            "restored supported-shell tab must display shell detection header: {text2:?}"
+        );
+        assert!(
+            text2.contains("HISTFILE="),
+            "restored supported-shell tab must display injected HISTFILE env var: {text2:?}"
+        );
+    }
+    assert!(!text2.contains("fooltty:"));
+    assert!(!text2.contains("FOOLTTY_HISTFILE"));
+    assert!(!text2.contains("SSH_AUTH_SOCK"));
+    assert!(!text2.contains("SSH_ASKPASS"));
+
+    drop(restored);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 

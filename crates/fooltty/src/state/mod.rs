@@ -615,7 +615,7 @@ impl AppState {
 
     /// Spawn a new tab **directly below** the currently active tab, inheriting its CWD (Section 6).
     pub fn spawn_tab_below_active(&mut self, explicit_cwd: Option<PathBuf>) -> io::Result<u64> {
-        self.spawn_tab_inner(explicit_cwd, None, true)
+        self.spawn_tab_inner(explicit_cwd, None, true, None)
     }
 
     pub(super) fn spawn_tab_inner(
@@ -623,6 +623,7 @@ impl AppState {
         explicit_cwd: Option<PathBuf>,
         forced_id: Option<u64>,
         register_persistence: bool,
+        existing_engine: Option<TerminalEngine>,
     ) -> io::Result<u64> {
         let active_seed_source = if self.status_open {
             None
@@ -656,6 +657,7 @@ impl AppState {
             }
         };
         let token = generate_tab_token();
+        let mut engine = existing_engine.unwrap_or_else(|| TerminalEngine::new(cols, rows));
 
         let (pty, pty_io, ssh_proxy, fallback_title, configured_shell_history) =
             if self.headless_no_pty {
@@ -726,6 +728,11 @@ impl AppState {
                         }
                     }
                 }
+                let banner = format_shell_launch_banner(
+                    &cfg,
+                    configured_hist.as_ref().map(|c| c.history.shell),
+                );
+                let _ = engine.feed(banner.as_bytes());
                 let pty = PtySession::spawn(&cfg).map_err(|e| io::Error::other(e.to_string()))?;
                 if let Some(ref pr) = proxy {
                     pr.set_shell_pid(pty.child_pid());
@@ -740,7 +747,7 @@ impl AppState {
 
         let mut tab = TabState::new(
             tab_id,
-            TerminalEngine::new(cols, rows),
+            engine,
             TabRuntime {
                 pty,
                 pty_io,
@@ -1005,4 +1012,135 @@ pub(crate) fn history_seed_for_spawn<'a>(
     } else {
         term_core::shell_history::HistorySeed::Global
     }
+}
+
+fn is_omitted_launch_env(key: &str) -> bool {
+    key.starts_with("FOOLTTY_")
+        || matches!(
+            key,
+            "SSH_AUTH_SOCK"
+                | "SSH_ASKPASS"
+                | "GIT_ASKPASS"
+                | "SUDO_ASKPASS"
+                | "SSH_ASKPASS_REQUIRE"
+        )
+        || key == ENV_ASKPASS_SOCK
+        || key == ENV_ASKPASS_TOKEN
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    if value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+    }) {
+        return value.to_string();
+    }
+    if value.chars().any(char::is_control) {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(value.len() + 4);
+        out.push_str("$'");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let _ = write!(out, "\\u{{{:x}}}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Format the pre-spawn terminal banner showing shell detection/history status, injected
+/// shell-config environment variables (excluding SSH agent, askpass, and internal `FOOLTTY_*`
+/// wrapper variables), and the resolved shell commandline.
+pub(crate) fn format_shell_launch_banner(
+    cfg: &PtySpawnConfig,
+    history_shell: Option<term_core::shell_history::SupportedShell>,
+) -> String {
+    use std::fmt::Write as _;
+    use term_core::shell_history::{SupportedShell, detect_shell};
+
+    let (program, login_argv0, args) = cfg.resolved_command();
+    let detected = history_shell.or_else(|| detect_shell(&program));
+
+    let mut out = String::new();
+    match detected {
+        Some(shell) => {
+            let name = match shell {
+                SupportedShell::Bash => "BASH",
+                SupportedShell::Zsh => "ZSH",
+            };
+            let status = if history_shell.is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let _ = write!(
+                out,
+                "\x1b[0;94mShell detected: \x1b[96m{name}\x1b[94m. Individual tab command history {status}.\x1b[0m\r\n"
+            );
+        }
+        None => {
+            out.push_str(
+                "\x1b[0;2;31mShell unrecognized. Individual tab command history disabled.\x1b[0m\r\n",
+            );
+        }
+    }
+
+    let mut env_vars: Vec<(&str, &str)> = cfg
+        .env
+        .iter()
+        .filter(|(k, _)| !is_omitted_launch_env(k))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    for (k, v) in env_vars {
+        let _ = write!(
+            out,
+            "\x1b[0;2;33m{}=\x1b[0;2;37m{}\x1b[0m\r\n",
+            shell_quote(k),
+            shell_quote(v),
+        );
+    }
+
+    if let Some(arg0) = login_argv0 {
+        let _ = write!(
+            out,
+            "\x1b[0;2;37mexec -a {} \x1b[0;2;33m{}\x1b[0m\r\n",
+            shell_quote(&arg0),
+            shell_quote(&program),
+        );
+    } else {
+        let _ = write!(out, "\x1b[0;2;33m{}", shell_quote(&program));
+        if !args.is_empty() {
+            out.push_str("\x1b[0;2;37m");
+            for arg in &args {
+                out.push(' ');
+                out.push_str(&shell_quote(arg));
+            }
+        }
+        out.push_str("\x1b[0m\r\n");
+    }
+    out
 }

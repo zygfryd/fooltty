@@ -539,10 +539,9 @@ impl AppState {
             cwd,
         } in restored.tabs
         {
-            match self.spawn_tab_inner(cwd.clone(), Some(tab_id), false) {
+            match self.spawn_tab_inner(cwd.clone(), Some(tab_id), false, Some(engine)) {
                 Ok(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.engine = engine;
                         tab.last_persisted_cwd = cwd;
                         tab.grid_cache.borrow_mut().clear();
                     }
@@ -550,7 +549,6 @@ impl AppState {
                 }
                 Err(err) => {
                     term_core::log::log_error(format!("failed to restore tab {tab_id}: {err}"));
-                    drop(engine);
                     drop(transition);
                 }
             }
