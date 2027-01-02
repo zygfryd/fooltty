@@ -349,9 +349,16 @@ impl AppState {
             BackingSshAgent::from_inherited(saved.backing_agent_socket, saved.managed_agent_pid);
         self.ssh_hub = Some(SshAgentHub::new(backing, Arc::clone(&wake_fn)));
 
+        let (grid_cols, grid_rows, m) = self.compute_grid_dims();
+        let cw_px = (m.cell_w * self.scale).round().max(1.0) as u16;
+        let ch_px = (m.cell_h * self.scale).round().max(1.0) as u16;
+        let pw = grid_cols.saturating_mul(cw_px);
+        let ph = grid_rows.saturating_mul(ch_px);
+
         for st in saved.tabs {
             let mut engine = TerminalEngine::new(st.vt.cols, st.vt.rows);
             engine.restore_vt_snapshot(&st.vt);
+            engine.resize(grid_cols, grid_rows, cw_px, ch_px);
             let pty = unsafe { PtySession::from_inherited(st.pty_master_fd, st.shell_pid) }.ok();
             let ssh_proxy = match (self.ssh_hub.as_ref(), st.ssh_proxy_listener_fd) {
                 (Some(hub), Some(fd)) => unsafe {
@@ -367,8 +374,9 @@ impl AppState {
             let (pty_io, fallback_title) = if let Some(ref p) = pty {
                 let fb = p.fallback_title();
                 let io = PtyIo::spawn(p, Arc::clone(&wake_fn));
-                // Send SIGWINCH so full-screen TUIs like micro/less redraw cleanly after restore.
-                let _ = p.resize(engine.cols(), engine.rows(), 0, 0);
+                // Send SIGWINCH with real pixel dimensions so TUIs redraw cleanly and
+                // TIOCGWINSZ / CSI 14 t report accurate geometry right after reload.
+                let _ = p.resize(grid_cols, grid_rows, pw, ph);
                 (Some(io), fb)
             } else {
                 (None, "shell".into())
@@ -394,6 +402,7 @@ impl AppState {
                     fallback_title,
                 },
             );
+            tab.last_cell_px = (cw_px, ch_px);
             tab.bell_unread = st.bell_unread;
             tab.shell_history = st.shell_history;
             tab.shell_history_initial_sync = None;

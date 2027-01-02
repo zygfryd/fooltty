@@ -242,3 +242,88 @@ fn session_restore_finalizes_osc133_command_for_alt_and_primary_screens() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_restart_syncs_pty_pixel_dimensions_and_cell_metrics() {
+    use term_core::live_restart::SavedTabState;
+    use term_core::pty::PtySpawnConfig;
+
+    let base = std::env::temp_dir().join(format!(
+        "fooltty-restart-px-dims-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let pty = PtySession::spawn(&PtySpawnConfig {
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "sleep 10".into()],
+        login_shell: false,
+        cols: 80,
+        rows: 24,
+        ..PtySpawnConfig::default()
+    })
+    .expect("spawn pty");
+    let shell_pid = pty.child_pid();
+    let pty_master_fd = pty.release_for_exec();
+
+    let mut engine = TerminalEngine::new(80, 24);
+    let saved = LiveRestartState {
+        version: LIVE_RESTART_FORMAT_VERSION,
+        window_size: (1160.0, 760.0),
+        sidebar_width: 216.0,
+        split_ratio: 0.75,
+        active_tab_id: 1,
+        next_tab_id: 2,
+        session_name: None,
+        runtime_dir: base.clone(),
+        backing_agent_socket: base.join("agent.sock"),
+        managed_agent_pid: None,
+        askpass_listener_fd: None,
+        askpass_socket_path: base.join("askpass.sock"),
+        session_lock_fd: None,
+        master_key: None,
+        tabs: vec![SavedTabState {
+            tab_id: 1,
+            shell_pid,
+            pty_master_fd,
+            askpass_token: "tok".into(),
+            ssh_proxy_listener_fd: None,
+            ssh_proxy_socket_path: base.join("s1"),
+            bell_unread: false,
+            shell_history: None,
+            scrollback_prefix: Vec::new(),
+            pending_writes: Vec::new(),
+            vt: engine.export_vt_snapshot(),
+        }],
+    };
+
+    let mut state = AppState::new_live(base.clone());
+    state.restore_from_live_restart(saved, Arc::new(|| {}));
+
+    let (expected_cols, expected_rows, m) = state.compute_grid_dims();
+    let expected_cw = (m.cell_w * state.scale).round().max(1.0) as u16;
+    let expected_ch = (m.cell_h * state.scale).round().max(1.0) as u16;
+
+    let tab = state.active_tab().expect("restored tab");
+    assert_eq!(tab.last_cell_px, (expected_cw, expected_ch));
+    assert_eq!(tab.engine.cols(), expected_cols);
+    assert_eq!(tab.engine.rows(), expected_rows);
+
+    let pty = tab.pty.as_ref().expect("restored pty");
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(pty.master_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+    assert_eq!(rc, 0, "TIOCGWINSZ failed");
+    assert_eq!(ws.ws_col, expected_cols);
+    assert_eq!(ws.ws_row, expected_rows);
+    assert_eq!(ws.ws_xpixel, expected_cols * expected_cw);
+    assert_eq!(ws.ws_ypixel, expected_rows * expected_ch);
+    assert!(ws.ws_xpixel > 0 && ws.ws_ypixel > 0);
+
+    unsafe {
+        libc::kill(shell_pid, libc::SIGKILL);
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base);
+}
